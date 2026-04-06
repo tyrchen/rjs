@@ -165,6 +165,10 @@ pub enum Op {
     ImportMeta = 95,
     /// Dynamic `import()` expression: `DynamicImport`.
     DynamicImport = 96,
+    /// Enter a `with` scope: pops object from stack, pushes onto with-scope chain.
+    EnterWith = 97,
+    /// Leave a `with` scope: pops from the with-scope chain.
+    LeaveWith = 98,
     /// Push exception handler: `PushCatch <i32 catch_offset>`.
     PushCatch = 100,
     /// Pop exception handler.
@@ -407,10 +411,27 @@ impl<'src> Parser<'src> {
     // -- Statement parsing --
 
     fn parse_statement(&mut self) -> Result<(), ParseError> {
+        self.parse_statement_impl(true)
+    }
+
+    /// Parse a statement that does not allow lexical declarations
+    /// (e.g., the body of `if`, `while`, `for`, `with`).
+    fn parse_non_lexical_statement(&mut self) -> Result<(), ParseError> {
+        self.parse_statement_impl(false)
+    }
+
+    fn parse_statement_impl(&mut self, allow_lexical: bool) -> Result<(), ParseError> {
         match &self.current {
             Token::LBrace => self.parse_block(),
             Token::Var => self.parse_var_statement(),
-            Token::Let | Token::Const => self.parse_let_const_statement(),
+            Token::Let | Token::Const => {
+                if !allow_lexical {
+                    return Err(self.error(
+                        "lexical declarations are not allowed in single-statement context",
+                    ));
+                }
+                self.parse_let_const_statement()
+            }
             Token::If => self.parse_if_statement(),
             Token::While => self.parse_while_statement(),
             Token::Do => self.parse_do_while_statement(),
@@ -420,6 +441,7 @@ impl<'src> Parser<'src> {
             Token::Try => self.parse_try_statement(),
             Token::Switch => self.parse_switch_statement(),
             Token::Function => self.parse_function_declaration(),
+            Token::With => self.parse_with_statement(),
             Token::Break => self.parse_break_statement(),
             Token::Continue => self.parse_continue_statement(),
             Token::Semicolon => {
@@ -458,9 +480,20 @@ impl<'src> Parser<'src> {
         Ok(())
     }
 
+    /// Check if a binding name is forbidden in strict mode.
+    fn check_strict_binding_name(&self, name: &str) -> Result<(), ParseError> {
+        if self.strict_mode && (name == "eval" || name == "arguments") {
+            return Err(self.error(&format!(
+                "'{name}' cannot be used as a variable name in strict mode"
+            )));
+        }
+        Ok(())
+    }
+
     fn parse_var_declarations(&mut self) -> Result<(), ParseError> {
         loop {
             let name = self.expect_identifier()?;
+            self.check_strict_binding_name(&name)?;
             let local_idx = self.declare_local(&name);
 
             if self.eat(&Token::Eq)? {
@@ -502,14 +535,14 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::JumpIfFalse);
         self.emit_jump_placeholder(else_label);
 
-        self.parse_statement()?;
+        self.parse_non_lexical_statement()?;
 
         if self.eat(&Token::Else)? {
             let end_label = self.emit_label();
             self.emit_op(Op::Jump);
             self.emit_jump_placeholder(end_label);
             self.patch_label(else_label);
-            self.parse_statement()?;
+            self.parse_non_lexical_statement()?;
             self.patch_label(end_label);
         } else {
             self.patch_label(else_label);
@@ -614,7 +647,7 @@ impl<'src> Parser<'src> {
             name: None,
         });
 
-        self.parse_statement()?;
+        self.parse_non_lexical_statement()?;
 
         self.loop_stack.pop();
 
@@ -644,7 +677,7 @@ impl<'src> Parser<'src> {
             name: None,
         });
 
-        self.parse_statement()?;
+        self.parse_non_lexical_statement()?;
 
         // Update continue target to point to the condition check
         let condition_start = self.bytecode.len();
@@ -733,7 +766,7 @@ impl<'src> Parser<'src> {
         }
 
         // Body
-        self.parse_statement()?;
+        self.parse_non_lexical_statement()?;
 
         self.loop_stack.pop();
 
@@ -944,6 +977,20 @@ impl<'src> Parser<'src> {
         self.patch_label(break_label);
 
         self.expect(&Token::RBrace)?;
+        Ok(())
+    }
+
+    fn parse_with_statement(&mut self) -> Result<(), ParseError> {
+        if self.strict_mode {
+            return Err(self.error("'with' statements are not allowed in strict mode"));
+        }
+        self.advance()?; // skip 'with'
+        self.expect(&Token::LParen)?;
+        self.parse_expression()?;
+        self.expect(&Token::RParen)?;
+        self.emit_op(Op::EnterWith);
+        self.parse_non_lexical_statement()?;
+        self.emit_op(Op::LeaveWith);
         Ok(())
     }
 
@@ -1510,6 +1557,16 @@ impl<'src> Parser<'src> {
 
             let lhs = self.extract_lhs_target(bc_start);
 
+            // In strict mode, assignment to eval/arguments is a SyntaxError.
+            if self.strict_mode
+                && let LhsTarget::Global(const_idx) = &lhs
+            {
+                let name = self.get_constant_string(*const_idx);
+                if name == "eval" || name == "arguments" {
+                    return Err(self.error(&format!("assignment to '{name}' in strict mode")));
+                }
+            }
+
             match lhs {
                 LhsTarget::Local(idx) => {
                     if op == Token::Eq {
@@ -1791,47 +1848,66 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// The exponentiation operator `**` must not appear after a unary operator
+    /// without parentheses, e.g. `-3 ** 2` is a SyntaxError.
+    fn check_no_exponentiation(&self) -> Result<(), ParseError> {
+        if self.current == Token::StarStar {
+            return Err(self.error(
+                "unary operator used immediately before exponentiation expression (use \
+                 parentheses to disambiguate)",
+            ));
+        }
+        Ok(())
+    }
+
     fn parse_unary_expr(&mut self) -> Result<(), ParseError> {
         match &self.current {
             Token::Minus => {
                 self.advance()?;
                 self.parse_unary_expr()?;
+                self.check_no_exponentiation()?;
                 self.emit_op(Op::Neg);
                 Ok(())
             }
             Token::Plus => {
                 self.advance()?;
                 self.parse_unary_expr()?;
+                self.check_no_exponentiation()?;
                 self.emit_op(Op::Pos);
                 Ok(())
             }
             Token::Bang => {
                 self.advance()?;
                 self.parse_unary_expr()?;
+                self.check_no_exponentiation()?;
                 self.emit_op(Op::Not);
                 Ok(())
             }
             Token::Tilde => {
                 self.advance()?;
                 self.parse_unary_expr()?;
+                self.check_no_exponentiation()?;
                 self.emit_op(Op::BitNot);
                 Ok(())
             }
             Token::TypeOf => {
                 self.advance()?;
                 self.parse_unary_expr()?;
+                self.check_no_exponentiation()?;
                 self.emit_op(Op::TypeOf);
                 Ok(())
             }
             Token::Void => {
                 self.advance()?;
                 self.parse_unary_expr()?;
+                self.check_no_exponentiation()?;
                 self.emit_op(Op::Void);
                 Ok(())
             }
             Token::Delete => {
                 self.advance()?;
                 self.parse_unary_expr()?;
+                self.check_no_exponentiation()?;
                 self.emit_op(Op::Delete);
                 Ok(())
             }
@@ -1955,6 +2031,15 @@ impl<'src> Parser<'src> {
     fn parse_primary_expr(&mut self) -> Result<(), ParseError> {
         match &self.current {
             Token::Number(n) => {
+                let val = *n;
+                self.advance()?;
+                self.emit_number(val);
+                Ok(())
+            }
+            Token::LegacyOctal(n) => {
+                if self.strict_mode {
+                    return Err(self.error("legacy octal literals are not allowed in strict mode"));
+                }
                 let val = *n;
                 self.advance()?;
                 self.emit_number(val);
@@ -2150,7 +2235,7 @@ impl<'src> Parser<'src> {
                 self.advance()?;
                 s
             }
-            Token::Number(n) => {
+            Token::Number(n) | Token::LegacyOctal(n) => {
                 let s = format!("{n}");
                 self.advance()?;
                 s
@@ -2173,6 +2258,16 @@ impl<'src> Parser<'src> {
             _ => return Err(self.error_expected("property name")),
         };
 
+        // Check for getter/setter: `get propName() { ... }` or `set propName(val) { ... }`
+        if (key == "get" || key == "set") && self.is_property_name_start() {
+            return self.parse_getter_setter_method(&key);
+        }
+
+        // Check for method shorthand: `name() { ... }`
+        if self.check(&Token::LParen) {
+            return self.parse_method_shorthand(&key);
+        }
+
         if self.eat(&Token::Colon)? {
             // key: value
             let idx = self.add_string_constant(&key);
@@ -2189,6 +2284,93 @@ impl<'src> Parser<'src> {
             self.emit_op(Op::DefineProperty);
         }
         Ok(())
+    }
+
+    /// Check if the current token can start a property name.
+    fn is_property_name_start(&self) -> bool {
+        matches!(
+            &self.current,
+            Token::Ident(_)
+                | Token::String(_)
+                | Token::Number(_)
+                | Token::LegacyOctal(_)
+                | Token::LBracket
+                | Token::Get
+                | Token::Set
+        ) || self.current.is_keyword()
+    }
+
+    /// Parse a getter or setter method in an object literal.
+    ///
+    /// The `get`/`set` keyword has already been consumed. We parse the property name,
+    /// parameter list, and body using `parse_function_body`.
+    fn parse_getter_setter_method(&mut self, accessor: &str) -> Result<(), ParseError> {
+        let prop_name = self.parse_property_name_string()?;
+        let idx = self.add_string_constant(&prop_name);
+        self.emit_op(Op::LoadConst);
+        self.emit_u32(idx);
+
+        let func_name = format!("{accessor} {prop_name}");
+        let func = self.parse_function_body(&func_name)?;
+        let func_idx = self.functions.len();
+        self.functions.push(func);
+        self.emit_op(Op::MakeClosure);
+        #[allow(clippy::cast_possible_truncation)]
+        self.emit_u32(func_idx as u32);
+
+        self.emit_op(Op::DefineProperty);
+        Ok(())
+    }
+
+    /// Parse a method shorthand `name() { ... }` in an object literal.
+    fn parse_method_shorthand(&mut self, name: &str) -> Result<(), ParseError> {
+        let idx = self.add_string_constant(name);
+        self.emit_op(Op::LoadConst);
+        self.emit_u32(idx);
+
+        let func = self.parse_function_body(name)?;
+        let func_idx = self.functions.len();
+        self.functions.push(func);
+        self.emit_op(Op::MakeClosure);
+        #[allow(clippy::cast_possible_truncation)]
+        self.emit_u32(func_idx as u32);
+
+        self.emit_op(Op::DefineProperty);
+        Ok(())
+    }
+
+    /// Parse a property name and return it as a string.
+    fn parse_property_name_string(&mut self) -> Result<String, ParseError> {
+        match &self.current {
+            Token::Ident(s) => {
+                let s = s.clone();
+                self.advance()?;
+                Ok(s)
+            }
+            Token::String(s) => {
+                let s = s.clone();
+                self.advance()?;
+                Ok(s)
+            }
+            Token::Number(n) | Token::LegacyOctal(n) => {
+                let s = format!("{n}");
+                self.advance()?;
+                Ok(s)
+            }
+            tok if tok.is_keyword() => {
+                let s = format!("{tok:?}").to_lowercase();
+                self.advance()?;
+                Ok(s)
+            }
+            Token::LBracket => {
+                // Computed property name - consume but return a placeholder
+                self.advance()?;
+                self.parse_assignment_expr()?;
+                self.expect(&Token::RBracket)?;
+                Ok("__computed__".to_owned())
+            }
+            _ => Err(self.error_expected("property name")),
+        }
     }
 
     fn parse_array_literal(&mut self) -> Result<(), ParseError> {
@@ -2328,6 +2510,18 @@ impl<'src> Parser<'src> {
         {
             idx as u32
         }
+    }
+
+    /// Retrieve a string from the constant pool by index.
+    fn get_constant_string(&self, idx: u32) -> String {
+        if let Some(val) = self.constants.get(idx as usize)
+            && val.is_string()
+            && let Some(ptr) = val.as_ptr()
+        {
+            let js_str = ptr.cast::<JsString>();
+            return unsafe { &*js_str }.to_string();
+        }
+        String::new()
     }
 
     fn add_string_constant(&mut self, s: &str) -> u32 {

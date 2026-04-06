@@ -15,6 +15,8 @@ pub enum Token {
     // -- Literals --
     /// A numeric literal (decimal, hex, octal, binary, float).
     Number(f64),
+    /// A legacy octal literal (e.g. `010`). Forbidden in strict mode.
+    LegacyOctal(f64),
     /// A BigInt literal, stored as its string representation.
     BigInt(String),
     /// A string literal (single or double quoted).
@@ -365,6 +367,7 @@ impl fmt::Debug for Token {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Number(n) => write!(f, "Number({n})"),
+            Self::LegacyOctal(n) => write!(f, "LegacyOctal({n})"),
             Self::BigInt(s) => write!(f, "BigInt({s})"),
             Self::String(s) => write!(f, "String({s:?})"),
             Self::Template { parts, has_expr } => {

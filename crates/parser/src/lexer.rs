@@ -160,27 +160,75 @@ impl<'src> Lexer<'src> {
                     self.col = 1;
                     self.had_newline = true;
                 }
-                // Unicode BOM / NBSP etc. handled minimally
-                0xC2 if self.pos + 1 < self.source.len() && self.source[self.pos + 1] == 0xA0 => {
-                    self.pos += 2;
-                    self.col += 1;
-                }
-                0xEF if self.pos + 2 < self.source.len()
-                    && self.source[self.pos + 1] == 0xBB
-                    && self.source[self.pos + 2] == 0xBF =>
-                {
-                    // UTF-8 BOM
-                    self.pos += 3;
+                b if b >= 0x80 => {
+                    if let Some((ch, len)) = self.peek_unicode_whitespace() {
+                        // U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR
+                        // are line terminators per the ECMAScript spec.
+                        if ch == '\u{2028}' || ch == '\u{2029}' {
+                            self.pos += len;
+                            self.line += 1;
+                            self.col = 1;
+                            self.had_newline = true;
+                        } else {
+                            self.pos += len;
+                            self.col += 1;
+                        }
+                    } else {
+                        break;
+                    }
                 }
                 _ => break,
             }
         }
     }
 
+    /// Check if the current position starts a multi-byte Unicode whitespace character.
+    ///
+    /// Returns `Some((char, byte_len))` if the character is a Unicode whitespace
+    /// or BOM that should be skipped, or `None` if it is not whitespace.
+    fn peek_unicode_whitespace(&self) -> Option<(char, usize)> {
+        let (ch, len) = decode_utf8_char(self.source, self.pos);
+        match ch {
+            '\u{00A0}' // NO-BREAK SPACE
+            | '\u{FEFF}' // BOM / ZERO WIDTH NO-BREAK SPACE
+            | '\u{2028}' // LINE SEPARATOR
+            | '\u{2029}' // PARAGRAPH SEPARATOR
+            | '\u{2000}' // EN QUAD
+            | '\u{2001}' // EM QUAD
+            | '\u{2002}' // EN SPACE
+            | '\u{2003}' // EM SPACE
+            | '\u{2004}' // THREE-PER-EM SPACE
+            | '\u{2005}' // FOUR-PER-EM SPACE
+            | '\u{2006}' // SIX-PER-EM SPACE
+            | '\u{2007}' // FIGURE SPACE
+            | '\u{2008}' // PUNCTUATION SPACE
+            | '\u{2009}' // THIN SPACE
+            | '\u{200A}' // HAIR SPACE
+            | '\u{202F}' // NARROW NO-BREAK SPACE
+            | '\u{205F}' // MEDIUM MATHEMATICAL SPACE
+            | '\u{3000}' // IDEOGRAPHIC SPACE
+            | '\u{1680}' // OGHAM SPACE MARK
+            => Some((ch, len)),
+            _ => None,
+        }
+    }
+
     fn skip_line_comment(&mut self) {
         self.pos += 2; // skip //
         self.col += 2;
-        while self.pos < self.source.len() && self.source[self.pos] != b'\n' {
+        while self.pos < self.source.len() {
+            let b = self.source[self.pos];
+            if b == b'\n' {
+                break;
+            }
+            // U+2028 LINE SEPARATOR = E2 80 A8, U+2029 PARAGRAPH SEPARATOR = E2 80 A9
+            if b == 0xE2
+                && self.pos + 2 < self.source.len()
+                && self.source[self.pos + 1] == 0x80
+                && (self.source[self.pos + 2] == 0xA8 || self.source[self.pos + 2] == 0xA9)
+            {
+                break;
+            }
             self.pos += 1;
             self.col += 1;
         }
@@ -211,6 +259,16 @@ impl<'src> Lexer<'src> {
                 self.line += 1;
                 self.col = 1;
                 self.had_newline = true;
+            } else if self.source[self.pos] == 0xE2
+                && self.pos + 2 < self.source.len()
+                && self.source[self.pos + 1] == 0x80
+                && (self.source[self.pos + 2] == 0xA8 || self.source[self.pos + 2] == 0xA9)
+            {
+                // U+2028 LINE SEPARATOR or U+2029 PARAGRAPH SEPARATOR
+                self.pos += 2; // skip extra bytes (third byte consumed by pos += 1 below)
+                self.line += 1;
+                self.col = 1;
+                self.had_newline = true;
             } else {
                 self.col += 1;
             }
@@ -229,6 +287,9 @@ impl<'src> Lexer<'src> {
                 b'x' | b'X' => return self.scan_radix_number(start, 16),
                 b'o' | b'O' => return self.scan_radix_number(start, 8),
                 b'b' | b'B' => return self.scan_radix_number(start, 2),
+                // Legacy octal (0-7) or non-octal decimal (8-9): both are legacy
+                // extensions forbidden in strict mode.
+                b'0'..=b'9' => return self.scan_legacy_octal(start),
                 _ => {}
             }
         }
@@ -282,6 +343,35 @@ impl<'src> Lexer<'src> {
             return Ok(Token::BigInt(text));
         }
 
+        // Check for trailing numeric separator
+        if self.pos > start && self.source[self.pos - 1] == b'_' {
+            return Err(LexError::Syntax {
+                line: self.line,
+                col: self.col,
+                message: "trailing numeric separator".into(),
+            });
+        }
+
+        // Numeric literal must not be directly followed by IdentifierStart
+        if self.pos < self.source.len() {
+            let next = self.source[self.pos];
+            if next.is_ascii_alphabetic() || next == b'_' || next == b'$' {
+                return Err(LexError::Syntax {
+                    line: self.line,
+                    col: start_col,
+                    message: "identifier starts immediately after numeric literal".into(),
+                });
+            }
+            // Check multi-byte Unicode identifier starts (but not whitespace)
+            if next >= 0x80 && is_utf8_id_start(self.source, self.pos) {
+                return Err(LexError::Syntax {
+                    line: self.line,
+                    col: start_col,
+                    message: "identifier starts immediately after numeric literal".into(),
+                });
+            }
+        }
+
         let text = build_number_string(&self.source[start..self.pos]);
         let val: f64 = text.parse().map_err(|_| LexError::Syntax {
             line: self.line,
@@ -297,9 +387,18 @@ impl<'src> Lexer<'src> {
         self.col += 2;
 
         let digits_start = self.pos;
+        let mut last_was_underscore = false;
         while self.pos < self.source.len() {
             let ch = self.source[self.pos];
             if ch == b'_' {
+                if last_was_underscore || self.pos == digits_start {
+                    return Err(LexError::Syntax {
+                        line: self.line,
+                        col: self.col,
+                        message: "invalid numeric separator".into(),
+                    });
+                }
+                last_was_underscore = true;
                 self.pos += 1;
                 self.col += 1;
                 continue;
@@ -313,6 +412,7 @@ impl<'src> Lexer<'src> {
             if !valid {
                 break;
             }
+            last_was_underscore = false;
             self.pos += 1;
             self.col += 1;
         }
@@ -322,6 +422,15 @@ impl<'src> Lexer<'src> {
                 line: self.line,
                 col: start_col,
                 message: "expected digits after numeric prefix".into(),
+            });
+        }
+
+        // Check for trailing numeric separator
+        if self.source[self.pos - 1] == b'_' {
+            return Err(LexError::Syntax {
+                line: self.line,
+                col: self.col,
+                message: "trailing numeric separator".into(),
             });
         }
 
@@ -342,10 +451,92 @@ impl<'src> Lexer<'src> {
         Ok(Token::Number(val as f64))
     }
 
-    fn scan_decimal_digits(&mut self) {
+    /// Scan a legacy octal literal (e.g. `010` = 8 in octal).
+    ///
+    /// If any digit 8 or 9 appears, this is a "non-octal decimal integer" which
+    /// is also a legacy extension forbidden in strict mode.
+    fn scan_legacy_octal(&mut self, start: usize) -> Result<Token, LexError> {
+        // Consume all digits (0-9), underscores too
+        self.pos += 1; // skip leading '0'
+        self.col += 1;
+        let mut has_non_octal = false;
         while self.pos < self.source.len() {
             let ch = self.source[self.pos];
-            if ch.is_ascii_digit() || ch == b'_' {
+            match ch {
+                b'0'..=b'7' | b'_' => {
+                    self.pos += 1;
+                    self.col += 1;
+                }
+                b'8' | b'9' => {
+                    has_non_octal = true;
+                    self.pos += 1;
+                    self.col += 1;
+                }
+                _ => break,
+            }
+        }
+
+        // If followed by a dot or exponent, treat as a decimal number
+        if self.pos < self.source.len()
+            && (self.source[self.pos] == b'.'
+                || self.source[self.pos] == b'e'
+                || self.source[self.pos] == b'E')
+        {
+            let text = build_number_string(&self.source[start..self.pos]);
+            // Re-enter decimal parsing for the fractional/exponent part.
+            // For simplicity, parse the whole thing as decimal.
+            if self.source[self.pos] == b'.' {
+                self.pos += 1;
+                self.col += 1;
+                self.scan_decimal_digits();
+            }
+            if self.pos < self.source.len()
+                && (self.source[self.pos] == b'e' || self.source[self.pos] == b'E')
+            {
+                self.pos += 1;
+                self.col += 1;
+                if self.pos < self.source.len()
+                    && (self.source[self.pos] == b'+' || self.source[self.pos] == b'-')
+                {
+                    self.pos += 1;
+                    self.col += 1;
+                }
+                self.scan_decimal_digits();
+            }
+            let full_text = build_number_string(&self.source[start..self.pos]);
+            let val: f64 = full_text
+                .parse()
+                .unwrap_or_else(|_| text.parse().unwrap_or(0.0));
+            return Ok(Token::LegacyOctal(val));
+        }
+
+        let digits = build_number_string(&self.source[start..self.pos]);
+        let val = if has_non_octal {
+            // Non-octal decimal: parse as decimal
+            digits.parse::<f64>().unwrap_or(0.0)
+        } else {
+            // True legacy octal: parse as octal
+            #[allow(clippy::cast_precision_loss)]
+            {
+                u64::from_str_radix(&digits[1..], 8).unwrap_or(0) as f64
+            }
+        };
+        Ok(Token::LegacyOctal(val))
+    }
+
+    fn scan_decimal_digits(&mut self) {
+        let mut last_was_underscore = false;
+        while self.pos < self.source.len() {
+            let ch = self.source[self.pos];
+            if ch == b'_' {
+                if last_was_underscore {
+                    break; // Double underscore: will be caught by trailing separator check
+                }
+                last_was_underscore = true;
+                self.pos += 1;
+                self.col += 1;
+            } else if ch.is_ascii_digit() {
+                last_was_underscore = false;
                 self.pos += 1;
                 self.col += 1;
             } else {
@@ -879,6 +1070,20 @@ impl<'src> Lexer<'src> {
             b'|' => self.scan_pipe(),
             b'^' => self.scan_caret(),
             b'?' => self.scan_question(),
+            _ if ch >= 0x80 => {
+                // Multi-byte UTF-8: decode the full character for the error message.
+                // Back up one byte since we already consumed one.
+                self.pos -= 1;
+                self.col -= 1;
+                let (decoded, len) = decode_utf8_char(self.source, self.pos);
+                self.pos += len;
+                self.col += 1;
+                Err(LexError::Syntax {
+                    line: self.line,
+                    col: self.col - 1,
+                    message: format!("unexpected character: '{decoded}'"),
+                })
+            }
             _ => Err(LexError::Syntax {
                 line: self.line,
                 col: self.col - 1,

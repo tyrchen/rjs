@@ -85,6 +85,8 @@ struct VmState<'a> {
     globals: *mut HashMap<String, JsValue>,
     /// The `this` value for the current execution context.
     this_val: JsValue,
+    /// Stack of objects for `with` statement scope resolution.
+    with_stack: Vec<JsValue>,
 }
 
 impl Interpreter {
@@ -115,6 +117,7 @@ impl Interpreter {
             functions: &func.functions,
             globals: &mut globals,
             this_val: JsValue::UNDEFINED,
+            with_stack: Vec::new(),
         };
 
         run_vm_loop(&mut state, ctx, runtime)
@@ -266,6 +269,13 @@ fn dispatch_op(
         Some(Op::DynamicImport) => {
             state.stack.push(JsValue::UNDEFINED);
         }
+        Some(Op::EnterWith) => {
+            let obj = stack_pop(&mut state.stack)?;
+            state.with_stack.push(obj);
+        }
+        Some(Op::LeaveWith) => {
+            state.with_stack.pop();
+        }
         None => {
             return Err(JsError::Internal(format!(
                 "unknown opcode: {op_byte} at pc {}",
@@ -344,6 +354,8 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         93 => Some(Op::MakeClosure),
         95 => Some(Op::ImportMeta),
         96 => Some(Op::DynamicImport),
+        97 => Some(Op::EnterWith),
+        98 => Some(Op::LeaveWith),
         100 => Some(Op::PushCatch),
         101 => Some(Op::PopCatch),
         102 => Some(Op::GetException),
@@ -626,6 +638,42 @@ fn exec_set_local(state: &mut VmState<'_>) -> Result<(), JsError> {
     Ok(())
 }
 
+/// Look up a property name in the with-scope chain (innermost first).
+///
+/// Returns `Some(value)` if any object in the chain has the property.
+fn lookup_with_stack(with_stack: &[JsValue], name: &str) -> Option<JsValue> {
+    for obj_val in with_stack.iter().rev() {
+        if obj_val.is_object()
+            && let Some(ptr) = obj_val.as_ptr()
+        {
+            let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+            if let Some(val) = obj.get_property_by_name(name) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+/// Set a property on the first with-scope object that already has it.
+///
+/// Returns `true` if the property was found and set on a with-scope object.
+fn set_with_stack_property(with_stack: &[JsValue], name: &str, val: JsValue) -> bool {
+    for obj_val in with_stack.iter().rev() {
+        if obj_val.is_object()
+            && let Some(ptr) = obj_val.as_ptr()
+        {
+            let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+            if obj.get_property_by_name(name).is_some() {
+                let obj_mut: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+                obj_mut.set_property_by_name(name.to_owned(), val);
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Resolve a built-in global name to its value.
 fn resolve_builtin_global(name: &str) -> Option<JsValue> {
     match name {
@@ -696,7 +744,13 @@ fn exec_get_global(
     let atom_idx = read_u32(state)?;
     let name = get_constant_string_name(state, atom_idx);
 
-    // Check user-defined globals first (so harness overrides take effect)
+    // Check with-scope chain first (reverse order = innermost first)
+    if let Some(val) = lookup_with_stack(&state.with_stack, &name) {
+        state.stack.push(val);
+        return Ok(());
+    }
+
+    // Check user-defined globals (so harness overrides take effect)
     let globals = unsafe { &*state.globals };
     let val = if let Some(v) = globals.get(&name) {
         *v
@@ -723,6 +777,12 @@ fn exec_set_global(
     let atom_idx = read_u32(state)?;
     let val = stack_peek(&state.stack)?;
     let name = get_constant_string_name(state, atom_idx);
+
+    // If any object in the with-scope chain has this property, set it there.
+    if set_with_stack_property(&state.with_stack, &name, val) {
+        return Ok(());
+    }
+
     let globals = unsafe { &mut *state.globals };
     globals.insert(name, val);
     Ok(())
@@ -1549,6 +1609,7 @@ fn exec_call(
             functions: &child_func.functions,
             globals: state.globals,
             this_val: JsValue::UNDEFINED,
+            with_stack: Vec::new(),
         };
 
         let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -1664,6 +1725,7 @@ fn call_eval(
         functions: &func.functions,
         globals,
         this_val: JsValue::UNDEFINED,
+        with_stack: Vec::new(),
     };
 
     run_vm_loop(&mut eval_state, ctx, runtime)
@@ -1984,6 +2046,7 @@ fn exec_call_new(
             functions: &child_func.functions,
             globals: state.globals,
             this_val,
+            with_stack: Vec::new(),
         };
 
         let result = run_vm_loop(&mut child_state, ctx, runtime);

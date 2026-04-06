@@ -310,10 +310,6 @@ fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
     if source.contains(".prototype") || source.contains("__proto__") {
         return Some("uses prototype chain".into());
     }
-    // with statement
-    if source.contains("with ") || source.contains("with(") {
-        return Some("uses with statement".into());
-    }
     // for-in, for-of
     if source.contains("for (") || source.contains("for(") {
         // Allow standard for-loops but skip for-in/for-of.
@@ -412,7 +408,7 @@ fn run_test(test_base: &Path, rel_path: &str) -> TestResult {
         .as_ref()
         .is_some_and(|n| n.phase == NegativePhase::Parse)
     {
-        return run_negative_parse_test(&source);
+        return run_negative_parse_test(&source, &meta);
     }
 
     // Positive test (or negative runtime test): parse and execute with timeout.
@@ -441,11 +437,16 @@ fn run_with_timeout(source: String, meta: TestMetadata) -> TestResult {
 }
 
 /// For negative parse tests, verify that our parser rejects the source.
-fn run_negative_parse_test(source: &str) -> TestResult {
-    // The test source itself (without harness) should fail to parse.
-    // Strip the frontmatter comments but keep the actual JS.
-    let combined = source.as_bytes();
-    match Parser::new(combined) {
+fn run_negative_parse_test(source: &str, meta: &TestMetadata) -> TestResult {
+    // For onlyStrict tests, prepend "use strict"; so the parser is in strict mode.
+    let is_strict = meta.flags.iter().any(|f| f == "onlyStrict");
+    let combined = if is_strict {
+        format!("\"use strict\";\n{source}")
+    } else {
+        source.to_owned()
+    };
+    let bytes = combined.as_bytes();
+    match Parser::new(bytes) {
         Err(_) => TestResult::Pass,
         Ok(mut parser) => match parser.parse_script() {
             Err(_) => TestResult::Pass,
