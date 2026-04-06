@@ -1,0 +1,427 @@
+//! Built-in method dispatch for JavaScript objects and primitives.
+//!
+//! Provides method ID encoding, receiver tracking, and dispatch logic for
+//! built-in methods on strings, arrays, objects, and other types. The
+//! interpreter stores a method receiver when `GetProp` resolves to a
+//! built-in method, then `Call` dispatches to the Rust implementation.
+
+use rjs_core::{CLASS_ARRAY, CLASS_ERROR, JsObject, JsString, JsTag, JsValue};
+
+/// Marker base for bound method values. Methods are encoded as
+/// `FunctionBytecode` pointers with value `BOUND_METHOD_MARKER + method_id`.
+pub const BOUND_METHOD_MARKER: usize = 0x7FFF_FE00;
+
+/// Built-in method identifiers for dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u16)]
+pub enum MethodId {
+    // Object methods
+    ToString = 0,
+    ValueOf = 1,
+    HasOwnProperty = 2,
+    // Array methods
+    ArrayPush = 10,
+    ArrayPop = 11,
+    ArrayJoin = 12,
+    ArrayIndexOf = 13,
+    ArrayIncludes = 14,
+    ArrayMap = 15,
+    ArrayFilter = 16,
+    ArrayForEach = 17,
+    ArraySlice = 18,
+    // String methods
+    StringCharAt = 30,
+    StringCharCodeAt = 31,
+    StringIndexOf = 32,
+    StringSlice = 33,
+    StringToUpperCase = 34,
+    StringToLowerCase = 35,
+    StringTrim = 36,
+    StringSplit = 37,
+    StringReplace = 38,
+    StringIncludes = 39,
+    StringStartsWith = 40,
+    StringEndsWith = 41,
+    StringSubstring = 42,
+    // Static methods on Object
+    ObjectKeys = 50,
+    ObjectValues = 51,
+    ObjectCreate = 52,
+    ObjectDefineProperty = 53,
+    ObjectGetPrototypeOf = 54,
+    ObjectAssign = 55,
+    // Static methods on Array
+    ArrayIsArray = 60,
+    // Math static methods
+    MathAbs = 70,
+    MathFloor = 71,
+    MathCeil = 72,
+    MathRound = 73,
+    MathMax = 74,
+    MathMin = 75,
+    MathPow = 76,
+    MathSqrt = 77,
+    MathLog = 78,
+    MathRandom = 79,
+    MathTrunc = 80,
+    MathSign = 81,
+    // Number static methods
+    NumberIsNaN = 90,
+    NumberIsFinite = 91,
+    NumberIsInteger = 92,
+}
+
+/// Create a `JsValue` representing a bound built-in method.
+pub fn make_method_value(method: MethodId) -> JsValue {
+    let marker = BOUND_METHOD_MARKER + method as usize;
+    #[allow(clippy::cast_possible_truncation)]
+    JsValue::new_ptr(JsTag::FunctionBytecode, marker as *mut u8)
+}
+
+/// Check if a `JsValue` is a bound method, returning the method ID if so.
+pub fn extract_method_id(val: JsValue) -> Option<MethodId> {
+    if val.tag() != JsTag::FunctionBytecode as i32 {
+        return None;
+    }
+    let idx = val.as_ptr().map_or(0, |p| p as usize);
+    if !(BOUND_METHOD_MARKER..BOUND_METHOD_MARKER + 256).contains(&idx) {
+        return None;
+    }
+    let id = idx - BOUND_METHOD_MARKER;
+    method_id_from_u16(id as u16)
+}
+
+/// Convert a u16 to a `MethodId`, returning `None` for unknown IDs.
+fn method_id_from_u16(id: u16) -> Option<MethodId> {
+    match id {
+        0 => Some(MethodId::ToString),
+        1 => Some(MethodId::ValueOf),
+        2 => Some(MethodId::HasOwnProperty),
+        10 => Some(MethodId::ArrayPush),
+        11 => Some(MethodId::ArrayPop),
+        12 => Some(MethodId::ArrayJoin),
+        13 => Some(MethodId::ArrayIndexOf),
+        14 => Some(MethodId::ArrayIncludes),
+        15 => Some(MethodId::ArrayMap),
+        16 => Some(MethodId::ArrayFilter),
+        17 => Some(MethodId::ArrayForEach),
+        18 => Some(MethodId::ArraySlice),
+        30 => Some(MethodId::StringCharAt),
+        31 => Some(MethodId::StringCharCodeAt),
+        32 => Some(MethodId::StringIndexOf),
+        33 => Some(MethodId::StringSlice),
+        34 => Some(MethodId::StringToUpperCase),
+        35 => Some(MethodId::StringToLowerCase),
+        36 => Some(MethodId::StringTrim),
+        37 => Some(MethodId::StringSplit),
+        38 => Some(MethodId::StringReplace),
+        39 => Some(MethodId::StringIncludes),
+        40 => Some(MethodId::StringStartsWith),
+        41 => Some(MethodId::StringEndsWith),
+        42 => Some(MethodId::StringSubstring),
+        50 => Some(MethodId::ObjectKeys),
+        51 => Some(MethodId::ObjectValues),
+        52 => Some(MethodId::ObjectCreate),
+        53 => Some(MethodId::ObjectDefineProperty),
+        54 => Some(MethodId::ObjectGetPrototypeOf),
+        55 => Some(MethodId::ObjectAssign),
+        60 => Some(MethodId::ArrayIsArray),
+        70 => Some(MethodId::MathAbs),
+        71 => Some(MethodId::MathFloor),
+        72 => Some(MethodId::MathCeil),
+        73 => Some(MethodId::MathRound),
+        74 => Some(MethodId::MathMax),
+        75 => Some(MethodId::MathMin),
+        76 => Some(MethodId::MathPow),
+        77 => Some(MethodId::MathSqrt),
+        78 => Some(MethodId::MathLog),
+        79 => Some(MethodId::MathRandom),
+        80 => Some(MethodId::MathTrunc),
+        81 => Some(MethodId::MathSign),
+        90 => Some(MethodId::NumberIsNaN),
+        91 => Some(MethodId::NumberIsFinite),
+        92 => Some(MethodId::NumberIsInteger),
+        _ => None,
+    }
+}
+
+/// Try to resolve a property name on a string value to a built-in method.
+///
+/// Returns the method value if the name matches a known string method,
+/// or the property value for `length`.
+pub fn resolve_string_method(val: JsValue, name: &str) -> Option<JsValue> {
+    match name {
+        "length" => {
+            if let Some(ptr) = val.as_ptr() {
+                let js_str: &JsString = unsafe { &*ptr.cast::<JsString>() };
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                return Some(JsValue::new_int(js_str.len() as i32));
+            }
+            Some(JsValue::new_int(0))
+        }
+        "charAt" => Some(make_method_value(MethodId::StringCharAt)),
+        "charCodeAt" => Some(make_method_value(MethodId::StringCharCodeAt)),
+        "indexOf" => Some(make_method_value(MethodId::StringIndexOf)),
+        "slice" => Some(make_method_value(MethodId::StringSlice)),
+        "substring" => Some(make_method_value(MethodId::StringSubstring)),
+        "toUpperCase" => Some(make_method_value(MethodId::StringToUpperCase)),
+        "toLowerCase" => Some(make_method_value(MethodId::StringToLowerCase)),
+        "trim" => Some(make_method_value(MethodId::StringTrim)),
+        "split" => Some(make_method_value(MethodId::StringSplit)),
+        "replace" => Some(make_method_value(MethodId::StringReplace)),
+        "includes" => Some(make_method_value(MethodId::StringIncludes)),
+        "startsWith" => Some(make_method_value(MethodId::StringStartsWith)),
+        "endsWith" => Some(make_method_value(MethodId::StringEndsWith)),
+        "toString" => Some(make_method_value(MethodId::ToString)),
+        "valueOf" => Some(make_method_value(MethodId::ValueOf)),
+        _ => None,
+    }
+}
+
+/// Try to resolve a property name on an object value to a built-in method.
+///
+/// Checks whether the object is an array or error and returns the appropriate
+/// built-in method value.
+pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
+    // Array methods
+    if obj.class_id() == CLASS_ARRAY {
+        match name {
+            "push" => return Some(make_method_value(MethodId::ArrayPush)),
+            "pop" => return Some(make_method_value(MethodId::ArrayPop)),
+            "join" => return Some(make_method_value(MethodId::ArrayJoin)),
+            "indexOf" => return Some(make_method_value(MethodId::ArrayIndexOf)),
+            "includes" => return Some(make_method_value(MethodId::ArrayIncludes)),
+            "map" => return Some(make_method_value(MethodId::ArrayMap)),
+            "filter" => return Some(make_method_value(MethodId::ArrayFilter)),
+            "forEach" => return Some(make_method_value(MethodId::ArrayForEach)),
+            "slice" => return Some(make_method_value(MethodId::ArraySlice)),
+            _ => {}
+        }
+    }
+
+    // Common methods on all objects
+    match name {
+        "toString" => Some(make_method_value(MethodId::ToString)),
+        "valueOf" => Some(make_method_value(MethodId::ValueOf)),
+        "hasOwnProperty" => Some(make_method_value(MethodId::HasOwnProperty)),
+        _ => None,
+    }
+}
+
+/// Resolve a property access on the `Object` builtin namespace.
+pub fn resolve_object_static(name: &str) -> Option<JsValue> {
+    match name {
+        "keys" => Some(make_method_value(MethodId::ObjectKeys)),
+        "values" => Some(make_method_value(MethodId::ObjectValues)),
+        "create" => Some(make_method_value(MethodId::ObjectCreate)),
+        "defineProperty" => Some(make_method_value(MethodId::ObjectDefineProperty)),
+        "getPrototypeOf" => Some(make_method_value(MethodId::ObjectGetPrototypeOf)),
+        "assign" => Some(make_method_value(MethodId::ObjectAssign)),
+        _ => None,
+    }
+}
+
+/// Resolve a property access on the `Array` builtin namespace.
+pub fn resolve_array_static(name: &str) -> Option<JsValue> {
+    match name {
+        "isArray" => Some(make_method_value(MethodId::ArrayIsArray)),
+        _ => None,
+    }
+}
+
+/// Resolve a property access on the `Math` builtin namespace.
+pub fn resolve_math_static(name: &str) -> Option<JsValue> {
+    match name {
+        "abs" => Some(make_method_value(MethodId::MathAbs)),
+        "floor" => Some(make_method_value(MethodId::MathFloor)),
+        "ceil" => Some(make_method_value(MethodId::MathCeil)),
+        "round" => Some(make_method_value(MethodId::MathRound)),
+        "max" => Some(make_method_value(MethodId::MathMax)),
+        "min" => Some(make_method_value(MethodId::MathMin)),
+        "pow" => Some(make_method_value(MethodId::MathPow)),
+        "sqrt" => Some(make_method_value(MethodId::MathSqrt)),
+        "log" => Some(make_method_value(MethodId::MathLog)),
+        "random" => Some(make_method_value(MethodId::MathRandom)),
+        "trunc" => Some(make_method_value(MethodId::MathTrunc)),
+        "sign" => Some(make_method_value(MethodId::MathSign)),
+        "PI" => Some(JsValue::new_float64(std::f64::consts::PI)),
+        "E" => Some(JsValue::new_float64(std::f64::consts::E)),
+        "LN2" => Some(JsValue::new_float64(std::f64::consts::LN_2)),
+        "LN10" => Some(JsValue::new_float64(std::f64::consts::LN_10)),
+        "LOG2E" => Some(JsValue::new_float64(std::f64::consts::LOG2_E)),
+        "LOG10E" => Some(JsValue::new_float64(std::f64::consts::LOG10_E)),
+        "SQRT2" => Some(JsValue::new_float64(std::f64::consts::SQRT_2)),
+        "SQRT1_2" => Some(JsValue::new_float64(std::f64::consts::FRAC_1_SQRT_2)),
+        _ => None,
+    }
+}
+
+/// Resolve a property access on the `Number` builtin namespace.
+pub fn resolve_number_static(name: &str) -> Option<JsValue> {
+    match name {
+        "isNaN" => Some(make_method_value(MethodId::NumberIsNaN)),
+        "isFinite" => Some(make_method_value(MethodId::NumberIsFinite)),
+        "isInteger" => Some(make_method_value(MethodId::NumberIsInteger)),
+        "MAX_SAFE_INTEGER" => Some(JsValue::new_float64(9_007_199_254_740_991.0)),
+        "MIN_SAFE_INTEGER" => Some(JsValue::new_float64(-9_007_199_254_740_991.0)),
+        "MAX_VALUE" => Some(JsValue::new_float64(f64::MAX)),
+        "MIN_VALUE" => Some(JsValue::new_float64(f64::MIN_POSITIVE)),
+        "POSITIVE_INFINITY" => Some(JsValue::new_float64(f64::INFINITY)),
+        "NEGATIVE_INFINITY" => Some(JsValue::new_float64(f64::NEG_INFINITY)),
+        "NaN" => Some(JsValue::new_float64(f64::NAN)),
+        "EPSILON" => Some(JsValue::new_float64(f64::EPSILON)),
+        _ => None,
+    }
+}
+
+/// Extract a Rust string from a `JsValue` that has the String tag.
+pub fn js_value_to_rust_string(val: JsValue) -> String {
+    if let Some(ptr) = val.as_ptr()
+        && val.is_string()
+    {
+        let js_str: &JsString = unsafe { &*ptr.cast::<JsString>() };
+        return js_str.to_rust_string();
+    }
+    String::new()
+}
+
+/// Get the array length from an object, returning 0 if not an array.
+pub fn get_array_length(obj: &JsObject) -> i32 {
+    obj.get_own_property_by_name("length")
+        .and_then(|v| v.as_int())
+        .unwrap_or(0)
+}
+
+/// Collect array elements from an object into a Vec.
+pub fn collect_array_elements(obj: &JsObject) -> Vec<JsValue> {
+    let len = get_array_length(obj);
+    let mut elements = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        let val = obj
+            .get_own_property_by_name(&i.to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        elements.push(val);
+    }
+    elements
+}
+
+/// Convert a `JsValue` to string for method dispatch (simplified `ToString`).
+pub fn value_to_string(val: JsValue) -> String {
+    match val.tag() {
+        t if t == JsTag::String as i32 => js_value_to_rust_string(val),
+        t if t == JsTag::Int as i32 => val
+            .as_int()
+            .map_or_else(|| "0".to_owned(), |i| i.to_string()),
+        t if t == JsTag::Float64 as i32 => {
+            let f = val.as_float64().unwrap_or(0.0);
+            if f.is_nan() {
+                "NaN".to_owned()
+            } else if f.is_infinite() {
+                if f > 0.0 {
+                    "Infinity".to_owned()
+                } else {
+                    "-Infinity".to_owned()
+                }
+            } else if f == 0.0 {
+                "0".to_owned()
+            } else if f.fract() == 0.0 && f.abs() < 1e20 {
+                #[allow(clippy::cast_possible_truncation)]
+                let i = f as i64;
+                i.to_string()
+            } else {
+                format!("{f}")
+            }
+        }
+        t if t == JsTag::Bool as i32 => {
+            if val.as_bool().unwrap_or(false) {
+                "true".to_owned()
+            } else {
+                "false".to_owned()
+            }
+        }
+        t if t == JsTag::Null as i32 => "null".to_owned(),
+        t if t == JsTag::Undefined as i32 => "undefined".to_owned(),
+        t if t == JsTag::Object as i32 => object_to_string(val),
+        _ => String::new(),
+    }
+}
+
+/// Convert an object value to string using toString() semantics.
+fn object_to_string(val: JsValue) -> String {
+    if let Some(ptr) = val.as_ptr() {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        // Check for wrapper primitive value
+        if let Some(prim) = obj.get_own_property_by_name("$$primitive_value") {
+            return value_to_string(prim);
+        }
+        // Array: join with commas
+        if obj.class_id() == CLASS_ARRAY {
+            return array_join_impl(obj, ",");
+        }
+        // Error: "ErrorType: message"
+        if obj.class_id() == CLASS_ERROR {
+            return error_to_string(obj);
+        }
+    }
+    "[object Object]".to_owned()
+}
+
+/// Join array elements with a separator.
+pub fn array_join_impl(obj: &JsObject, sep: &str) -> String {
+    let elements = collect_array_elements(obj);
+    elements
+        .iter()
+        .map(|v| {
+            if v.is_null_or_undefined() {
+                String::new()
+            } else {
+                value_to_string(*v)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(sep)
+}
+
+/// Format an error object as "ErrorType: message".
+fn error_to_string(obj: &JsObject) -> String {
+    let name = obj
+        .get_own_property_by_name("name")
+        .map_or_else(|| "Error".to_owned(), value_to_string);
+    let msg = obj.get_own_property_by_name("message");
+    match msg {
+        Some(m) if !m.is_undefined() => {
+            let m_str = value_to_string(m);
+            if m_str.is_empty() {
+                name
+            } else {
+                format!("{name}: {m_str}")
+            }
+        }
+        _ => name,
+    }
+}
+
+/// Allocate a heap `JsString` and wrap it as a `JsValue` with the `String` tag.
+pub fn make_string_value(s: &str) -> JsValue {
+    let js_str = Box::new(JsString::from(s));
+    let ptr = Box::into_raw(js_str).cast::<u8>();
+    JsValue::new_ptr(JsTag::String, ptr)
+}
+
+/// Convert a JsValue to f64 for method argument coercion.
+pub fn value_to_number(val: JsValue) -> f64 {
+    match val.tag() {
+        t if t == JsTag::Int as i32 => val.as_int().map_or(f64::NAN, f64::from),
+        t if t == JsTag::Float64 as i32 => val.as_float64().unwrap_or(f64::NAN),
+        t if t == JsTag::Bool as i32 => {
+            if val.as_bool().unwrap_or(false) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        t if t == JsTag::Null as i32 => 0.0,
+        t if t == JsTag::Undefined as i32 => f64::NAN,
+        _ => f64::NAN,
+    }
+}

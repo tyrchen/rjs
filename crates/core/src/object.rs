@@ -446,6 +446,9 @@ pub struct JsObject {
     /// property access before the full atom-based property system is wired
     /// through the entire pipeline.
     simple_props: HashMap<String, JsValue>,
+    /// Prototype chain link. Points to the prototype object, if any.
+    /// Uses a raw pointer because the GC manages object lifetimes.
+    proto: Option<*mut JsObject>,
 }
 
 impl JsObject {
@@ -462,6 +465,7 @@ impl JsObject {
             extensible: true,
             data: ObjectData::None,
             simple_props: HashMap::new(),
+            proto: None,
         }
     }
 
@@ -476,6 +480,7 @@ impl JsObject {
             extensible: true,
             data,
             simple_props: HashMap::new(),
+            proto: None,
         }
     }
 
@@ -570,10 +575,10 @@ impl JsObject {
         self.properties.len()
     }
 
-    /// Look up a property by string name using the simple property map.
+    /// Look up a property by string name, walking the prototype chain.
     ///
-    /// This is a pragmatic bridge for the interpreter to use before the full
-    /// atom-based property system is wired through the entire pipeline.
+    /// Checks own properties first, then traverses the prototype chain until
+    /// the property is found or the chain ends.
     ///
     /// # Examples
     ///
@@ -585,8 +590,39 @@ impl JsObject {
     /// obj.set_property_by_name("x".to_owned(), JsValue::new_int(42));
     /// assert_eq!(obj.get_property_by_name("x"), Some(JsValue::new_int(42)));
     /// ```
-    #[inline]
     pub fn get_property_by_name(&self, name: &str) -> Option<JsValue> {
+        // Check own properties first
+        if let Some(val) = self.simple_props.get(name) {
+            return Some(*val);
+        }
+        // Walk prototype chain
+        let mut proto = self.proto;
+        while let Some(p) = proto {
+            // SAFETY: The proto pointer is managed by the GC and remains valid
+            // as long as the object graph is alive.
+            let proto_obj = unsafe { &*p };
+            if let Some(val) = proto_obj.simple_props.get(name) {
+                return Some(*val);
+            }
+            proto = proto_obj.proto;
+        }
+        None
+    }
+
+    /// Look up an own property by string name (does not walk prototype chain).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rjs_core::{Shape, JsObject, CLASS_OBJECT, JsValue};
+    ///
+    /// let shape = Shape::new(None);
+    /// let mut obj = JsObject::new(shape, CLASS_OBJECT);
+    /// obj.set_property_by_name("x".to_owned(), JsValue::new_int(42));
+    /// assert_eq!(obj.get_own_property_by_name("x"), Some(JsValue::new_int(42)));
+    /// ```
+    #[inline]
+    pub fn get_own_property_by_name(&self, name: &str) -> Option<JsValue> {
         self.simple_props.get(name).copied()
     }
 
@@ -607,9 +643,15 @@ impl JsObject {
         self.simple_props.insert(name, value);
     }
 
-    /// Check if a property exists by string name.
+    /// Check if a property exists by string name (walks prototype chain).
     #[inline]
     pub fn has_property_by_name(&self, name: &str) -> bool {
+        self.get_property_by_name(name).is_some()
+    }
+
+    /// Check if an own property exists by string name (does not walk prototype chain).
+    #[inline]
+    pub fn has_own_property_by_name(&self, name: &str) -> bool {
         self.simple_props.contains_key(name)
     }
 
@@ -617,6 +659,18 @@ impl JsObject {
     #[inline]
     pub fn simple_props(&self) -> &HashMap<String, JsValue> {
         &self.simple_props
+    }
+
+    /// Set the prototype of this object.
+    #[inline]
+    pub fn set_proto(&mut self, proto: *mut JsObject) {
+        self.proto = Some(proto);
+    }
+
+    /// Get the prototype pointer of this object, if any.
+    #[inline]
+    pub fn get_proto(&self) -> Option<*mut JsObject> {
+        self.proto
     }
 }
 

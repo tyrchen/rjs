@@ -181,12 +181,6 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "change-array-by-copy",
     "Array.prototype.flat",
     "Array.prototype.flatMap",
-    "Array.prototype.includes",
-    "String.prototype.endsWith",
-    "String.prototype.includes",
-    "String.prototype.startsWith",
-    "String.prototype.trimEnd",
-    "String.prototype.trimStart",
     "Object.hasOwn",
 ];
 
@@ -302,13 +296,13 @@ fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
     {
         return Some("uses new Constructor()".into());
     }
-    // Math, JSON, Number object, etc.
-    if source.contains("Math.") || source.contains("JSON.") || source.contains("Number.") {
-        return Some("uses built-in objects".into());
+    // JSON is not yet implemented.
+    if source.contains("JSON.") {
+        return Some("uses JSON built-in".into());
     }
-    // Prototype and __proto__.
-    if source.contains(".prototype") || source.contains("__proto__") {
-        return Some("uses prototype chain".into());
+    // __proto__ direct access is not yet supported (prototype chain is via Object methods).
+    if source.contains("__proto__") {
+        return Some("uses __proto__".into());
     }
     // for-in, for-of
     if source.contains("for (") || source.contains("for(") {
@@ -325,16 +319,9 @@ fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
     if source.contains("RegExp") {
         return Some("uses RegExp".into());
     }
-    // Array / Object / Function methods that require prototype chain.
-    if source.contains(".push(")
-        || source.contains(".pop(")
-        || source.contains(".toString(")
-        || source.contains(".valueOf(")
-        || source.contains(".call(")
-        || source.contains(".apply(")
-        || source.contains(".hasOwnProperty(")
-    {
-        return Some("uses built-in methods".into());
+    // Function.call and Function.apply are not yet supported.
+    if source.contains(".call(") || source.contains(".apply(") {
+        return Some("uses .call/.apply".into());
     }
     // $DONOTEVALUATE is used in negative/parse tests; handled separately.
     // But skip resolution-phase negative tests.

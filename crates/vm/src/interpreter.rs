@@ -9,6 +9,12 @@ use std::collections::HashMap;
 use rjs_core::{JsContext, JsError, JsObject, JsRuntime, JsString, JsTag, JsValue};
 use rjs_parser::{Op, ParsedFunction, Parser};
 
+use crate::methods::{
+    self, MethodId, array_join_impl, collect_array_elements, extract_method_id, get_array_length,
+    resolve_array_static, resolve_math_static, resolve_number_static, resolve_object_method,
+    resolve_object_static, resolve_string_method, value_to_number, value_to_string,
+};
+
 /// The bytecode interpreter.
 ///
 /// Executes [`ParsedFunction`] bytecode in a [`JsContext`] with a stack-based VM.
@@ -62,6 +68,8 @@ enum BuiltinFn {
     EvalError = 16,
     // Eval
     Eval = 20,
+    // Built-in namespaces
+    Math = 25,
     // Test262 support
     Test262Error = 30,
 }
@@ -87,6 +95,9 @@ struct VmState<'a> {
     this_val: JsValue,
     /// Stack of objects for `with` statement scope resolution.
     with_stack: Vec<JsValue>,
+    /// The receiver from the last `GetProp` operation. Used by `Call` to
+    /// dispatch bound method calls with the correct `this` value.
+    last_prop_receiver: JsValue,
 }
 
 impl Interpreter {
@@ -118,6 +129,7 @@ impl Interpreter {
             globals: &mut globals,
             this_val: JsValue::UNDEFINED,
             with_stack: Vec::new(),
+            last_prop_receiver: JsValue::UNDEFINED,
         };
 
         run_vm_loop(&mut state, ctx, runtime)
@@ -514,12 +526,8 @@ fn to_string(val: JsValue) -> String {
         t if t == JsTag::Null as i32 => "null".to_owned(),
         t if t == JsTag::Undefined as i32 => "undefined".to_owned(),
         t if t == JsTag::Object as i32 => {
-            // ToPrimitive(string hint): check for wrapper objects
-            if let Some(prim) = get_primitive_value(val) {
-                to_string(prim)
-            } else {
-                "[object Object]".to_owned()
-            }
+            // ToPrimitive(string hint): use methods module for full object toString
+            value_to_string(val)
         }
         _ => "".to_owned(),
     }
@@ -697,6 +705,7 @@ fn resolve_builtin_global(name: &str) -> Option<JsValue> {
         "URIError" => Some(make_builtin_fn_value(BuiltinFn::URIError)),
         "EvalError" => Some(make_builtin_fn_value(BuiltinFn::EvalError)),
         "eval" => Some(make_builtin_fn_value(BuiltinFn::Eval)),
+        "Math" => Some(make_builtin_fn_value(BuiltinFn::Math)),
         "Test262Error" => Some(make_builtin_fn_value(BuiltinFn::Test262Error)),
         _ => None,
     }
@@ -721,6 +730,7 @@ fn is_known_global(name: &str) -> bool {
             | "String"
             | "Object"
             | "Array"
+            | "Math"
             | "Test262Error"
             | "assert"
             | "print"
@@ -793,35 +803,92 @@ fn exec_get_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
     let obj_val = stack_pop(&mut state.stack)?;
     let name = get_constant_string_name(state, atom_idx);
 
+    // Always store receiver for potential method calls
+    state.last_prop_receiver = obj_val;
+
     if obj_val.is_object() {
         let obj_ptr = obj_val
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+        // Check own + prototype chain properties
         if let Some(val) = obj.get_property_by_name(&name) {
             state.stack.push(val);
+        } else if let Some(method_val) = resolve_object_method(obj, &name) {
+            // Built-in method for this object type
+            state.stack.push(method_val);
         } else {
             state.stack.push(JsValue::UNDEFINED);
         }
     } else if obj_val.is_string() {
-        // String property access (e.g., "hello".length)
-        state.stack.push(get_string_property(obj_val, &name));
+        // String property access: length, charAt, etc.
+        if let Some(val) = resolve_string_method(obj_val, &name) {
+            state.stack.push(val);
+        } else {
+            state.stack.push(JsValue::UNDEFINED);
+        }
+    } else if obj_val.tag() == JsTag::FunctionBytecode as i32 {
+        // Property access on a builtin function (e.g., Object.keys)
+        let func_idx = obj_val.as_ptr().map_or(0, |p| p as usize);
+        if func_idx >= BUILTIN_FN_MARKER {
+            let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            if let Some(val) = resolve_builtin_object_prop(builtin_id, &name) {
+                state.stack.push(val);
+                return Ok(());
+            }
+        }
+        // Handle assert.sameValue / assert.notSameValue / assert.throws
+        // by looking up the corresponding global helper function
+        let resolved = resolve_function_property(&name, state);
+        state.stack.push(resolved);
+    } else if obj_val.is_number() {
+        // Number property access (e.g., (42).toString())
+        if name == "toString" {
+            state
+                .stack
+                .push(methods::make_method_value(MethodId::ToString));
+        } else {
+            state.stack.push(JsValue::UNDEFINED);
+        }
     } else {
         state.stack.push(JsValue::UNDEFINED);
     }
     Ok(())
 }
 
-/// Get a property from a string value (length, charAt, etc.).
-fn get_string_property(val: JsValue, name: &str) -> JsValue {
-    if name == "length"
-        && let Some(ptr) = val.as_ptr()
-    {
-        let js_str: &JsString = unsafe { &*ptr.cast::<JsString>() };
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        return JsValue::new_int(js_str.len() as i32);
+/// Resolve a property access on a built-in function (e.g., `Object.keys`).
+fn resolve_builtin_object_prop(builtin_id: usize, name: &str) -> Option<JsValue> {
+    if builtin_id == BuiltinFn::Object as usize {
+        return resolve_object_static(name);
     }
-    JsValue::UNDEFINED
+    if builtin_id == BuiltinFn::Array as usize {
+        return resolve_array_static(name);
+    }
+    if builtin_id == BuiltinFn::Math as usize {
+        return resolve_math_static(name);
+    }
+    if builtin_id == BuiltinFn::Number as usize {
+        return resolve_number_static(name);
+    }
+    None
+}
+
+/// Resolve property access on a user function (e.g., `assert.sameValue`).
+///
+/// Looks up global helper functions that act as method properties on
+/// function objects (used by the Test262 harness).
+fn resolve_function_property(name: &str, state: &VmState<'_>) -> JsValue {
+    let global_name = match name {
+        "sameValue" => "$assertSameValue",
+        "notSameValue" => "$assertNotSameValue",
+        "throws" => "$assertThrows",
+        _ => return JsValue::UNDEFINED,
+    };
+    let globals = unsafe { &*state.globals };
+    globals
+        .get(global_name)
+        .copied()
+        .unwrap_or(JsValue::UNDEFINED)
 }
 
 fn exec_set_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
@@ -1560,6 +1627,14 @@ fn exec_call(
     // Pop the function reference.
     let func_val = stack_pop(&mut state.stack)?;
 
+    // Check for bound method dispatch first
+    if let Some(method_id) = extract_method_id(func_val) {
+        let receiver = state.last_prop_receiver;
+        let result = dispatch_method(method_id, receiver, &args, state, ctx, runtime)?;
+        state.stack.push(result);
+        return Ok(());
+    }
+
     if func_val.tag() == JsTag::FunctionBytecode as i32 {
         // The pointer field stores the function index (not a real pointer).
         let func_idx = func_val.as_ptr().map_or(0, |p| p as usize);
@@ -1577,57 +1652,807 @@ fn exec_call(
             return Ok(());
         }
 
-        if func_idx >= state.functions.len() {
-            return Err(JsError::Internal(format!(
-                "function index {func_idx} out of bounds (len {})",
-                state.functions.len()
-            )));
-        }
-        let child_func = &state.functions[func_idx];
-        // Set up locals for the child function: parameters + extra locals.
-        let mut child_locals = vec![JsValue::UNDEFINED; child_func.var_count as usize];
-        for (i, arg) in args.iter().enumerate() {
-            if i < child_locals.len() {
-                child_locals[i] = *arg;
-            }
-        }
-
-        // Create the `arguments` object for the function body.
-        let arguments_obj = create_arguments_object(&args);
-        let globals = unsafe { &mut *state.globals };
-        let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
-
-        let mut child_state = VmState {
-            pc: 0,
-            stack: Vec::with_capacity(32),
-            locals: child_locals,
-            bytecode: &child_func.bytecode,
-            constants: &child_func.constants,
-            catch_stack: Vec::new(),
-            last_exception: JsValue::UNDEFINED,
-            last_pop: JsValue::UNDEFINED,
-            functions: &child_func.functions,
-            globals: state.globals,
-            this_val: JsValue::UNDEFINED,
-            with_stack: Vec::new(),
-        };
-
-        let result = run_vm_loop(&mut child_state, ctx, runtime);
-
-        // Restore the previous `arguments` binding (or remove it).
-        let globals = unsafe { &mut *state.globals };
-        if let Some(prev) = old_arguments {
-            globals.insert("arguments".to_owned(), prev);
-        } else {
-            globals.remove("arguments");
-        }
-
-        state.stack.push(result?);
+        let result = call_user_function(func_idx, &args, state, ctx, runtime)?;
+        state.stack.push(result);
     } else {
         // Not a callable value: push undefined (lenient for now)
         state.stack.push(JsValue::UNDEFINED);
     }
     Ok(())
+}
+
+/// Call a user-defined function by index.
+fn call_user_function(
+    func_idx: usize,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    if func_idx >= state.functions.len() {
+        return Err(JsError::Internal(format!(
+            "function index {func_idx} out of bounds (len {})",
+            state.functions.len()
+        )));
+    }
+    let child_func = &state.functions[func_idx];
+    let mut child_locals = vec![JsValue::UNDEFINED; child_func.var_count as usize];
+    for (i, arg) in args.iter().enumerate() {
+        if i < child_locals.len() {
+            child_locals[i] = *arg;
+        }
+    }
+
+    let arguments_obj = create_arguments_object(args);
+    let globals = unsafe { &mut *state.globals };
+    let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
+
+    let mut child_state = VmState {
+        pc: 0,
+        stack: Vec::with_capacity(32),
+        locals: child_locals,
+        bytecode: &child_func.bytecode,
+        constants: &child_func.constants,
+        catch_stack: Vec::new(),
+        last_exception: JsValue::UNDEFINED,
+        last_pop: JsValue::UNDEFINED,
+        functions: &child_func.functions,
+        globals: state.globals,
+        this_val: JsValue::UNDEFINED,
+        with_stack: Vec::new(),
+        last_prop_receiver: JsValue::UNDEFINED,
+    };
+
+    let result = run_vm_loop(&mut child_state, ctx, runtime);
+
+    let globals = unsafe { &mut *state.globals };
+    if let Some(prev) = old_arguments {
+        globals.insert("arguments".to_owned(), prev);
+    } else {
+        globals.remove("arguments");
+    }
+
+    result
+}
+
+/// Dispatch a bound method call with receiver and arguments.
+#[allow(clippy::too_many_lines)]
+fn dispatch_method(
+    method_id: MethodId,
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    match method_id {
+        MethodId::ToString => dispatch_to_string(receiver),
+        MethodId::ValueOf => Ok(dispatch_value_of(receiver)),
+        MethodId::HasOwnProperty => dispatch_has_own_property(receiver, args),
+        MethodId::ArrayPush => dispatch_array_push(receiver, args),
+        MethodId::ArrayPop => dispatch_array_pop(receiver),
+        MethodId::ArrayJoin => dispatch_array_join(receiver, args),
+        MethodId::ArrayIndexOf => dispatch_array_index_of(receiver, args),
+        MethodId::ArrayIncludes => dispatch_array_includes(receiver, args),
+        MethodId::ArrayMap => dispatch_array_map(receiver, args, state, ctx, runtime),
+        MethodId::ArrayFilter => dispatch_array_filter(receiver, args, state, ctx, runtime),
+        MethodId::ArrayForEach => dispatch_array_foreach(receiver, args, state, ctx, runtime),
+        MethodId::ArraySlice => dispatch_array_slice(receiver, args),
+        MethodId::StringCharAt => dispatch_string_char_at(receiver, args),
+        MethodId::StringCharCodeAt => dispatch_string_char_code_at(receiver, args),
+        MethodId::StringIndexOf => dispatch_string_index_of(receiver, args),
+        MethodId::StringSlice => dispatch_string_slice(receiver, args),
+        MethodId::StringSubstring => dispatch_string_substring(receiver, args),
+        MethodId::StringToUpperCase => dispatch_string_to_upper(receiver),
+        MethodId::StringToLowerCase => dispatch_string_to_lower(receiver),
+        MethodId::StringTrim => dispatch_string_trim(receiver),
+        MethodId::StringSplit => dispatch_string_split(receiver, args),
+        MethodId::StringReplace => dispatch_string_replace(receiver, args),
+        MethodId::StringIncludes => dispatch_string_includes(receiver, args),
+        MethodId::StringStartsWith => dispatch_string_starts_with(receiver, args),
+        MethodId::StringEndsWith => dispatch_string_ends_with(receiver, args),
+        MethodId::ObjectKeys => dispatch_object_keys(args),
+        MethodId::ObjectValues => dispatch_object_values(args),
+        MethodId::ObjectCreate => dispatch_object_create(args),
+        MethodId::ObjectDefineProperty => dispatch_object_define_property(args),
+        MethodId::ObjectGetPrototypeOf => dispatch_object_get_prototype_of(args),
+        MethodId::ObjectAssign => dispatch_object_assign(args),
+        MethodId::ArrayIsArray => dispatch_array_is_array(args),
+        MethodId::MathAbs => dispatch_math_unary(args, f64::abs),
+        MethodId::MathFloor => dispatch_math_unary(args, f64::floor),
+        MethodId::MathCeil => dispatch_math_unary(args, f64::ceil),
+        MethodId::MathRound => dispatch_math_unary(args, f64::round),
+        MethodId::MathSqrt => dispatch_math_unary(args, f64::sqrt),
+        MethodId::MathLog => dispatch_math_unary(args, f64::ln),
+        MethodId::MathTrunc => dispatch_math_unary(args, f64::trunc),
+        MethodId::MathSign => dispatch_math_unary(args, f64::signum),
+        MethodId::MathMax => dispatch_math_max_min(args, true),
+        MethodId::MathMin => dispatch_math_max_min(args, false),
+        MethodId::MathPow => dispatch_math_pow(args),
+        MethodId::MathRandom => Ok(JsValue::new_float64(0.5)),
+        MethodId::NumberIsNaN => dispatch_number_is_nan(args),
+        MethodId::NumberIsFinite => dispatch_number_is_finite(args),
+        MethodId::NumberIsInteger => dispatch_number_is_integer(args),
+    }
+}
+
+// -- toString / valueOf / hasOwnProperty --
+
+fn dispatch_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
+    // Number.prototype.toString(radix) support could go here.
+    // For now, use standard toString semantics.
+    Ok(methods::make_string_value(&value_to_string(receiver)))
+}
+
+fn dispatch_value_of(receiver: JsValue) -> JsValue {
+    if receiver.is_object()
+        && let Some(ptr) = receiver.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(prim) = obj.get_own_property_by_name("$$primitive_value") {
+            return prim;
+        }
+    }
+    receiver
+}
+
+fn dispatch_has_own_property(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let name = args
+        .first()
+        .copied()
+        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    if let Some(ptr) = receiver.as_ptr()
+        && receiver.is_object()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        return Ok(JsValue::new_bool(obj.has_own_property_by_name(&name)));
+    }
+    Ok(JsValue::FALSE)
+}
+
+// -- Array methods --
+
+fn dispatch_array_push(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+    let mut len = get_array_length(obj);
+    for arg in args {
+        obj.set_property_by_name(len.to_string(), *arg);
+        len += 1;
+    }
+    obj.set_property_by_name("length".to_owned(), JsValue::new_int(len));
+    Ok(JsValue::new_int(len))
+}
+
+fn dispatch_array_pop(receiver: JsValue) -> Result<JsValue, JsError> {
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+    let len = get_array_length(obj);
+    if len == 0 {
+        return Ok(JsValue::UNDEFINED);
+    }
+    let last_key = (len - 1).to_string();
+    let val = obj
+        .get_own_property_by_name(&last_key)
+        .unwrap_or(JsValue::UNDEFINED);
+    obj.set_property_by_name("length".to_owned(), JsValue::new_int(len - 1));
+    Ok(val)
+}
+
+fn dispatch_array_join(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let sep = args
+        .first()
+        .copied()
+        .filter(|v| !v.is_undefined())
+        .map_or_else(|| ",".to_owned(), value_to_string);
+    Ok(methods::make_string_value(&array_join_impl(obj, &sep)))
+}
+
+fn dispatch_array_index_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let search = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let elements = collect_array_elements(obj);
+    for (i, elem) in elements.iter().enumerate() {
+        if strict_equal(*elem, search) {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            return Ok(JsValue::new_int(i as i32));
+        }
+    }
+    Ok(JsValue::new_int(-1))
+}
+
+fn dispatch_array_includes(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let search = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let elements = collect_array_elements(obj);
+    for elem in &elements {
+        if strict_equal(*elem, search) {
+            return Ok(JsValue::TRUE);
+        }
+        // SameValueZero: NaN === NaN for includes
+        if elem.is_float64() && search.is_float64() {
+            let a = elem.as_float64().unwrap_or(0.0);
+            let b = search.as_float64().unwrap_or(0.0);
+            if a.is_nan() && b.is_nan() {
+                return Ok(JsValue::TRUE);
+            }
+        }
+    }
+    Ok(JsValue::FALSE)
+}
+
+fn dispatch_array_slice(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let elements = collect_array_elements(obj);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let len = elements.len() as i32;
+
+    let start_raw = args.first().copied().map_or(0.0, value_to_number);
+    let end_raw = args.get(1).copied().map_or(f64::from(len), value_to_number);
+
+    let start = normalize_array_index(start_raw, len);
+    let end = normalize_array_index(end_raw, len);
+
+    build_array_from_slice(&elements, start, end)
+}
+
+fn dispatch_array_map(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let elements = collect_array_elements(obj);
+
+    let mut results = Vec::with_capacity(elements.len());
+    for (i, elem) in elements.iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let idx_val = JsValue::new_int(i as i32);
+        let result = call_js_function(callback, &[*elem, idx_val, receiver], state, ctx, runtime)?;
+        results.push(result);
+    }
+    Ok(build_array_from_vec(&results))
+}
+
+fn dispatch_array_filter(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let elements = collect_array_elements(obj);
+
+    let mut results = Vec::new();
+    for (i, elem) in elements.iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let idx_val = JsValue::new_int(i as i32);
+        let result = call_js_function(callback, &[*elem, idx_val, receiver], state, ctx, runtime)?;
+        if is_truthy(result) {
+            results.push(*elem);
+        }
+    }
+    Ok(build_array_from_vec(&results))
+}
+
+fn dispatch_array_foreach(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let elements = collect_array_elements(obj);
+
+    for (i, elem) in elements.iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let idx_val = JsValue::new_int(i as i32);
+        call_js_function(callback, &[*elem, idx_val, receiver], state, ctx, runtime)?;
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+/// Call a JS function value with arguments (handles both user-defined and builtin).
+fn call_js_function(
+    func_val: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    if func_val.tag() != JsTag::FunctionBytecode as i32 {
+        return Err(JsError::Type("not a function".into()));
+    }
+    let func_idx = func_val.as_ptr().map_or(0, |p| p as usize);
+    if func_idx >= BUILTIN_FN_MARKER {
+        let builtin_id = func_idx - BUILTIN_FN_MARKER;
+        return call_builtin(builtin_id, args);
+    }
+    call_user_function(func_idx, args, state, ctx, runtime)
+}
+
+// -- String methods --
+
+fn get_receiver_string(receiver: JsValue) -> String {
+    if receiver.is_string() {
+        return methods::js_value_to_rust_string(receiver);
+    }
+    if receiver.is_object()
+        && let Some(ptr) = receiver.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(prim) = obj.get_own_property_by_name("$$primitive_value")
+            && prim.is_string()
+        {
+            return methods::js_value_to_rust_string(prim);
+        }
+    }
+    value_to_string(receiver)
+}
+
+fn dispatch_string_char_at(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let idx = args.first().copied().map_or(0.0, value_to_number);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let idx = idx as usize;
+    let ch = s.chars().nth(idx).map_or(String::new(), |c| c.to_string());
+    Ok(methods::make_string_value(&ch))
+}
+
+fn dispatch_string_char_code_at(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let idx = args.first().copied().map_or(0.0, value_to_number);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let idx = idx as usize;
+    match s.chars().nth(idx) {
+        Some(c) => Ok(JsValue::new_int(c as i32)),
+        None => Ok(JsValue::new_float64(f64::NAN)),
+    }
+}
+
+fn dispatch_string_index_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let search = args
+        .first()
+        .copied()
+        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    match s.find(&search) {
+        Some(byte_pos) => {
+            // Convert byte position to char position
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let char_pos = s[..byte_pos].chars().count() as i32;
+            Ok(JsValue::new_int(char_pos))
+        }
+        None => Ok(JsValue::new_int(-1)),
+    }
+}
+
+fn dispatch_string_slice(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let chars: Vec<char> = s.chars().collect();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let len = chars.len() as i32;
+
+    let start_raw = args.first().copied().map_or(0.0, value_to_number);
+    let end_raw = args.get(1).copied().map_or(f64::from(len), value_to_number);
+
+    let start = normalize_array_index(start_raw, len);
+    let end = normalize_array_index(end_raw, len);
+
+    if start >= end {
+        return Ok(methods::make_string_value(""));
+    }
+    let result: String = chars[start..end].iter().collect();
+    Ok(methods::make_string_value(&result))
+}
+
+fn dispatch_string_substring(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let chars: Vec<char> = s.chars().collect();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let len = chars.len() as i32;
+
+    let start_raw = args.first().copied().map_or(0.0, value_to_number);
+    let end_raw = args.get(1).copied().map_or(f64::from(len), value_to_number);
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let mut start = start_raw.clamp(0.0, f64::from(len)) as usize;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let mut end = end_raw.clamp(0.0, f64::from(len)) as usize;
+
+    if start > end {
+        std::mem::swap(&mut start, &mut end);
+    }
+
+    let result: String = chars[start..end].iter().collect();
+    Ok(methods::make_string_value(&result))
+}
+
+fn dispatch_string_to_upper(receiver: JsValue) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    Ok(methods::make_string_value(&s.to_uppercase()))
+}
+
+fn dispatch_string_to_lower(receiver: JsValue) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    Ok(methods::make_string_value(&s.to_lowercase()))
+}
+
+fn dispatch_string_trim(receiver: JsValue) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    Ok(methods::make_string_value(s.trim()))
+}
+
+fn dispatch_string_split(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let sep = args
+        .first()
+        .copied()
+        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    let parts: Vec<JsValue> = if sep.is_empty() {
+        s.chars()
+            .map(|c| methods::make_string_value(&c.to_string()))
+            .collect()
+    } else {
+        s.split(&sep).map(methods::make_string_value).collect()
+    };
+    Ok(build_array_from_vec(&parts))
+}
+
+fn dispatch_string_replace(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let search = args
+        .first()
+        .copied()
+        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    let replacement = args
+        .get(1)
+        .copied()
+        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    // JS replace() only replaces the first occurrence (without /g flag)
+    let result = match s.find(&search) {
+        Some(pos) => {
+            let mut r = String::with_capacity(s.len());
+            r.push_str(&s[..pos]);
+            r.push_str(&replacement);
+            r.push_str(&s[pos + search.len()..]);
+            r
+        }
+        None => s,
+    };
+    Ok(methods::make_string_value(&result))
+}
+
+fn dispatch_string_includes(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let search = args
+        .first()
+        .copied()
+        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    Ok(JsValue::new_bool(s.contains(&search)))
+}
+
+fn dispatch_string_starts_with(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let prefix = args
+        .first()
+        .copied()
+        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    Ok(JsValue::new_bool(s.starts_with(&prefix)))
+}
+
+fn dispatch_string_ends_with(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let suffix = args
+        .first()
+        .copied()
+        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    Ok(JsValue::new_bool(s.ends_with(&suffix)))
+}
+
+// -- Object static methods --
+
+fn dispatch_object_keys(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !obj_val.is_object() {
+        return Err(JsError::Type("Object.keys called on non-object".into()));
+    }
+    let ptr = obj_val
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let mut keys: Vec<JsValue> = obj
+        .simple_props()
+        .keys()
+        .filter(|k| !k.starts_with("$$"))
+        .map(|k| methods::make_string_value(k))
+        .collect();
+    // Sort for deterministic output (JS Object.keys returns insertion order,
+    // but HashMap doesn't preserve order, so sort for test compatibility)
+    keys.sort_by(|a, b| {
+        let sa = methods::js_value_to_rust_string(*a);
+        let sb = methods::js_value_to_rust_string(*b);
+        sa.cmp(&sb)
+    });
+    Ok(build_array_from_vec(&keys))
+}
+
+fn dispatch_object_values(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !obj_val.is_object() {
+        return Err(JsError::Type("Object.values called on non-object".into()));
+    }
+    let ptr = obj_val
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let mut pairs: Vec<(String, JsValue)> = obj
+        .simple_props()
+        .iter()
+        .filter(|(k, _)| !k.starts_with("$$"))
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let values: Vec<JsValue> = pairs.into_iter().map(|(_, v)| v).collect();
+    Ok(build_array_from_vec(&values))
+}
+
+fn dispatch_object_create(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let proto_val = args.first().copied().unwrap_or(JsValue::NULL);
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    if proto_val.is_object()
+        && let Some(ptr) = proto_val.as_ptr()
+    {
+        obj.set_proto(ptr.cast::<JsObject>());
+    }
+    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+    Ok(JsValue::new_ptr(JsTag::Object, ptr))
+}
+
+fn dispatch_object_define_property(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let prop_name = args
+        .get(1)
+        .copied()
+        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    let desc_val = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+
+    if !obj_val.is_object() {
+        return Err(JsError::Type(
+            "Object.defineProperty called on non-object".into(),
+        ));
+    }
+    let ptr = obj_val
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+
+    // Extract value from descriptor
+    if desc_val.is_object()
+        && let Some(desc_ptr) = desc_val.as_ptr()
+    {
+        let desc: &JsObject = unsafe { &*desc_ptr.cast::<JsObject>() };
+        if let Some(val) = desc.get_property_by_name("value") {
+            obj.set_property_by_name(prop_name, val);
+        }
+    }
+    Ok(obj_val)
+}
+
+fn dispatch_object_get_prototype_of(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !obj_val.is_object() {
+        return Ok(JsValue::NULL);
+    }
+    let ptr = obj_val
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    match obj.get_proto() {
+        Some(proto_ptr) => Ok(JsValue::new_ptr(JsTag::Object, proto_ptr.cast::<u8>())),
+        None => Ok(JsValue::NULL),
+    }
+}
+
+fn dispatch_object_assign(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !target.is_object() {
+        return Err(JsError::Type("Object.assign called on non-object".into()));
+    }
+    let target_ptr = target
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+
+    for source_val in args.iter().skip(1) {
+        if source_val.is_null_or_undefined() {
+            continue;
+        }
+        if source_val.is_object()
+            && let Some(src_ptr) = source_val.as_ptr()
+        {
+            let src: &JsObject = unsafe { &*src_ptr.cast::<JsObject>() };
+            let target_obj: &mut JsObject = unsafe { &mut *target_ptr.cast::<JsObject>() };
+            for (key, val) in src.simple_props() {
+                if !key.starts_with("$$") {
+                    target_obj.set_property_by_name(key.clone(), *val);
+                }
+            }
+        }
+    }
+    Ok(target)
+}
+
+fn dispatch_array_is_array(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !val.is_object() {
+        return Ok(JsValue::FALSE);
+    }
+    let ptr = match val.as_ptr() {
+        Some(p) => p,
+        None => return Ok(JsValue::FALSE),
+    };
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    Ok(JsValue::new_bool(obj.class_id() == rjs_core::CLASS_ARRAY))
+}
+
+// -- Math methods --
+
+fn dispatch_math_unary(args: &[JsValue], f: fn(f64) -> f64) -> Result<JsValue, JsError> {
+    let n = args.first().copied().map_or(f64::NAN, value_to_number);
+    Ok(number_value(f(n)))
+}
+
+fn dispatch_math_max_min(args: &[JsValue], is_max: bool) -> Result<JsValue, JsError> {
+    if args.is_empty() {
+        return Ok(JsValue::new_float64(if is_max {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        }));
+    }
+    let mut result = value_to_number(args[0]);
+    for arg in args.iter().skip(1) {
+        let n = value_to_number(*arg);
+        if n.is_nan() {
+            return Ok(JsValue::new_float64(f64::NAN));
+        }
+        if is_max {
+            if n > result {
+                result = n;
+            }
+        } else if n < result {
+            result = n;
+        }
+    }
+    Ok(number_value(result))
+}
+
+fn dispatch_math_pow(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let base = args.first().copied().map_or(f64::NAN, value_to_number);
+    let exp = args.get(1).copied().map_or(f64::NAN, value_to_number);
+    Ok(number_value(base.powf(exp)))
+}
+
+// -- Number static methods --
+
+fn dispatch_number_is_nan(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    // Number.isNaN only returns true for actual NaN numbers (no coercion)
+    if val.is_float64()
+        && let Some(f) = val.as_float64()
+    {
+        return Ok(JsValue::new_bool(f.is_nan()));
+    }
+    Ok(JsValue::FALSE)
+}
+
+fn dispatch_number_is_finite(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if val.is_int() {
+        return Ok(JsValue::TRUE);
+    }
+    if val.is_float64()
+        && let Some(f) = val.as_float64()
+    {
+        return Ok(JsValue::new_bool(f.is_finite()));
+    }
+    Ok(JsValue::FALSE)
+}
+
+fn dispatch_number_is_integer(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if val.is_int() {
+        return Ok(JsValue::TRUE);
+    }
+    if val.is_float64()
+        && let Some(f) = val.as_float64()
+    {
+        return Ok(JsValue::new_bool(f.is_finite() && f.fract() == 0.0));
+    }
+    Ok(JsValue::FALSE)
+}
+
+// -- Helpers --
+
+/// Normalize an array/string index (supports negative indices).
+fn normalize_array_index(raw: f64, len: i32) -> usize {
+    if raw.is_nan() {
+        return 0;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let idx = raw as i32;
+    if idx < 0 {
+        let adjusted = len + idx;
+        if adjusted < 0 { 0 } else { adjusted as usize }
+    } else if idx > len {
+        len as usize
+    } else {
+        idx as usize
+    }
+}
+
+/// Build an array `JsValue` from a slice of elements (range).
+fn build_array_from_slice(
+    elements: &[JsValue],
+    start: usize,
+    end: usize,
+) -> Result<JsValue, JsError> {
+    if start >= end || start >= elements.len() {
+        return Ok(build_array_from_vec(&[]));
+    }
+    let actual_end = end.min(elements.len());
+    Ok(build_array_from_vec(&elements[start..actual_end]))
+}
+
+/// Build an array `JsValue` from a Vec of elements.
+fn build_array_from_vec(elements: &[JsValue]) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    #[allow(clippy::cast_possible_truncation)]
+    let data = rjs_core::ObjectData::Array {
+        length: elements.len() as u32,
+    };
+    let mut obj = rjs_core::JsObject::with_data(shape, rjs_core::CLASS_ARRAY, data);
+    for (i, elem) in elements.iter().enumerate() {
+        obj.set_property_by_name(i.to_string(), *elem);
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    obj.set_property_by_name("length".to_owned(), JsValue::new_int(elements.len() as i32));
+    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+    JsValue::new_ptr(JsTag::Object, ptr)
 }
 
 /// Marker offset for built-in function pointers.
@@ -1726,6 +2551,7 @@ fn call_eval(
         globals,
         this_val: JsValue::UNDEFINED,
         with_stack: Vec::new(),
+        last_prop_receiver: JsValue::UNDEFINED,
     };
 
     run_vm_loop(&mut eval_state, ctx, runtime)
@@ -2047,6 +2873,7 @@ fn exec_call_new(
             globals: state.globals,
             this_val,
             with_stack: Vec::new(),
+            last_prop_receiver: JsValue::UNDEFINED,
         };
 
         let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -2527,5 +3354,232 @@ mod tests {
     fn test_should_eval_this_in_constructor() {
         let result = eval_ok("function Foo() { this.x = 42; } var f = new Foo(); f.x;");
         assert_eq!(result.as_int(), Some(42));
+    }
+
+    // -- Built-in method tests --
+
+    #[test]
+    fn test_should_eval_string_length() {
+        let result = eval_ok("\"hello\".length;");
+        assert_eq!(result.as_int(), Some(5));
+    }
+
+    #[test]
+    fn test_should_eval_string_char_at() {
+        assert_eq!(eval_str("\"hello\".charAt(0);"), "h");
+        assert_eq!(eval_str("\"hello\".charAt(4);"), "o");
+    }
+
+    #[test]
+    fn test_should_eval_string_index_of() {
+        let result = eval_ok("\"hello world\".indexOf(\"world\");");
+        assert_eq!(result.as_int(), Some(6));
+        let result = eval_ok("\"hello\".indexOf(\"xyz\");");
+        assert_eq!(result.as_int(), Some(-1));
+    }
+
+    #[test]
+    fn test_should_eval_string_to_upper_case() {
+        assert_eq!(eval_str("\"hello\".toUpperCase();"), "HELLO");
+    }
+
+    #[test]
+    fn test_should_eval_string_to_lower_case() {
+        assert_eq!(eval_str("\"HELLO\".toLowerCase();"), "hello");
+    }
+
+    #[test]
+    fn test_should_eval_string_trim() {
+        assert_eq!(eval_str("\"  hello  \".trim();"), "hello");
+    }
+
+    #[test]
+    fn test_should_eval_string_includes() {
+        assert_eq!(
+            eval_ok("\"hello world\".includes(\"world\");"),
+            JsValue::TRUE
+        );
+        assert_eq!(
+            eval_ok("\"hello world\".includes(\"xyz\");"),
+            JsValue::FALSE
+        );
+    }
+
+    #[test]
+    fn test_should_eval_string_starts_with() {
+        assert_eq!(
+            eval_ok("\"hello world\".startsWith(\"hello\");"),
+            JsValue::TRUE
+        );
+        assert_eq!(
+            eval_ok("\"hello world\".startsWith(\"world\");"),
+            JsValue::FALSE
+        );
+    }
+
+    #[test]
+    fn test_should_eval_string_ends_with() {
+        assert_eq!(
+            eval_ok("\"hello world\".endsWith(\"world\");"),
+            JsValue::TRUE
+        );
+    }
+
+    #[test]
+    fn test_should_eval_string_slice() {
+        assert_eq!(eval_str("\"hello\".slice(1, 3);"), "el");
+        assert_eq!(eval_str("\"hello\".slice(-3);"), "llo");
+    }
+
+    #[test]
+    fn test_should_eval_string_replace() {
+        assert_eq!(
+            eval_str("\"hello world\".replace(\"world\", \"rust\");"),
+            "hello rust"
+        );
+    }
+
+    #[test]
+    fn test_should_eval_array_push() {
+        let result = eval_ok("var a = [1, 2]; a.push(3); a.length;");
+        assert_eq!(result.as_int(), Some(3));
+    }
+
+    #[test]
+    fn test_should_eval_array_pop() {
+        let result = eval_ok("var a = [1, 2, 3]; a.pop();");
+        assert_eq!(result.as_int(), Some(3));
+    }
+
+    #[test]
+    fn test_should_eval_array_join() {
+        assert_eq!(eval_str("var a = [1, 2, 3]; a.join(\"-\");"), "1-2-3");
+    }
+
+    #[test]
+    fn test_should_eval_array_index_of() {
+        let result = eval_ok("var a = [10, 20, 30]; a.indexOf(20);");
+        assert_eq!(result.as_int(), Some(1));
+    }
+
+    #[test]
+    fn test_should_eval_array_includes() {
+        assert_eq!(eval_ok("[1, 2, 3].includes(2);"), JsValue::TRUE);
+        assert_eq!(eval_ok("[1, 2, 3].includes(5);"), JsValue::FALSE);
+    }
+
+    #[test]
+    fn test_should_eval_object_keys() {
+        let result = eval_ok("var o = {a: 1, b: 2}; Object.keys(o).length;");
+        assert_eq!(result.as_int(), Some(2));
+    }
+
+    #[test]
+    fn test_should_eval_object_assign() {
+        let result = eval_ok("var a = {x: 1}; var b = {y: 2}; Object.assign(a, b); a.y;");
+        assert_eq!(result.as_int(), Some(2));
+    }
+
+    #[test]
+    fn test_should_eval_array_is_array() {
+        assert_eq!(eval_ok("Array.isArray([1, 2]);"), JsValue::TRUE);
+        assert_eq!(eval_ok("Array.isArray(42);"), JsValue::FALSE);
+    }
+
+    #[test]
+    fn test_should_eval_to_string_on_object() {
+        assert_eq!(eval_str("var o = {}; o.toString();"), "[object Object]");
+    }
+
+    #[test]
+    fn test_should_eval_has_own_property() {
+        assert_eq!(
+            eval_ok("var o = {x: 1}; o.hasOwnProperty(\"x\");"),
+            JsValue::TRUE
+        );
+        assert_eq!(
+            eval_ok("var o = {x: 1}; o.hasOwnProperty(\"y\");"),
+            JsValue::FALSE
+        );
+    }
+
+    #[test]
+    fn test_should_eval_math_abs() {
+        let result = eval_ok("Math.abs(-5);");
+        assert_eq!(result.as_int(), Some(5));
+    }
+
+    #[test]
+    fn test_should_eval_math_floor() {
+        let result = eval_ok("Math.floor(4.7);");
+        assert_eq!(result.as_int(), Some(4));
+    }
+
+    #[test]
+    fn test_should_eval_math_max() {
+        let result = eval_ok("Math.max(1, 3, 2);");
+        assert_eq!(result.as_int(), Some(3));
+    }
+
+    #[test]
+    fn test_should_eval_math_pi() {
+        let result = eval_ok("Math.PI;");
+        let f = result.as_float64();
+        assert!(f.is_some_and(|v| (v - std::f64::consts::PI).abs() < 1e-10));
+    }
+
+    #[test]
+    fn test_should_eval_number_is_nan() {
+        assert_eq!(eval_ok("Number.isNaN(NaN);"), JsValue::TRUE);
+        assert_eq!(eval_ok("Number.isNaN(42);"), JsValue::FALSE);
+        // Number.isNaN does not coerce (unlike global isNaN)
+        assert_eq!(eval_ok("Number.isNaN(undefined);"), JsValue::FALSE);
+    }
+
+    #[test]
+    fn test_should_eval_number_max_safe_integer() {
+        let result = eval_ok("Number.MAX_SAFE_INTEGER;");
+        assert_eq!(result.as_float64(), Some(9_007_199_254_740_991.0));
+    }
+
+    #[test]
+    fn test_should_eval_array_map() {
+        let result =
+            eval_ok("var a = [1, 2, 3]; var b = a.map(function(x) { return x * 2; }); b.length;");
+        assert_eq!(result.as_int(), Some(3));
+    }
+
+    #[test]
+    fn test_should_eval_array_filter() {
+        let result = eval_ok(
+            "var a = [1, 2, 3, 4]; var b = a.filter(function(x) { return x > 2; }); b.length;",
+        );
+        assert_eq!(result.as_int(), Some(2));
+    }
+
+    #[test]
+    fn test_should_eval_value_of() {
+        let result = eval_ok("var n = new Number(42); n.valueOf();");
+        assert_eq!(result.as_int(), Some(42));
+    }
+
+    #[test]
+    fn test_should_eval_error_to_string() {
+        assert_eq!(
+            eval_str("var e = new TypeError(\"oops\"); e.toString();"),
+            "TypeError: oops"
+        );
+    }
+
+    #[test]
+    fn test_should_eval_assert_same_value() {
+        // Verify the assert.sameValue harness bridge works
+        let result = eval(
+            "function Test262Error(message) { this.message = message; }\nfunction \
+             $assertSameValue(actual, expected) { if (actual !== expected) { throw new \
+             Test262Error(\"not same\"); } }\nfunction assert(condition) { if (!condition) { \
+             throw new Test262Error(\"fail\"); } }\nassert.sameValue(1, 1);",
+        );
+        assert!(result.is_ok());
     }
 }

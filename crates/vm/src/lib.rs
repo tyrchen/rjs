@@ -8,6 +8,7 @@
 
 mod bytecode;
 mod interpreter;
+mod methods;
 mod opcode;
 
 pub use bytecode::{
