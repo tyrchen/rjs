@@ -4,13 +4,13 @@
 //! and a serializer that converts `JsValue` back to JSON strings. This
 //! implements the core of `JSON.parse()` and `JSON.stringify()`.
 
-use rjs_core::{JsError, JsValue};
+use rjs_core::{JsError, JsString, JsTag, JsValue};
 
 /// Parse a JSON string into a [`JsValue`].
 ///
-/// Supports numbers, strings, booleans, null, arrays (as nested structures),
-/// and objects. Arrays and objects are represented as `JsValue::UNDEFINED` stubs
-/// for now (full support requires runtime allocation).
+/// Supports numbers, strings (as heap-allocated `JsString`), booleans, and null.
+/// Arrays and objects are parsed for validation but represented as
+/// `JsValue::UNDEFINED` stubs (full support requires runtime allocation).
 ///
 /// # Errors
 ///
@@ -44,9 +44,8 @@ pub fn json_parse(text: &str) -> Result<JsValue, JsError> {
 
 /// Serialize a [`JsValue`] to a JSON string.
 ///
-/// Handles numbers, strings (from int char codes), booleans, null, and undefined.
-/// Objects and arrays are serialized as stubs since full support requires runtime
-/// property enumeration.
+/// Handles numbers, strings, booleans, null, and undefined.
+/// Objects and arrays require runtime context for property enumeration.
 ///
 /// # Errors
 ///
@@ -255,13 +254,9 @@ impl<'a> JsonParser<'a> {
             }
         }
 
-        // For now, return as an int encoding the length since we cannot create
-        // heap-allocated JsString values without a runtime. We store a sentinel
-        // to indicate it was a string parse.
-        // In a full implementation, this would return JsValue::new_ptr(JsTag::String, ...).
-        // For now, we return UNDEFINED as a placeholder for string values.
-        let _ = buf;
-        Ok(JsValue::UNDEFINED)
+        let js_str = Box::new(JsString::from(buf.as_str()));
+        let ptr = Box::into_raw(js_str).cast::<u8>();
+        Ok(JsValue::new_ptr(JsTag::String, ptr))
     }
 
     fn parse_escape(&mut self) -> Result<char, JsError> {
@@ -384,11 +379,38 @@ fn stringify_value(value: &JsValue) -> Result<String, JsError> {
         // but in arrays they become "null". We return an error here for clarity.
         return Err(JsError::Type("undefined is not valid JSON".into()));
     }
-    // Objects and strings would require runtime context to enumerate properties
-    // or extract string data. Return a stub.
+    if value.is_string()
+        && let Some(ptr) = value.as_ptr()
+    {
+        let js_str: &JsString = unsafe { &*ptr.cast::<JsString>() };
+        let s = js_str.to_rust_string();
+        return Ok(format!("\"{}\"", escape_json_string(&s)));
+    }
+    // Objects and arrays would require runtime context to enumerate properties.
     Err(JsError::Type(
         "cannot serialize this value type to JSON without runtime context".into(),
     ))
+}
+
+/// Escape a string for JSON output, handling special characters.
+fn escape_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            c if c < '\u{0020}' => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -458,16 +480,27 @@ mod tests {
         assert!(json_parse("{missing_quotes: 1}").is_err());
     }
 
+    /// Helper to extract the Rust string from a parsed JSON string value.
+    fn extract_string(val: &JsValue) -> String {
+        assert!(val.is_string(), "expected string value, got {val:?}");
+        let ptr = val.as_ptr().expect("string should have pointer");
+        let js_str: &JsString = unsafe { &*ptr.cast::<JsString>() };
+        js_str.to_rust_string()
+    }
+
     #[test]
     fn test_should_parse_string() {
-        // Strings parse correctly but return UNDEFINED stub
-        assert!(json_parse("\"hello\"").is_ok());
+        let val = json_parse("\"hello\"").expect("parse failed");
+        assert_eq!(extract_string(&val), "hello");
     }
 
     #[test]
     fn test_should_parse_string_with_escapes() {
-        assert!(json_parse("\"hello\\nworld\"").is_ok());
-        assert!(json_parse("\"\\u0041\"").is_ok());
+        let val = json_parse("\"hello\\nworld\"").expect("parse failed");
+        assert_eq!(extract_string(&val), "hello\nworld");
+
+        let val = json_parse("\"\\u0041\"").expect("parse failed");
+        assert_eq!(extract_string(&val), "A");
     }
 
     #[test]
@@ -540,5 +573,20 @@ mod tests {
     #[test]
     fn test_should_reject_stringify_undefined() {
         assert!(json_stringify(&JsValue::UNDEFINED).is_err());
+    }
+
+    #[test]
+    fn test_should_stringify_string() {
+        let val = json_parse("\"hello\"").expect("parse failed");
+        assert_eq!(json_stringify(&val).expect("stringify failed"), "\"hello\"");
+    }
+
+    #[test]
+    fn test_should_stringify_string_with_escapes() {
+        let val = json_parse("\"hello\\nworld\"").expect("parse failed");
+        assert_eq!(
+            json_stringify(&val).expect("stringify failed"),
+            "\"hello\\nworld\""
+        );
     }
 }

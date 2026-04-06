@@ -304,3 +304,28 @@ fn test_should_eval_shift_operations() {
     assert_eq!(eval("1 << 3;").as_int(), Some(8));
     assert_eq!(eval("8 >> 2;").as_int(), Some(2));
 }
+
+// ---------------------------------------------------------------------------
+// Object literals and property access
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_should_run_object_literal() {
+    assert_val_int("var a = {}; a.x = 1; a.x;", 1);
+    assert_val_int("var a = {}; a.x = 10; a.x + 5;", 15);
+}
+
+#[test]
+fn test_should_run_object_property_access() {
+    assert_str("var a = {}; typeof a;", "object");
+}
+
+#[test]
+fn test_should_run_object_literal_with_properties() {
+    assert_val_int("var a = {x: 1, y: 2}; a.x + a.y;", 3);
+}
+
+#[test]
+fn test_should_run_object_property_reassignment() {
+    assert_val_int("var a = {}; a.x = 5; a.x = 10; a.x;", 10);
+}

@@ -21,7 +21,16 @@ enum LhsTarget {
     Local(u16),
     /// A global variable with the given constant-pool index.
     Global(u32),
-    /// Unknown or unsupported LHS (e.g. property access).
+    /// A property access: the bytecode before the trailing GetProp pushes the
+    /// object, and `atom_idx` is the constant-pool index of the property name.
+    /// `obj_end` is the byte offset where the GetProp opcode begins (so we can
+    /// truncate and re-emit SetProp).
+    Property { obj_end: usize, atom_idx: u32 },
+    /// A computed element access: the bytecode before the trailing GetElem pushes
+    /// the object and key. `elem_start` is the byte offset where the GetElem
+    /// opcode begins.
+    Element { elem_start: usize },
+    /// Unknown or unsupported LHS.
     Unknown,
 }
 
@@ -1373,6 +1382,33 @@ impl<'src> Parser<'src> {
                     self.emit_op(Op::SetGlobal);
                     self.emit_u32(const_idx);
                 }
+                LhsTarget::Property { obj_end, atom_idx } => {
+                    // Truncate the trailing GetProp, leaving the object on the stack.
+                    self.bytecode.truncate(obj_end);
+                    if op != Token::Eq {
+                        // Compound: duplicate the object, get old value, emit RHS, apply op.
+                        self.emit_op(Op::Dup);
+                        self.emit_op(Op::GetProp);
+                        self.emit_u32(atom_idx);
+                        self.parse_assignment_expr()?;
+                        self.emit_compound_op(&op);
+                    } else {
+                        self.parse_assignment_expr()?;
+                    }
+                    self.emit_op(Op::SetProp);
+                    self.emit_u32(atom_idx);
+                }
+                LhsTarget::Element { elem_start } => {
+                    // Truncate the trailing GetElem, leaving object and key on the stack.
+                    self.bytecode.truncate(elem_start);
+                    // Compound element assignment is not yet supported; emit simple
+                    // assignment for all element assignment operators.
+                    self.parse_assignment_expr()?;
+                    if op != Token::Eq {
+                        self.emit_compound_op(&op);
+                    }
+                    self.emit_op(Op::SetElem);
+                }
                 LhsTarget::Unknown => {
                     self.parse_assignment_expr()?;
                     if op != Token::Eq {
@@ -1385,7 +1421,7 @@ impl<'src> Parser<'src> {
     }
 
     /// Inspect the bytecode emitted for the LHS expression to determine the
-    /// assignment target (local variable slot or global name constant index).
+    /// assignment target (local variable slot, global name, property, or element).
     fn extract_lhs_target(&self, bc_start: usize) -> LhsTarget {
         let bc = &self.bytecode[bc_start..];
         if bc.len() == 3 && bc[0] == Op::GetLocal as u8 {
@@ -1394,6 +1430,14 @@ impl<'src> Parser<'src> {
         } else if bc.len() == 5 && bc[0] == Op::GetGlobal as u8 {
             let idx = u32::from_le_bytes([bc[1], bc[2], bc[3], bc[4]]);
             LhsTarget::Global(idx)
+        } else if bc.len() >= 5 && bc[bc.len() - 5] == Op::GetProp as u8 {
+            let tail = &bc[bc.len() - 4..];
+            let atom_idx = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
+            let obj_end = bc_start + bc.len() - 5;
+            LhsTarget::Property { obj_end, atom_idx }
+        } else if !bc.is_empty() && bc[bc.len() - 1] == Op::GetElem as u8 {
+            let elem_start = bc_start + bc.len() - 1;
+            LhsTarget::Element { elem_start }
         } else {
             LhsTarget::Unknown
         }

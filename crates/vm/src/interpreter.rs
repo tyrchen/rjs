@@ -4,7 +4,7 @@
 //! using a stack-based virtual machine. It handles arithmetic, comparisons,
 //! control flow, variable access, and basic object operations.
 
-use rjs_core::{JsContext, JsError, JsRuntime, JsTag, JsValue};
+use rjs_core::{JsContext, JsError, JsObject, JsRuntime, JsString, JsTag, JsValue};
 use rjs_parser::{Op, ParsedFunction};
 
 /// The bytecode interpreter.
@@ -127,7 +127,8 @@ fn run_vm_loop(
             Some(Op::Le) => exec_comparison(state, CmpOp::Le)?,
             Some(Op::Gt) => exec_comparison(state, CmpOp::Gt)?,
             Some(Op::Ge) => exec_comparison(state, CmpOp::Ge)?,
-            Some(Op::InstanceOf | Op::In) => exec_stub_binary(state)?,
+            Some(Op::InstanceOf) => exec_instanceof(state)?,
+            Some(Op::In) => exec_in(state)?,
             Some(Op::Neg) => exec_neg(state)?,
             Some(Op::Pos) => exec_pos(state)?,
             Some(Op::Not) => exec_log_not(state)?,
@@ -153,7 +154,7 @@ fn run_vm_loop(
             }
             Some(Op::Dup) => exec_dup(state)?,
             Some(Op::Swap) => exec_swap(state)?,
-            Some(Op::NewObject) => state.stack.push(JsValue::UNDEFINED),
+            Some(Op::NewObject) => exec_new_object(state)?,
             Some(Op::NewArray) => exec_new_array(state)?,
             Some(Op::DefineProperty) => exec_define_property(state)?,
             Some(Op::PushCatch) => exec_push_catch(state)?,
@@ -448,33 +449,78 @@ fn exec_set_global(
 }
 
 fn exec_get_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
-    let _atom_idx = read_u32(state)?;
-    let _obj = stack_pop(&mut state.stack)?;
-    // Property access not yet fully implemented; push undefined
-    state.stack.push(JsValue::UNDEFINED);
+    let atom_idx = read_u32(state)?;
+    let obj_val = stack_pop(&mut state.stack)?;
+
+    if obj_val.is_object() {
+        let name = get_constant_string_name(state, atom_idx);
+        let obj_ptr = obj_val
+            .as_ptr()
+            .ok_or_else(|| JsError::Type("not an object".into()))?;
+        let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+        if let Some(val) = obj.get_property_by_name(&name) {
+            state.stack.push(val);
+        } else {
+            state.stack.push(JsValue::UNDEFINED);
+        }
+    } else {
+        state.stack.push(JsValue::UNDEFINED);
+    }
     Ok(())
 }
 
 fn exec_set_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
-    let _atom_idx = read_u32(state)?;
-    let _val = stack_pop(&mut state.stack)?;
-    let _obj = stack_pop(&mut state.stack)?;
-    // Property set not yet fully implemented; push the value back
-    state.stack.push(_val);
+    let atom_idx = read_u32(state)?;
+    let val = stack_pop(&mut state.stack)?;
+    let obj_val = stack_pop(&mut state.stack)?;
+
+    if obj_val.is_object() {
+        let name = get_constant_string_name(state, atom_idx);
+        let obj_ptr = obj_val
+            .as_ptr()
+            .ok_or_else(|| JsError::Type("not an object".into()))?;
+        let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+        obj.set_property_by_name(name, val);
+    }
+    // SetProp leaves the value on the stack (assignment expression value).
+    state.stack.push(val);
     Ok(())
 }
 
 fn exec_get_elem(state: &mut VmState<'_>) -> Result<(), JsError> {
-    let _key = stack_pop(&mut state.stack)?;
-    let _obj = stack_pop(&mut state.stack)?;
-    state.stack.push(JsValue::UNDEFINED);
+    let key = stack_pop(&mut state.stack)?;
+    let obj_val = stack_pop(&mut state.stack)?;
+
+    if obj_val.is_object() {
+        let name = js_value_to_property_key(key);
+        let obj_ptr = obj_val
+            .as_ptr()
+            .ok_or_else(|| JsError::Type("not an object".into()))?;
+        let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+        if let Some(val) = obj.get_property_by_name(&name) {
+            state.stack.push(val);
+        } else {
+            state.stack.push(JsValue::UNDEFINED);
+        }
+    } else {
+        state.stack.push(JsValue::UNDEFINED);
+    }
     Ok(())
 }
 
 fn exec_set_elem(state: &mut VmState<'_>) -> Result<(), JsError> {
     let val = stack_pop(&mut state.stack)?;
-    let _key = stack_pop(&mut state.stack)?;
-    let _obj = stack_pop(&mut state.stack)?;
+    let key = stack_pop(&mut state.stack)?;
+    let obj_val = stack_pop(&mut state.stack)?;
+
+    if obj_val.is_object() {
+        let name = js_value_to_property_key(key);
+        let obj_ptr = obj_val
+            .as_ptr()
+            .ok_or_else(|| JsError::Type("not an object".into()))?;
+        let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+        obj.set_property_by_name(name, val);
+    }
     state.stack.push(val);
     Ok(())
 }
@@ -753,11 +799,44 @@ fn exec_comparison(state: &mut VmState<'_>, op: CmpOp) -> Result<(), JsError> {
     Ok(())
 }
 
-/// Stub for instanceof/in -- pops two operands, pushes false.
-fn exec_stub_binary(state: &mut VmState<'_>) -> Result<(), JsError> {
-    let _b = stack_pop(&mut state.stack)?;
-    let _a = stack_pop(&mut state.stack)?;
+/// `instanceof` operator: check if rhs.prototype is in lhs's prototype chain.
+///
+/// For now, returns false for non-objects since prototype chains are not yet
+/// wired through the runtime.
+fn exec_instanceof(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let rhs = stack_pop(&mut state.stack)?;
+    let lhs = stack_pop(&mut state.stack)?;
+
+    // Both must be objects for instanceof to be meaningful.
+    // Without prototype chain wiring, we return false.
+    let _ = (lhs, rhs);
     state.stack.push(JsValue::FALSE);
+    Ok(())
+}
+
+/// `in` operator: check if a property name exists on an object.
+fn exec_in(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let obj_val = stack_pop(&mut state.stack)?;
+    let key = stack_pop(&mut state.stack)?;
+
+    if !obj_val.is_object() {
+        return Err(JsError::Type(
+            "right-hand side of 'in' must be an object".into(),
+        ));
+    }
+
+    let name = js_value_to_property_key(key);
+    let obj_ptr = obj_val
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+
+    let result = obj.has_property_by_name(&name);
+    state.stack.push(if result {
+        JsValue::TRUE
+    } else {
+        JsValue::FALSE
+    });
     Ok(())
 }
 
@@ -835,6 +914,63 @@ fn make_string_value(s: &str) -> JsValue {
     let js_str = Box::new(JsString::from(s));
     let ptr = Box::into_raw(js_str).cast::<u8>();
     JsValue::new_ptr(JsTag::String, ptr)
+}
+
+/// Create a new empty JavaScript object and push it onto the stack.
+fn exec_new_object(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let shape = rjs_core::Shape::new(None);
+    let obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    let obj_ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+    state.stack.push(JsValue::new_ptr(JsTag::Object, obj_ptr));
+    Ok(())
+}
+
+/// Extract a property name string from the constant pool at the given index.
+///
+/// The constant pool stores string constants as `JsValue` pointers with the
+/// `String` tag. This function dereferences the pointer to read the string.
+fn get_constant_string_name(state: &VmState<'_>, atom_idx: u32) -> String {
+    let idx = atom_idx as usize;
+    if idx < state.constants.len() {
+        let constant = state.constants[idx];
+        if constant.is_string()
+            && let Some(ptr) = constant.as_ptr()
+        {
+            let js_str: &JsString = unsafe { &*ptr.cast::<JsString>() };
+            return js_str.to_rust_string();
+        }
+    }
+    // Fallback: use the index as the name if the constant is not a string.
+    atom_idx.to_string()
+}
+
+/// Convert a `JsValue` to a string suitable for use as a property key.
+fn js_value_to_property_key(key: JsValue) -> String {
+    if key.is_string()
+        && let Some(ptr) = key.as_ptr()
+    {
+        let js_str: &JsString = unsafe { &*ptr.cast::<JsString>() };
+        return js_str.to_rust_string();
+    }
+    if let Some(i) = key.as_int() {
+        return i.to_string();
+    }
+    if let Some(f) = key.as_float64() {
+        if f.is_nan() {
+            return "NaN".to_owned();
+        }
+        if f.is_infinite() {
+            return if f > 0.0 { "Infinity" } else { "-Infinity" }.to_owned();
+        }
+        return format!("{f}");
+    }
+    if let Some(b) = key.as_bool() {
+        return if b { "true" } else { "false" }.to_owned();
+    }
+    if key.is_null() {
+        return "null".to_owned();
+    }
+    "undefined".to_owned()
 }
 
 fn exec_void(state: &mut VmState<'_>) -> Result<(), JsError> {
@@ -1001,20 +1137,46 @@ fn exec_swap(state: &mut VmState<'_>) -> Result<(), JsError> {
 
 fn exec_new_array(state: &mut VmState<'_>) -> Result<(), JsError> {
     let count = read_u16(state)? as usize;
-    // Pop N elements (array creation stub)
+    // Pop N elements in reverse order.
+    let mut elements = Vec::with_capacity(count);
     for _ in 0..count {
-        stack_pop(&mut state.stack)?;
+        elements.push(stack_pop(&mut state.stack)?);
     }
-    // Push a placeholder for the array object
-    state.stack.push(JsValue::UNDEFINED);
+    elements.reverse();
+
+    // Create an array object with indexed properties.
+    let shape = rjs_core::Shape::new(None);
+    #[allow(clippy::cast_possible_truncation)]
+    let data = rjs_core::ObjectData::Array {
+        length: count as u32,
+    };
+    let mut obj = rjs_core::JsObject::with_data(shape, rjs_core::CLASS_ARRAY, data);
+    for (i, elem) in elements.into_iter().enumerate() {
+        obj.set_property_by_name(i.to_string(), elem);
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    obj.set_property_by_name("length".to_owned(), JsValue::new_int(count as i32));
+
+    let obj_ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+    state.stack.push(JsValue::new_ptr(JsTag::Object, obj_ptr));
     Ok(())
 }
 
 fn exec_define_property(state: &mut VmState<'_>) -> Result<(), JsError> {
     // Stack: ... obj key value -> ... obj
-    let _value = stack_pop(&mut state.stack)?;
-    let _key = stack_pop(&mut state.stack)?;
-    // The object stays on the stack (it was pushed by NewObject)
+    let value = stack_pop(&mut state.stack)?;
+    let key = stack_pop(&mut state.stack)?;
+    let obj_val = stack_peek(&state.stack)?;
+
+    if obj_val.is_object() {
+        let name = js_value_to_property_key(key);
+        let obj_ptr = obj_val
+            .as_ptr()
+            .ok_or_else(|| JsError::Type("not an object".into()))?;
+        let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+        obj.set_property_by_name(name, value);
+    }
+    // The object remains on the stack.
     Ok(())
 }
 

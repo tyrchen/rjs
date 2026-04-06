@@ -12,7 +12,7 @@
 //! (configurable, enumerable, writable, getter/setter) follow the ECMAScript
 //! specification.
 
-use std::fmt;
+use std::{collections::HashMap, fmt};
 
 use crate::{
     atom::Atom,
@@ -442,6 +442,10 @@ pub struct JsObject {
     class_id: ClassId,
     extensible: bool,
     data: ObjectData,
+    /// Simple string-keyed property map used by the interpreter for runtime
+    /// property access before the full atom-based property system is wired
+    /// through the entire pipeline.
+    simple_props: HashMap<String, JsValue>,
 }
 
 impl JsObject {
@@ -457,6 +461,7 @@ impl JsObject {
             class_id,
             extensible: true,
             data: ObjectData::None,
+            simple_props: HashMap::new(),
         }
     }
 
@@ -470,6 +475,7 @@ impl JsObject {
             class_id,
             extensible: true,
             data,
+            simple_props: HashMap::new(),
         }
     }
 
@@ -562,6 +568,55 @@ impl JsObject {
     #[inline]
     pub fn property_count(&self) -> usize {
         self.properties.len()
+    }
+
+    /// Look up a property by string name using the simple property map.
+    ///
+    /// This is a pragmatic bridge for the interpreter to use before the full
+    /// atom-based property system is wired through the entire pipeline.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rjs_core::{Shape, JsObject, CLASS_OBJECT, JsValue};
+    ///
+    /// let shape = Shape::new(None);
+    /// let mut obj = JsObject::new(shape, CLASS_OBJECT);
+    /// obj.set_property_by_name("x".to_owned(), JsValue::new_int(42));
+    /// assert_eq!(obj.get_property_by_name("x"), Some(JsValue::new_int(42)));
+    /// ```
+    #[inline]
+    pub fn get_property_by_name(&self, name: &str) -> Option<JsValue> {
+        self.simple_props.get(name).copied()
+    }
+
+    /// Set a property by string name using the simple property map.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rjs_core::{Shape, JsObject, CLASS_OBJECT, JsValue};
+    ///
+    /// let shape = Shape::new(None);
+    /// let mut obj = JsObject::new(shape, CLASS_OBJECT);
+    /// obj.set_property_by_name("y".to_owned(), JsValue::new_int(10));
+    /// assert_eq!(obj.get_property_by_name("y"), Some(JsValue::new_int(10)));
+    /// ```
+    #[inline]
+    pub fn set_property_by_name(&mut self, name: String, value: JsValue) {
+        self.simple_props.insert(name, value);
+    }
+
+    /// Check if a property exists by string name.
+    #[inline]
+    pub fn has_property_by_name(&self, name: &str) -> bool {
+        self.simple_props.contains_key(name)
+    }
+
+    /// Get a reference to the simple properties map.
+    #[inline]
+    pub fn simple_props(&self) -> &HashMap<String, JsValue> {
+        &self.simple_props
     }
 }
 
