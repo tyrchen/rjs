@@ -1,0 +1,1351 @@
+//! JavaScript tokenizer (lexer).
+//!
+//! The [`Lexer`] scans UTF-8 source bytes and produces a stream of [`Token`]s.
+//! It handles whitespace and comment skipping, number and string literal parsing,
+//! template literals, identifier and keyword recognition, and all ES2024 operators
+//! and punctuation. Line/column tracking is maintained for error reporting.
+
+use crate::{
+    error::LexError,
+    token::{Token, lookup_keyword},
+};
+
+/// A JavaScript lexer that produces tokens from UTF-8 source bytes.
+///
+/// # Examples
+///
+/// ```
+/// use rjs_parser::Lexer;
+/// use rjs_parser::token::Token;
+///
+/// let mut lexer = Lexer::new(b"let x = 42;");
+/// let tok = lexer.next_token().unwrap();
+/// assert_eq!(tok, Token::Let);
+/// ```
+#[derive(Debug)]
+pub struct Lexer<'src> {
+    source: &'src [u8],
+    pos: usize,
+    line: u32,
+    col: u32,
+    had_newline: bool,
+}
+
+impl<'src> Lexer<'src> {
+    /// Create a new lexer for the given UTF-8 source bytes.
+    pub fn new(source: &'src [u8]) -> Self {
+        Self {
+            source,
+            pos: 0,
+            line: 1,
+            col: 1,
+            had_newline: false,
+        }
+    }
+
+    /// Get the current 1-based line number.
+    pub fn line(&self) -> u32 {
+        self.line
+    }
+
+    /// Get the current 1-based column number.
+    pub fn col(&self) -> u32 {
+        self.col
+    }
+
+    /// Returns `true` if a newline was encountered before the last token.
+    ///
+    /// This is used by the parser for automatic semicolon insertion (ASI).
+    pub fn had_newline(&self) -> bool {
+        self.had_newline
+    }
+
+    /// Scan and return the next token.
+    ///
+    /// # Errors
+    ///
+    /// Returns `LexError` on invalid characters, unterminated strings/comments,
+    /// or malformed numeric literals.
+    pub fn next_token(&mut self) -> Result<Token, LexError> {
+        self.had_newline = false;
+        self.skip_whitespace_and_comments()?;
+
+        if self.pos >= self.source.len() {
+            return Ok(Token::Eof);
+        }
+
+        let ch = self.source[self.pos];
+        match ch {
+            b'0'..=b'9' => self.scan_number(),
+            b'"' | b'\'' => self.scan_string(ch),
+            b'`' => self.scan_template(),
+            b'#' => self.scan_private_name(),
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => self.scan_identifier(),
+            _ if ch >= 0x80 && is_utf8_id_start(self.source, self.pos) => self.scan_identifier(),
+            _ => self.scan_punctuation(),
+        }
+    }
+
+    // -- Whitespace and comment skipping --
+
+    fn skip_whitespace_and_comments(&mut self) -> Result<(), LexError> {
+        loop {
+            self.skip_whitespace();
+            if self.pos + 1 < self.source.len() && self.source[self.pos] == b'/' {
+                match self.source[self.pos + 1] {
+                    b'/' => {
+                        self.skip_line_comment();
+                        continue;
+                    }
+                    b'*' => {
+                        self.skip_block_comment()?;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            break;
+        }
+        Ok(())
+    }
+
+    fn skip_whitespace(&mut self) {
+        while self.pos < self.source.len() {
+            match self.source[self.pos] {
+                b' ' | b'\t' | b'\r' | 0x0C => {
+                    self.pos += 1;
+                    self.col += 1;
+                }
+                b'\n' => {
+                    self.pos += 1;
+                    self.line += 1;
+                    self.col = 1;
+                    self.had_newline = true;
+                }
+                // Unicode BOM / NBSP etc. handled minimally
+                0xC2 if self.pos + 1 < self.source.len() && self.source[self.pos + 1] == 0xA0 => {
+                    self.pos += 2;
+                    self.col += 1;
+                }
+                0xEF if self.pos + 2 < self.source.len()
+                    && self.source[self.pos + 1] == 0xBB
+                    && self.source[self.pos + 2] == 0xBF =>
+                {
+                    // UTF-8 BOM
+                    self.pos += 3;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn skip_line_comment(&mut self) {
+        self.pos += 2; // skip //
+        self.col += 2;
+        while self.pos < self.source.len() && self.source[self.pos] != b'\n' {
+            self.pos += 1;
+            self.col += 1;
+        }
+    }
+
+    fn skip_block_comment(&mut self) -> Result<(), LexError> {
+        let start_line = self.line;
+        let start_col = self.col;
+        self.pos += 2; // skip /*
+        self.col += 2;
+        loop {
+            if self.pos >= self.source.len() {
+                return Err(LexError::Syntax {
+                    line: start_line,
+                    col: start_col,
+                    message: "unterminated block comment".into(),
+                });
+            }
+            if self.source[self.pos] == b'*'
+                && self.pos + 1 < self.source.len()
+                && self.source[self.pos + 1] == b'/'
+            {
+                self.pos += 2;
+                self.col += 2;
+                return Ok(());
+            }
+            if self.source[self.pos] == b'\n' {
+                self.line += 1;
+                self.col = 1;
+                self.had_newline = true;
+            } else {
+                self.col += 1;
+            }
+            self.pos += 1;
+        }
+    }
+
+    // -- Number scanning --
+
+    fn scan_number(&mut self) -> Result<Token, LexError> {
+        let start = self.pos;
+        let start_col = self.col;
+
+        if self.source[self.pos] == b'0' && self.pos + 1 < self.source.len() {
+            match self.source[self.pos + 1] {
+                b'x' | b'X' => return self.scan_radix_number(start, 16),
+                b'o' | b'O' => return self.scan_radix_number(start, 8),
+                b'b' | b'B' => return self.scan_radix_number(start, 2),
+                _ => {}
+            }
+        }
+
+        // Decimal integer part
+        self.scan_decimal_digits();
+
+        // Fractional part
+        if self.pos < self.source.len() && self.source[self.pos] == b'.' {
+            // Check that the next char is a digit (to avoid confusing `1.toString`)
+            if self.pos + 1 < self.source.len() && self.source[self.pos + 1].is_ascii_digit() {
+                self.pos += 1;
+                self.col += 1;
+                self.scan_decimal_digits();
+            } else if self.pos + 1 >= self.source.len()
+                || !self.source[self.pos + 1].is_ascii_alphanumeric()
+            {
+                // `1.` at end or before non-alphanumeric
+                self.pos += 1;
+                self.col += 1;
+            }
+        }
+
+        // Exponent part
+        if self.pos < self.source.len()
+            && (self.source[self.pos] == b'e' || self.source[self.pos] == b'E')
+        {
+            self.pos += 1;
+            self.col += 1;
+            if self.pos < self.source.len()
+                && (self.source[self.pos] == b'+' || self.source[self.pos] == b'-')
+            {
+                self.pos += 1;
+                self.col += 1;
+            }
+            if self.pos >= self.source.len() || !self.source[self.pos].is_ascii_digit() {
+                return Err(LexError::Syntax {
+                    line: self.line,
+                    col: start_col,
+                    message: "expected digit after exponent".into(),
+                });
+            }
+            self.scan_decimal_digits();
+        }
+
+        // BigInt suffix
+        if self.pos < self.source.len() && self.source[self.pos] == b'n' {
+            self.pos += 1;
+            self.col += 1;
+            let text = build_number_string(&self.source[start..self.pos - 1]);
+            return Ok(Token::BigInt(text));
+        }
+
+        let text = build_number_string(&self.source[start..self.pos]);
+        let val: f64 = text.parse().map_err(|_| LexError::Syntax {
+            line: self.line,
+            col: start_col,
+            message: format!("invalid number literal: {text}"),
+        })?;
+        Ok(Token::Number(val))
+    }
+
+    fn scan_radix_number(&mut self, start: usize, radix: u32) -> Result<Token, LexError> {
+        let start_col = self.col;
+        self.pos += 2; // skip 0x/0o/0b
+        self.col += 2;
+
+        let digits_start = self.pos;
+        while self.pos < self.source.len() {
+            let ch = self.source[self.pos];
+            if ch == b'_' {
+                self.pos += 1;
+                self.col += 1;
+                continue;
+            }
+            let valid = match radix {
+                16 => ch.is_ascii_hexdigit(),
+                8 => (b'0'..=b'7').contains(&ch),
+                2 => ch == b'0' || ch == b'1',
+                _ => false,
+            };
+            if !valid {
+                break;
+            }
+            self.pos += 1;
+            self.col += 1;
+        }
+
+        if self.pos == digits_start {
+            return Err(LexError::Syntax {
+                line: self.line,
+                col: start_col,
+                message: "expected digits after numeric prefix".into(),
+            });
+        }
+
+        // BigInt suffix
+        if self.pos < self.source.len() && self.source[self.pos] == b'n' {
+            self.pos += 1;
+            self.col += 1;
+            let text = build_number_string(&self.source[start..self.pos - 1]);
+            return Ok(Token::BigInt(text));
+        }
+
+        let digits_str = build_number_string(&self.source[digits_start..self.pos]);
+        let val = u64::from_str_radix(&digits_str, radix).map_err(|_| LexError::Syntax {
+            line: self.line,
+            col: start_col,
+            message: "invalid numeric literal".into(),
+        })?;
+        Ok(Token::Number(val as f64))
+    }
+
+    fn scan_decimal_digits(&mut self) {
+        while self.pos < self.source.len() {
+            let ch = self.source[self.pos];
+            if ch.is_ascii_digit() || ch == b'_' {
+                self.pos += 1;
+                self.col += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    // -- String scanning --
+
+    fn scan_string(&mut self, quote: u8) -> Result<Token, LexError> {
+        let start_line = self.line;
+        let start_col = self.col;
+        self.pos += 1; // skip opening quote
+        self.col += 1;
+
+        let mut value = String::new();
+        loop {
+            if self.pos >= self.source.len() {
+                return Err(LexError::Syntax {
+                    line: start_line,
+                    col: start_col,
+                    message: "unterminated string literal".into(),
+                });
+            }
+            let ch = self.source[self.pos];
+            if ch == quote {
+                self.pos += 1;
+                self.col += 1;
+                return Ok(Token::String(value));
+            }
+            if ch == b'\n' || ch == b'\r' {
+                return Err(LexError::Syntax {
+                    line: self.line,
+                    col: self.col,
+                    message: "unterminated string literal".into(),
+                });
+            }
+            if ch == b'\\' {
+                let esc = self.scan_escape_sequence()?;
+                value.push_str(&esc);
+            } else if ch >= 0x80 {
+                let (c, len) = decode_utf8_char(self.source, self.pos);
+                value.push(c);
+                self.pos += len;
+                self.col += 1;
+            } else {
+                value.push(ch as char);
+                self.pos += 1;
+                self.col += 1;
+            }
+        }
+    }
+
+    fn scan_escape_sequence(&mut self) -> Result<String, LexError> {
+        self.pos += 1; // skip backslash
+        self.col += 1;
+        if self.pos >= self.source.len() {
+            return Err(LexError::UnexpectedEof);
+        }
+        let ch = self.source[self.pos];
+        self.pos += 1;
+        self.col += 1;
+        match ch {
+            b'n' => Ok("\n".into()),
+            b't' => Ok("\t".into()),
+            b'r' => Ok("\r".into()),
+            b'\\' => Ok("\\".into()),
+            b'\'' => Ok("'".into()),
+            b'"' => Ok("\"".into()),
+            b'0' => Ok("\0".into()),
+            b'b' => Ok("\u{0008}".into()),
+            b'f' => Ok("\u{000C}".into()),
+            b'v' => Ok("\u{000B}".into()),
+            b'x' => {
+                let hi = self.hex_digit()?;
+                let lo = self.hex_digit()?;
+                let code = (hi << 4) | lo;
+                let mut buf = String::new();
+                buf.push(code as u8 as char);
+                Ok(buf)
+            }
+            b'u' => self.scan_unicode_escape(),
+            b'\n' => {
+                self.line += 1;
+                self.col = 1;
+                Ok(String::new())
+            }
+            b'\r' => {
+                self.line += 1;
+                self.col = 1;
+                // \r\n counts as one line continuation
+                if self.pos < self.source.len() && self.source[self.pos] == b'\n' {
+                    self.pos += 1;
+                }
+                Ok(String::new())
+            }
+            other => {
+                let mut s = String::new();
+                s.push(other as char);
+                Ok(s)
+            }
+        }
+    }
+
+    fn scan_unicode_escape(&mut self) -> Result<String, LexError> {
+        if self.pos < self.source.len() && self.source[self.pos] == b'{' {
+            // \u{HHHHH}
+            self.pos += 1;
+            self.col += 1;
+            let mut code: u32 = 0;
+            let mut count = 0;
+            while self.pos < self.source.len() && self.source[self.pos] != b'}' {
+                let d = self.hex_digit()?;
+                code = code * 16 + d;
+                count += 1;
+                if count > 6 {
+                    return Err(LexError::Syntax {
+                        line: self.line,
+                        col: self.col,
+                        message: "unicode escape too long".into(),
+                    });
+                }
+            }
+            if self.pos >= self.source.len() {
+                return Err(LexError::Syntax {
+                    line: self.line,
+                    col: self.col,
+                    message: "unterminated unicode escape".into(),
+                });
+            }
+            self.pos += 1; // skip }
+            self.col += 1;
+            let c = char::from_u32(code).ok_or_else(|| LexError::Syntax {
+                line: self.line,
+                col: self.col,
+                message: format!("invalid unicode code point: U+{code:04X}"),
+            })?;
+            let mut s = String::new();
+            s.push(c);
+            Ok(s)
+        } else {
+            // \uHHHH
+            let mut code: u32 = 0;
+            for _ in 0..4 {
+                let d = self.hex_digit()?;
+                code = code * 16 + d;
+            }
+            let c = char::from_u32(code).ok_or_else(|| LexError::Syntax {
+                line: self.line,
+                col: self.col,
+                message: format!("invalid unicode code point: U+{code:04X}"),
+            })?;
+            let mut s = String::new();
+            s.push(c);
+            Ok(s)
+        }
+    }
+
+    fn hex_digit(&mut self) -> Result<u32, LexError> {
+        if self.pos >= self.source.len() {
+            return Err(LexError::Syntax {
+                line: self.line,
+                col: self.col,
+                message: "expected hex digit".into(),
+            });
+        }
+        let ch = self.source[self.pos];
+        let val = match ch {
+            b'0'..=b'9' => u32::from(ch - b'0'),
+            b'a'..=b'f' => u32::from(ch - b'a') + 10,
+            b'A'..=b'F' => u32::from(ch - b'A') + 10,
+            _ => {
+                return Err(LexError::Syntax {
+                    line: self.line,
+                    col: self.col,
+                    message: format!("expected hex digit, got '{}'", ch as char),
+                });
+            }
+        };
+        self.pos += 1;
+        self.col += 1;
+        Ok(val)
+    }
+
+    // -- Template literal scanning --
+
+    fn scan_template(&mut self) -> Result<Token, LexError> {
+        let start_line = self.line;
+        let start_col = self.col;
+        self.pos += 1; // skip backtick
+        self.col += 1;
+
+        let mut parts = Vec::new();
+        let mut current = String::new();
+        let mut has_expr = false;
+
+        loop {
+            if self.pos >= self.source.len() {
+                return Err(LexError::Syntax {
+                    line: start_line,
+                    col: start_col,
+                    message: "unterminated template literal".into(),
+                });
+            }
+            let ch = self.source[self.pos];
+            match ch {
+                b'`' => {
+                    self.pos += 1;
+                    self.col += 1;
+                    parts.push(current);
+                    return Ok(Token::Template { parts, has_expr });
+                }
+                b'\\' => {
+                    let esc = self.scan_escape_sequence()?;
+                    current.push_str(&esc);
+                }
+                b'$' if self.pos + 1 < self.source.len() && self.source[self.pos + 1] == b'{' => {
+                    has_expr = true;
+                    parts.push(std::mem::take(&mut current));
+                    self.pos += 2; // skip ${
+                    self.col += 2;
+                    // Skip over the expression (count braces)
+                    let mut depth: u32 = 1;
+                    while self.pos < self.source.len() && depth > 0 {
+                        match self.source[self.pos] {
+                            b'{' => depth += 1,
+                            b'}' => depth -= 1,
+                            b'\n' => {
+                                self.line += 1;
+                                self.col = 0;
+                            }
+                            _ => {}
+                        }
+                        if depth > 0 {
+                            self.pos += 1;
+                            self.col += 1;
+                        }
+                    }
+                    if depth > 0 {
+                        return Err(LexError::Syntax {
+                            line: self.line,
+                            col: self.col,
+                            message: "unterminated template expression".into(),
+                        });
+                    }
+                    self.pos += 1; // skip closing }
+                    self.col += 1;
+                }
+                b'\n' => {
+                    current.push('\n');
+                    self.pos += 1;
+                    self.line += 1;
+                    self.col = 1;
+                }
+                _ if ch >= 0x80 => {
+                    let (c, len) = decode_utf8_char(self.source, self.pos);
+                    current.push(c);
+                    self.pos += len;
+                    self.col += 1;
+                }
+                _ => {
+                    current.push(ch as char);
+                    self.pos += 1;
+                    self.col += 1;
+                }
+            }
+        }
+    }
+
+    // -- Identifier scanning --
+
+    fn scan_identifier(&mut self) -> Result<Token, LexError> {
+        let start = self.pos;
+        // Consume first character
+        if self.source[self.pos] >= 0x80 {
+            let (_, len) = decode_utf8_char(self.source, self.pos);
+            self.pos += len;
+            self.col += 1;
+        } else {
+            self.pos += 1;
+            self.col += 1;
+        }
+        // Consume continuation characters
+        while self.pos < self.source.len() {
+            let ch = self.source[self.pos];
+            if ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'$' {
+                self.pos += 1;
+                self.col += 1;
+            } else if ch >= 0x80 && is_utf8_id_continue(self.source, self.pos) {
+                let (_, len) = decode_utf8_char(self.source, self.pos);
+                self.pos += len;
+                self.col += 1;
+            } else {
+                break;
+            }
+        }
+
+        let name =
+            std::str::from_utf8(&self.source[start..self.pos]).map_err(|_| LexError::Syntax {
+                line: self.line,
+                col: self.col,
+                message: "invalid UTF-8 in identifier".into(),
+            })?;
+
+        if let Some(kw) = lookup_keyword(name) {
+            Ok(kw)
+        } else {
+            Ok(Token::Ident(name.to_owned()))
+        }
+    }
+
+    fn scan_private_name(&mut self) -> Result<Token, LexError> {
+        self.pos += 1; // skip #
+        self.col += 1;
+        if self.pos >= self.source.len() {
+            return Err(LexError::Syntax {
+                line: self.line,
+                col: self.col,
+                message: "expected identifier after #".into(),
+            });
+        }
+        let ch = self.source[self.pos];
+        if !ch.is_ascii_alphabetic() && ch != b'_' && ch != b'$' && ch < 0x80 {
+            return Err(LexError::Syntax {
+                line: self.line,
+                col: self.col,
+                message: "expected identifier after #".into(),
+            });
+        }
+        let start = self.pos;
+        while self.pos < self.source.len() {
+            let c = self.source[self.pos];
+            if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' {
+                self.pos += 1;
+                self.col += 1;
+            } else if c >= 0x80 && is_utf8_id_continue(self.source, self.pos) {
+                let (_, len) = decode_utf8_char(self.source, self.pos);
+                self.pos += len;
+                self.col += 1;
+            } else {
+                break;
+            }
+        }
+        let name =
+            std::str::from_utf8(&self.source[start..self.pos]).map_err(|_| LexError::Syntax {
+                line: self.line,
+                col: self.col,
+                message: "invalid UTF-8 in private name".into(),
+            })?;
+        Ok(Token::PrivateName(name.to_owned()))
+    }
+
+    // -- Punctuation and operator scanning --
+
+    fn scan_punctuation(&mut self) -> Result<Token, LexError> {
+        let ch = self.source[self.pos];
+        self.pos += 1;
+        self.col += 1;
+
+        match ch {
+            b'(' => Ok(Token::LParen),
+            b')' => Ok(Token::RParen),
+            b'[' => Ok(Token::LBracket),
+            b']' => Ok(Token::RBracket),
+            b'{' => Ok(Token::LBrace),
+            b'}' => Ok(Token::RBrace),
+            b',' => Ok(Token::Comma),
+            b';' => Ok(Token::Semicolon),
+            b':' => Ok(Token::Colon),
+            b'~' => Ok(Token::Tilde),
+            b'.' => self.scan_dot(),
+            b'+' => self.scan_plus(),
+            b'-' => self.scan_minus(),
+            b'*' => self.scan_star(),
+            b'/' => self.scan_slash(),
+            b'%' => self.scan_percent(),
+            b'=' => self.scan_equals(),
+            b'!' => self.scan_bang(),
+            b'<' => self.scan_lt(),
+            b'>' => self.scan_gt(),
+            b'&' => self.scan_amp(),
+            b'|' => self.scan_pipe(),
+            b'^' => self.scan_caret(),
+            b'?' => self.scan_question(),
+            _ => Err(LexError::Syntax {
+                line: self.line,
+                col: self.col - 1,
+                message: format!("unexpected character: '{}'", ch as char),
+            }),
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.source.get(self.pos).copied()
+    }
+
+    fn eat_char(&mut self, expected: u8) -> bool {
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            self.col += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn scan_dot(&mut self) -> Result<Token, LexError> {
+        if self.peek() == Some(b'.') && self.source.get(self.pos + 1) == Some(&b'.') {
+            self.pos += 2;
+            self.col += 2;
+            Ok(Token::DotDotDot)
+        } else {
+            Ok(Token::Dot)
+        }
+    }
+
+    fn scan_plus(&mut self) -> Result<Token, LexError> {
+        if self.eat_char(b'+') {
+            Ok(Token::PlusPlus)
+        } else if self.eat_char(b'=') {
+            Ok(Token::PlusEq)
+        } else {
+            Ok(Token::Plus)
+        }
+    }
+
+    fn scan_minus(&mut self) -> Result<Token, LexError> {
+        if self.eat_char(b'-') {
+            Ok(Token::MinusMinus)
+        } else if self.eat_char(b'=') {
+            Ok(Token::MinusEq)
+        } else if self.eat_char(b'>') {
+            // HTML comment close --> (treated as line comment in non-module)
+            Ok(Token::Arrow) // We treat => as Arrow; --> is rare
+        } else {
+            Ok(Token::Minus)
+        }
+    }
+
+    fn scan_star(&mut self) -> Result<Token, LexError> {
+        if self.eat_char(b'*') {
+            if self.eat_char(b'=') {
+                Ok(Token::StarStarEq)
+            } else {
+                Ok(Token::StarStar)
+            }
+        } else if self.eat_char(b'=') {
+            Ok(Token::StarEq)
+        } else {
+            Ok(Token::Star)
+        }
+    }
+
+    fn scan_slash(&mut self) -> Result<Token, LexError> {
+        // Note: // and /* are handled in skip_whitespace_and_comments.
+        // When we get here, it's a division operator or /=.
+        if self.eat_char(b'=') {
+            Ok(Token::SlashEq)
+        } else {
+            Ok(Token::Slash)
+        }
+    }
+
+    fn scan_percent(&mut self) -> Result<Token, LexError> {
+        if self.eat_char(b'=') {
+            Ok(Token::PercentEq)
+        } else {
+            Ok(Token::Percent)
+        }
+    }
+
+    fn scan_equals(&mut self) -> Result<Token, LexError> {
+        if self.eat_char(b'=') {
+            if self.eat_char(b'=') {
+                Ok(Token::EqEqEq)
+            } else {
+                Ok(Token::EqEq)
+            }
+        } else if self.eat_char(b'>') {
+            Ok(Token::Arrow)
+        } else {
+            Ok(Token::Eq)
+        }
+    }
+
+    fn scan_bang(&mut self) -> Result<Token, LexError> {
+        if self.eat_char(b'=') {
+            if self.eat_char(b'=') {
+                Ok(Token::BangEqEq)
+            } else {
+                Ok(Token::BangEq)
+            }
+        } else {
+            Ok(Token::Bang)
+        }
+    }
+
+    fn scan_lt(&mut self) -> Result<Token, LexError> {
+        if self.eat_char(b'<') {
+            if self.eat_char(b'=') {
+                Ok(Token::LtLtEq)
+            } else {
+                Ok(Token::LtLt)
+            }
+        } else if self.eat_char(b'=') {
+            Ok(Token::LtEq)
+        } else {
+            Ok(Token::Lt)
+        }
+    }
+
+    fn scan_gt(&mut self) -> Result<Token, LexError> {
+        if self.eat_char(b'>') {
+            if self.eat_char(b'>') {
+                if self.eat_char(b'=') {
+                    Ok(Token::GtGtGtEq)
+                } else {
+                    Ok(Token::GtGtGt)
+                }
+            } else if self.eat_char(b'=') {
+                Ok(Token::GtGtEq)
+            } else {
+                Ok(Token::GtGt)
+            }
+        } else if self.eat_char(b'=') {
+            Ok(Token::GtEq)
+        } else {
+            Ok(Token::Gt)
+        }
+    }
+
+    fn scan_amp(&mut self) -> Result<Token, LexError> {
+        if self.eat_char(b'&') {
+            if self.eat_char(b'=') {
+                Ok(Token::AmpAmpEq)
+            } else {
+                Ok(Token::AmpAmp)
+            }
+        } else if self.eat_char(b'=') {
+            Ok(Token::AmpEq)
+        } else {
+            Ok(Token::Amp)
+        }
+    }
+
+    fn scan_pipe(&mut self) -> Result<Token, LexError> {
+        if self.eat_char(b'|') {
+            if self.eat_char(b'=') {
+                Ok(Token::PipePipeEq)
+            } else {
+                Ok(Token::PipePipe)
+            }
+        } else if self.eat_char(b'=') {
+            Ok(Token::PipeEq)
+        } else {
+            Ok(Token::Pipe)
+        }
+    }
+
+    fn scan_caret(&mut self) -> Result<Token, LexError> {
+        if self.eat_char(b'=') {
+            Ok(Token::CaretEq)
+        } else {
+            Ok(Token::Caret)
+        }
+    }
+
+    fn scan_question(&mut self) -> Result<Token, LexError> {
+        if self.eat_char(b'?') {
+            if self.eat_char(b'=') {
+                Ok(Token::QuestionQuestionEq)
+            } else {
+                Ok(Token::QuestionQuestion)
+            }
+        } else if self.eat_char(b'.') {
+            // ?. but not ?.digits (that would be ? followed by a number)
+            if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                // Oops, put the dot back; this is ? then .N
+                self.pos -= 1;
+                self.col -= 1;
+                Ok(Token::Question)
+            } else {
+                Ok(Token::QuestionDot)
+            }
+        } else {
+            Ok(Token::Question)
+        }
+    }
+}
+
+// -- Utility functions --
+
+/// Decode one UTF-8 character from the given byte slice at `pos`.
+fn decode_utf8_char(bytes: &[u8], pos: usize) -> (char, usize) {
+    let b0 = bytes[pos];
+    if b0 < 0x80 {
+        return (b0 as char, 1);
+    }
+    let (len, mask) = if b0 & 0xE0 == 0xC0 {
+        (2, 0x1F)
+    } else if b0 & 0xF0 == 0xE0 {
+        (3, 0x0F)
+    } else {
+        (4, 0x07)
+    };
+    let mut code = u32::from(b0) & mask;
+    for i in 1..len {
+        if pos + i < bytes.len() {
+            code = (code << 6) | (u32::from(bytes[pos + i]) & 0x3F);
+        }
+    }
+    let c = char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER);
+    (c, len)
+}
+
+/// Build a number string from source bytes, stripping underscores.
+fn build_number_string(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b != b'_' {
+            s.push(b as char);
+        }
+    }
+    s
+}
+
+/// Check if the byte at `pos` is a Unicode `ID_Start` character.
+///
+/// This is a simplified check covering the most common non-ASCII identifier
+/// start characters. A full implementation would use Unicode tables.
+fn is_utf8_id_start(bytes: &[u8], pos: usize) -> bool {
+    let (c, _) = decode_utf8_char(bytes, pos);
+    c.is_alphabetic()
+}
+
+/// Check if the byte at `pos` is a Unicode `ID_Continue` character.
+fn is_utf8_id_continue(bytes: &[u8], pos: usize) -> bool {
+    let (c, _) = decode_utf8_char(bytes, pos);
+    c.is_alphanumeric() || c == '\u{200C}' || c == '\u{200D}'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Helper: collect all tokens from source into a vec.
+    fn tokenize(src: &str) -> Result<Vec<Token>, LexError> {
+        let mut lexer = Lexer::new(src.as_bytes());
+        let mut tokens = Vec::new();
+        loop {
+            let tok = lexer.next_token()?;
+            if tok == Token::Eof {
+                break;
+            }
+            tokens.push(tok);
+        }
+        Ok(tokens)
+    }
+
+    #[test]
+    fn test_should_tokenize_empty_input() {
+        let tokens = tokenize("").unwrap();
+        assert!(tokens.is_empty());
+    }
+
+    #[test]
+    fn test_should_tokenize_keywords() {
+        let tokens = tokenize("let const var if else while for").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Let,
+                Token::Const,
+                Token::Var,
+                Token::If,
+                Token::Else,
+                Token::While,
+                Token::For
+            ]
+        );
+    }
+
+    #[test]
+    fn test_should_tokenize_identifiers() {
+        let tokens = tokenize("foo _bar $baz a123").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Ident("foo".into()),
+                Token::Ident("_bar".into()),
+                Token::Ident("$baz".into()),
+                Token::Ident("a123".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_should_tokenize_integer_literals() {
+        let tokens = tokenize("0 42 1_000").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Number(0.0),
+                Token::Number(42.0),
+                Token::Number(1000.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn test_should_tokenize_float_literals() {
+        let tokens = tokenize("3.14 1e10 2.5e-3").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Number(3.14),
+                Token::Number(1e10),
+                Token::Number(2.5e-3)
+            ]
+        );
+    }
+
+    #[test]
+    fn test_should_tokenize_hex_octal_binary() {
+        let tokens = tokenize("0xFF 0o77 0b1010").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Number(255.0),
+                Token::Number(63.0),
+                Token::Number(10.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn test_should_tokenize_bigint() {
+        let tokens = tokenize("42n 0xFFn").unwrap();
+        assert_eq!(
+            tokens,
+            vec![Token::BigInt("42".into()), Token::BigInt("0xFF".into())]
+        );
+    }
+
+    #[test]
+    fn test_should_tokenize_string_literals() {
+        let tokens = tokenize(r#""hello" 'world'"#).unwrap();
+        assert_eq!(
+            tokens,
+            vec![Token::String("hello".into()), Token::String("world".into())]
+        );
+    }
+
+    #[test]
+    fn test_should_tokenize_string_escape_sequences() {
+        let tokens = tokenize(r#""\n\t\r\\\"" '\x41' '\u0042' '\u{1F600}'"#).unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::String("\n\t\r\\\"".into()),
+                Token::String("A".into()),
+                Token::String("B".into()),
+                Token::String("\u{1F600}".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_should_tokenize_template_literal_simple() {
+        let tokens = tokenize("`hello world`").unwrap();
+        assert_eq!(
+            tokens,
+            vec![Token::Template {
+                parts: vec!["hello world".into()],
+                has_expr: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn test_should_tokenize_template_with_expression() {
+        let tokens = tokenize("`a${x}b`").unwrap();
+        assert_eq!(
+            tokens,
+            vec![Token::Template {
+                parts: vec!["a".into(), "b".into()],
+                has_expr: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn test_should_tokenize_operators() {
+        let tokens = tokenize("+ - * / % ** ++ --").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Plus,
+                Token::Minus,
+                Token::Star,
+                Token::Slash,
+                Token::Percent,
+                Token::StarStar,
+                Token::PlusPlus,
+                Token::MinusMinus,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_should_tokenize_comparison_operators() {
+        let tokens = tokenize("== != === !== < > <= >=").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::EqEq,
+                Token::BangEq,
+                Token::EqEqEq,
+                Token::BangEqEq,
+                Token::Lt,
+                Token::Gt,
+                Token::LtEq,
+                Token::GtEq,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_should_tokenize_logical_operators() {
+        let tokens = tokenize("&& || ?? ! ?. ??=").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::AmpAmp,
+                Token::PipePipe,
+                Token::QuestionQuestion,
+                Token::Bang,
+                Token::QuestionDot,
+                Token::QuestionQuestionEq,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_should_tokenize_assignment_operators() {
+        let tokens = tokenize("= += -= *= /= %= **= &&= ||=").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Eq,
+                Token::PlusEq,
+                Token::MinusEq,
+                Token::StarEq,
+                Token::SlashEq,
+                Token::PercentEq,
+                Token::StarStarEq,
+                Token::AmpAmpEq,
+                Token::PipePipeEq,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_should_tokenize_bitwise_operators() {
+        let tokens = tokenize("& | ^ ~ << >> >>> <<= >>= >>>=").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Amp,
+                Token::Pipe,
+                Token::Caret,
+                Token::Tilde,
+                Token::LtLt,
+                Token::GtGt,
+                Token::GtGtGt,
+                Token::LtLtEq,
+                Token::GtGtEq,
+                Token::GtGtGtEq,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_should_tokenize_punctuation() {
+        let tokens = tokenize("( ) [ ] { } . ... , ; : =>").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::LParen,
+                Token::RParen,
+                Token::LBracket,
+                Token::RBracket,
+                Token::LBrace,
+                Token::RBrace,
+                Token::Dot,
+                Token::DotDotDot,
+                Token::Comma,
+                Token::Semicolon,
+                Token::Colon,
+                Token::Arrow,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_should_skip_line_comments() {
+        let tokens = tokenize("a // comment\nb").unwrap();
+        assert_eq!(
+            tokens,
+            vec![Token::Ident("a".into()), Token::Ident("b".into())]
+        );
+    }
+
+    #[test]
+    fn test_should_skip_block_comments() {
+        let tokens = tokenize("a /* block */ b").unwrap();
+        assert_eq!(
+            tokens,
+            vec![Token::Ident("a".into()), Token::Ident("b".into())]
+        );
+    }
+
+    #[test]
+    fn test_should_error_on_unterminated_block_comment() {
+        let result = tokenize("/* unterminated");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_should_error_on_unterminated_string() {
+        let result = tokenize("\"unterminated");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_should_track_line_and_column() {
+        let mut lexer = Lexer::new(b"a\nb\nc");
+        assert_eq!(lexer.line(), 1);
+
+        lexer.next_token().unwrap(); // a
+        assert_eq!(lexer.line(), 1);
+
+        lexer.next_token().unwrap(); // b
+        assert_eq!(lexer.line(), 2);
+
+        lexer.next_token().unwrap(); // c
+        assert_eq!(lexer.line(), 3);
+    }
+
+    #[test]
+    fn test_should_detect_newline_for_asi() {
+        let mut lexer = Lexer::new(b"a\nb");
+        lexer.next_token().unwrap(); // a
+        assert!(!lexer.had_newline());
+
+        lexer.next_token().unwrap(); // b
+        assert!(lexer.had_newline());
+    }
+
+    #[test]
+    fn test_should_tokenize_private_name() {
+        let tokens = tokenize("#field").unwrap();
+        assert_eq!(tokens, vec![Token::PrivateName("field".into())]);
+    }
+
+    #[test]
+    fn test_should_tokenize_var_declaration() {
+        let tokens = tokenize("let x = 42;").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Let,
+                Token::Ident("x".into()),
+                Token::Eq,
+                Token::Number(42.0),
+                Token::Semicolon,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_should_tokenize_function_call() {
+        let tokens = tokenize("foo(1, 2)").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Ident("foo".into()),
+                Token::LParen,
+                Token::Number(1.0),
+                Token::Comma,
+                Token::Number(2.0),
+                Token::RParen,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_should_tokenize_arrow_function() {
+        let tokens = tokenize("(x) => x + 1").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::LParen,
+                Token::Ident("x".into()),
+                Token::RParen,
+                Token::Arrow,
+                Token::Ident("x".into()),
+                Token::Plus,
+                Token::Number(1.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_should_tokenize_ternary() {
+        let tokens = tokenize("a ? b : c").unwrap();
+        assert_eq!(
+            tokens,
+            vec![
+                Token::Ident("a".into()),
+                Token::Question,
+                Token::Ident("b".into()),
+                Token::Colon,
+                Token::Ident("c".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_should_tokenize_null_true_false() {
+        let tokens = tokenize("null true false").unwrap();
+        assert_eq!(tokens, vec![Token::Null, Token::True, Token::False]);
+    }
+
+    #[test]
+    fn test_should_error_on_unexpected_character() {
+        let result = tokenize("@");
+        assert!(result.is_err());
+    }
+}
