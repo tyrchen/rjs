@@ -204,6 +204,8 @@ pub struct Parser<'src> {
     bytecode: Vec<u8>,
     constants: Vec<JsValue>,
     label_count: u32,
+    /// Maps label id -> bytecode offset of the i32 operand to patch.
+    label_offsets: Vec<(u32, usize)>,
     // Variable tracking
     locals: Vec<LocalVar>,
     next_local: u16,
@@ -230,6 +232,7 @@ impl<'src> Parser<'src> {
             bytecode: Vec::with_capacity(256),
             constants: Vec::new(),
             label_count: 0,
+            label_offsets: Vec::new(),
             locals: Vec::new(),
             next_local: 0,
         })
@@ -433,14 +436,14 @@ impl<'src> Parser<'src> {
 
         let else_label = self.emit_label();
         self.emit_op(Op::JumpIfFalse);
-        self.emit_i32(0); // placeholder
+        self.emit_jump_placeholder(else_label);
 
         self.parse_statement()?;
 
         if self.eat(&Token::Else)? {
             let end_label = self.emit_label();
             self.emit_op(Op::Jump);
-            self.emit_i32(0); // placeholder
+            self.emit_jump_placeholder(end_label);
             self.patch_label(else_label);
             self.parse_statement()?;
             self.patch_label(end_label);
@@ -459,7 +462,7 @@ impl<'src> Parser<'src> {
 
         let exit_label = self.emit_label();
         self.emit_op(Op::JumpIfFalse);
-        self.emit_i32(0);
+        self.emit_jump_placeholder(exit_label);
 
         self.parse_statement()?;
 
@@ -515,7 +518,7 @@ impl<'src> Parser<'src> {
             self.parse_expression()?;
             let label = self.emit_label();
             self.emit_op(Op::JumpIfFalse);
-            self.emit_i32(0);
+            self.emit_jump_placeholder(label);
             Some(label)
         } else {
             None
@@ -600,7 +603,7 @@ impl<'src> Parser<'src> {
         // Emit PushCatch with offset to catch block
         let catch_label = self.emit_label();
         self.emit_op(Op::PushCatch);
-        self.emit_i32(0); // placeholder
+        self.emit_jump_placeholder(catch_label);
 
         // Try block
         self.parse_block()?;
@@ -608,7 +611,7 @@ impl<'src> Parser<'src> {
 
         let finally_label = self.emit_label();
         self.emit_op(Op::Jump);
-        self.emit_i32(0); // jump over catch to finally/end
+        self.emit_jump_placeholder(finally_label);
 
         // Catch block
         let has_catch = self.eat(&Token::Catch)?;
@@ -670,7 +673,7 @@ impl<'src> Parser<'src> {
 
                     let skip_label = self.emit_label();
                     self.emit_op(Op::JumpIfFalse);
-                    self.emit_i32(0);
+                    self.emit_jump_placeholder(skip_label);
 
                     if let Some(ft) = fall_through_label.take() {
                         self.patch_label(ft);
@@ -685,9 +688,10 @@ impl<'src> Parser<'src> {
                         self.parse_statement()?;
                     }
 
-                    fall_through_label = Some(self.emit_label());
+                    let ft_label = self.emit_label();
+                    fall_through_label = Some(ft_label);
                     self.emit_op(Op::Jump);
-                    self.emit_i32(0);
+                    self.emit_jump_placeholder(ft_label);
 
                     self.patch_label(skip_label);
                 }
@@ -707,9 +711,10 @@ impl<'src> Parser<'src> {
                         self.parse_statement()?;
                     }
 
-                    fall_through_label = Some(self.emit_label());
+                    let ft_label = self.emit_label();
+                    fall_through_label = Some(ft_label);
                     self.emit_op(Op::Jump);
-                    self.emit_i32(0);
+                    self.emit_jump_placeholder(ft_label);
                 }
                 _ => return Err(self.error_expected("'case' or 'default'")),
             }
@@ -802,14 +807,14 @@ impl<'src> Parser<'src> {
         if self.eat(&Token::Question)? {
             let false_label = self.emit_label();
             self.emit_op(Op::JumpIfFalse);
-            self.emit_i32(0);
+            self.emit_jump_placeholder(false_label);
 
             self.parse_assignment_expr()?;
             self.expect(&Token::Colon)?;
 
             let end_label = self.emit_label();
             self.emit_op(Op::Jump);
-            self.emit_i32(0);
+            self.emit_jump_placeholder(end_label);
 
             self.patch_label(false_label);
             self.parse_assignment_expr()?;
@@ -836,7 +841,7 @@ impl<'src> Parser<'src> {
                     let end_label = self.emit_label();
                     self.emit_op(Op::Dup);
                     self.emit_op(Op::JumpIfFalse);
-                    self.emit_i32(0);
+                    self.emit_jump_placeholder(end_label);
                     self.emit_op(Op::Pop);
                     self.parse_binary_expr(prec + 1)?;
                     self.patch_label(end_label);
@@ -846,7 +851,7 @@ impl<'src> Parser<'src> {
                     let end_label = self.emit_label();
                     self.emit_op(Op::Dup);
                     self.emit_op(Op::JumpIfTrue);
-                    self.emit_i32(0);
+                    self.emit_jump_placeholder(end_label);
                     self.emit_op(Op::Pop);
                     self.parse_binary_expr(prec + 1)?;
                     self.patch_label(end_label);
@@ -857,7 +862,7 @@ impl<'src> Parser<'src> {
                     self.emit_op(Op::Dup);
                     // Nullish: jump if NOT null/undefined
                     self.emit_op(Op::JumpIfTrue);
-                    self.emit_i32(0);
+                    self.emit_jump_placeholder(end_label);
                     self.emit_op(Op::Pop);
                     self.parse_binary_expr(prec + 1)?;
                     self.patch_label(end_label);
@@ -1378,61 +1383,41 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// Allocate a forward-jump label. The caller must subsequently call
+    /// [`Self::emit_jump_placeholder`] to record the i32 operand position,
+    /// and [`Self::patch_label`] to fill it in.
     fn emit_label(&mut self) -> u32 {
         let id = self.label_count;
         self.label_count += 1;
         id
     }
 
-    fn patch_label(&mut self, _label: u32) {
-        // The label system uses the bytecode offset.
-        // When we emit a jump with a placeholder (0), we record where the
-        // offset should be patched.
-        //
-        // Since we track labels by their emit position (the current bytecode
-        // length at time of emission), we patch the last jump instruction's
-        // i32 operand to point to the current position.
-        //
-        // The actual offset is: current_pos - (jump_operand_pos + 4)
-        // where jump_operand_pos is the offset of the i32 placeholder.
-        //
-        // For our simple approach, we search backward for the last emitted
-        // jump placeholder that contains 0.
+    /// Emit an i32(0) placeholder for a forward jump and record its bytecode
+    /// position under the given label so that [`Self::patch_label`] can find it.
+    fn emit_jump_placeholder(&mut self, label: u32) {
+        let operand_pos = self.bytecode.len();
+        self.label_offsets.push((label, operand_pos));
+        self.emit_i32(0);
+    }
+
+    fn patch_label(&mut self, label: u32) {
         let current_pos = self.bytecode.len();
 
-        // Search backward for a jump instruction with a zero offset operand
-        let mut search_pos = current_pos;
-        while search_pos >= 5 {
-            search_pos -= 1;
-            // Check if there's a jump opcode 4 bytes before this position
-            let op_pos = search_pos.wrapping_sub(4);
-            if op_pos < self.bytecode.len() {
-                let op_byte = self.bytecode[op_pos];
-                let is_jump = op_byte == Op::Jump as u8
-                    || op_byte == Op::JumpIfFalse as u8
-                    || op_byte == Op::JumpIfTrue as u8
-                    || op_byte == Op::PushCatch as u8;
-
-                if is_jump {
-                    let operand_start = op_pos + 1;
-                    if operand_start + 4 <= self.bytecode.len() {
-                        let operand = i32::from_le_bytes([
-                            self.bytecode[operand_start],
-                            self.bytecode[operand_start + 1],
-                            self.bytecode[operand_start + 2],
-                            self.bytecode[operand_start + 3],
-                        ]);
-                        if operand == 0 {
-                            let offset = current_pos as i32 - (operand_start as i32 + 4);
-                            let bytes = offset.to_le_bytes();
-                            self.bytecode[operand_start] = bytes[0];
-                            self.bytecode[operand_start + 1] = bytes[1];
-                            self.bytecode[operand_start + 2] = bytes[2];
-                            self.bytecode[operand_start + 3] = bytes[3];
-                            return;
-                        }
-                    }
-                }
+        // Find the label's operand position
+        if let Some(pos) = self
+            .label_offsets
+            .iter()
+            .rev()
+            .find_map(|&(id, off)| if id == label { Some(off) } else { None })
+        {
+            let operand_start = pos;
+            if operand_start + 4 <= self.bytecode.len() {
+                let offset = current_pos as i32 - (operand_start as i32 + 4);
+                let bytes = offset.to_le_bytes();
+                self.bytecode[operand_start] = bytes[0];
+                self.bytecode[operand_start + 1] = bytes[1];
+                self.bytecode[operand_start + 2] = bytes[2];
+                self.bytecode[operand_start + 3] = bytes[3];
             }
         }
     }
