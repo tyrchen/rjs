@@ -6,13 +6,24 @@
 //! `if`/`else`, `while`, `do-while`, `for`, `return`, `throw`,
 //! `try`/`catch`/`finally`, `switch`, and block statements.
 
-use rjs_core::JsValue;
+use rjs_core::{JsString, JsTag, JsValue};
 
 use crate::{
     error::{ParseError, TokenDisplay},
     lexer::Lexer,
     token::Token,
 };
+
+/// Describes the target of a left-hand-side expression for assignment.
+#[derive(Debug)]
+enum LhsTarget {
+    /// A local variable at the given slot index.
+    Local(u16),
+    /// A global variable with the given constant-pool index.
+    Global(u32),
+    /// Unknown or unsupported LHS (e.g. property access).
+    Unknown,
+}
 
 /// Bytecode opcodes emitted by the parser.
 ///
@@ -1327,32 +1338,65 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_assignment_expr(&mut self) -> Result<(), ParseError> {
-        // Parse the left-hand side as a conditional expression
+        // Save bytecode position before parsing LHS so we can inspect what was emitted.
+        let bc_start = self.bytecode.len();
         self.parse_conditional_expr()?;
 
         if self.current.is_assignment_op() {
             let op = self.current.clone();
             self.advance()?;
 
-            // For compound assignment, we need to duplicate the target and load
-            // its current value, then apply the operator after the RHS.
-            // For simple =, we just overwrite.
-            // The bytecode for the LHS is already emitted as a "get".
-            // We'll handle this by peeking at the last emitted bytecodes.
-            // For now, emit simple assignment semantics.
+            let lhs = self.extract_lhs_target(bc_start);
 
-            self.parse_assignment_expr()?;
-
-            if op != Token::Eq {
-                // Compound assignment: emit the binary op
-                self.emit_compound_op(&op);
+            match lhs {
+                LhsTarget::Local(idx) => {
+                    if op == Token::Eq {
+                        // Simple assignment: discard the GetLocal, emit RHS, then SetLocal.
+                        self.bytecode.truncate(bc_start);
+                        self.parse_assignment_expr()?;
+                    } else {
+                        // Compound: keep the GetLocal (reads current value), emit RHS, apply op.
+                        self.parse_assignment_expr()?;
+                        self.emit_compound_op(&op);
+                    }
+                    self.emit_op(Op::SetLocal);
+                    self.emit_u16(idx);
+                }
+                LhsTarget::Global(const_idx) => {
+                    if op == Token::Eq {
+                        self.bytecode.truncate(bc_start);
+                        self.parse_assignment_expr()?;
+                    } else {
+                        self.parse_assignment_expr()?;
+                        self.emit_compound_op(&op);
+                    }
+                    self.emit_op(Op::SetGlobal);
+                    self.emit_u32(const_idx);
+                }
+                LhsTarget::Unknown => {
+                    self.parse_assignment_expr()?;
+                    if op != Token::Eq {
+                        self.emit_compound_op(&op);
+                    }
+                }
             }
-
-            // The store instruction should have been emitted inline
-            // For simplicity, we emit SetGlobal for the most recent identifier
-            // A real implementation would track the LHS target more carefully
         }
         Ok(())
+    }
+
+    /// Inspect the bytecode emitted for the LHS expression to determine the
+    /// assignment target (local variable slot or global name constant index).
+    fn extract_lhs_target(&self, bc_start: usize) -> LhsTarget {
+        let bc = &self.bytecode[bc_start..];
+        if bc.len() == 3 && bc[0] == Op::GetLocal as u8 {
+            let idx = u16::from_le_bytes([bc[1], bc[2]]);
+            LhsTarget::Local(idx)
+        } else if bc.len() == 5 && bc[0] == Op::GetGlobal as u8 {
+            let idx = u32::from_le_bytes([bc[1], bc[2], bc[3], bc[4]]);
+            LhsTarget::Global(idx)
+        } else {
+            LhsTarget::Unknown
+        }
     }
 
     fn emit_compound_op(&mut self, op: &Token) {
@@ -2006,12 +2050,27 @@ impl<'src> Parser<'src> {
         }
     }
 
-    fn add_string_constant(&mut self, _s: &str) -> u32 {
-        // For now, store the string index in the constant pool.
-        // A real implementation would use the atom table.
-        // We use a sentinel value to represent string constants.
+    fn add_string_constant(&mut self, s: &str) -> u32 {
+        // Check for existing string constant with the same content.
+        for (i, existing) in self.constants.iter().enumerate() {
+            if existing.is_string()
+                && let Some(ptr) = existing.as_ptr()
+            {
+                let js_str = ptr.cast::<JsString>();
+                if (unsafe { &*js_str }).eq_str(s) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    return i as u32;
+                }
+            }
+        }
+        // Allocate a JsString on the heap and leak it so the pointer remains
+        // valid for the lifetime of the constant pool. The constant pool is
+        // never freed during normal execution, so this is acceptable.
+        let js_str = Box::new(JsString::from(s));
+        let ptr = Box::into_raw(js_str).cast::<u8>();
+        let val = JsValue::new_ptr(JsTag::String, ptr);
         let idx = self.constants.len();
-        self.constants.push(JsValue::UNDEFINED);
+        self.constants.push(val);
         #[allow(clippy::cast_possible_truncation)]
         {
             idx as u32
