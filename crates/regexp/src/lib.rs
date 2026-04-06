@@ -14,6 +14,7 @@ pub use exec::exec;
 
 /// Compiled regular expression.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CompiledRegExp {
     /// The bytecode program.
     pub bytecode: Vec<u8>,
@@ -27,6 +28,7 @@ pub struct CompiledRegExp {
 
 /// Regular expression flags.
 #[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct RegExpFlags {
     /// `g` - Global search.
     pub global: bool,
@@ -46,6 +48,7 @@ pub struct RegExpFlags {
 
 /// Result of a regex match.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct MatchResult {
     /// Whether the match succeeded.
     pub matched: bool,

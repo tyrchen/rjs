@@ -10,13 +10,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{JsError, JsValue};
+use crate::{Atom, JsError, JsValue};
 
 /// Module loading status.
 ///
 /// Tracks the lifecycle of a module through linking and evaluation phases
 /// as specified by the ECMAScript module loading algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ModuleStatus {
     /// Module has been parsed but not yet linked.
     Unlinked,
@@ -60,10 +61,9 @@ pub struct ImportEntry {
     pub local_name: Atom,
 }
 
-use crate::Atom;
-
 /// Identifies what is being imported from a module.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ImportName {
     /// The default export (`import x from 'mod'`).
     Default,
@@ -106,6 +106,7 @@ pub struct ExportEntry {
 
 /// The exported name of a binding.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ExportName {
     /// A named export (`export { x }`).
     Named(Atom),

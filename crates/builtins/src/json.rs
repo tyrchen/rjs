@@ -68,6 +68,7 @@ pub fn json_stringify(value: &JsValue) -> Result<String, JsError> {
 }
 
 /// Internal JSON parser state.
+#[derive(Debug)]
 struct JsonParser<'a> {
     input: &'a [u8],
     pos: usize,

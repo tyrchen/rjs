@@ -76,6 +76,7 @@ pub struct ClosureVar {
 ///
 /// This is a GC-managed object containing the bytecode instruction stream,
 /// constant pool, variable definitions, and metadata needed for execution.
+#[non_exhaustive]
 pub struct FunctionBytecode {
     /// GC header (must be first field for pointer casting).
     pub header: GcHeader,

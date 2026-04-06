@@ -352,8 +352,7 @@ fn is_truthy(val: JsValue) -> bool {
             let f = val.as_float64().unwrap_or(0.0);
             f != 0.0 && !f.is_nan()
         }
-        t if t == JsTag::Null as i32 | (JsTag::Undefined as i32) => false,
-        t if t == JsTag::Undefined as i32 => false,
+        t if t == JsTag::Null as i32 || t == JsTag::Undefined as i32 => false,
         t if t == JsTag::String as i32 || t == JsTag::StringRope as i32 => {
             // Non-empty strings are truthy; we can't check length without
             // dereferencing the pointer, so treat all string pointers as truthy
