@@ -19,6 +19,9 @@ lint:
 test262:
 	@cargo nextest run --all-features -E 'test(test262) | test(test_should_comply)'
 
+test262-runner:
+	@cargo run --package test262-runner -- $(ARGS)
+
 check: fmt lint test
 	@echo "All checks passed!"
 
@@ -32,4 +35,4 @@ release:
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build test run repl fmt lint check test262 release update-submodule
+.PHONY: build test run repl fmt lint check test262 test262-runner release update-submodule

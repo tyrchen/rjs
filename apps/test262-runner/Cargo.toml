@@ -1,0 +1,18 @@
+[package]
+name = "test262-runner"
+description = "Test262 conformance test runner for rjs"
+categories = ["development-tools::testing"]
+keywords = ["javascript", "test262", "conformance"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+rjs-core.workspace = true
+rjs-parser.workspace = true
+rjs-vm.workspace = true
+anyhow.workspace = true
