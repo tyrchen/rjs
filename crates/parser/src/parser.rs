@@ -1410,10 +1410,7 @@ impl<'src> Parser<'src> {
                     self.emit_op(Op::SetElem);
                 }
                 LhsTarget::Unknown => {
-                    self.parse_assignment_expr()?;
-                    if op != Token::Eq {
-                        self.emit_compound_op(&op);
-                    }
+                    return Err(self.error("invalid assignment target"));
                 }
             }
         }

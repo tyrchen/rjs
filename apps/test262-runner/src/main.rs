@@ -21,7 +21,8 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Minimal harness that defines `Test262Error` as a plain function and
 /// the `assert` helpers used by Test262 tests.
-const MINIMAL_HARNESS: &str = "function Test262Error(message) {}\nfunction assert(condition) { if (!condition) { throw new Test262Error(\"assertion failed\"); } }\n";
+const MINIMAL_HARNESS: &str = "function Test262Error(message) {}\nfunction assert(condition) { if \
+                               (!condition) { throw new Test262Error(\"assertion failed\"); } }\n";
 
 // ---------------------------------------------------------------------------
 // Test metadata
@@ -115,7 +116,6 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "class-static-fields-public",
     "class-static-methods-private",
     "computed-property-names",
-    "const",
     "default-parameters",
     "destructuring-assignment",
     "destructuring-binding",
@@ -125,7 +125,6 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "generators",
     "import.meta",
     "new.target",
-    "optional-chaining",
     "optional-catch-binding",
     "regexp-dotall",
     "regexp-lookbehind",
@@ -154,12 +153,10 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "SharedArrayBuffer",
     "Atomics",
     "BigInt",
-    "arrow-function",
     "Array.prototype.values",
     "String.prototype.matchAll",
     "globalThis",
     "FinalizationRegistry",
-    "logical-assignment-operators",
     "Object.fromEntries",
     "Object.is",
     "well-formed-json-stringify",
@@ -181,13 +178,10 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
 ];
 
 /// Flags that cause a test to be skipped.
-const UNSUPPORTED_FLAGS: &[&str] = &[
-    "module",
-    "async",
-    "CanBlockIsFalse",
-    "CanBlockIsTrue",
-    "raw",
-];
+///
+/// Note: `generated`, `onlyStrict`, `noStrict`, and `raw` are metadata flags,
+/// not runtime features, so they are NOT included here.
+const UNSUPPORTED_FLAGS: &[&str] = &["module", "async", "CanBlockIsFalse", "CanBlockIsTrue"];
 
 /// Extract YAML frontmatter from a test source between `/*---` and `---*/`.
 fn parse_frontmatter(source: &str) -> TestMetadata {
@@ -583,6 +577,21 @@ fn curated_test_dirs() -> Vec<&'static str> {
         "language/expressions/coalesce",
         "language/expressions/compound-assignment",
         "language/expressions/assignment",
+        "language/expressions/conditional",
+        "language/expressions/grouping",
+        "language/expressions/prefix-increment",
+        "language/expressions/prefix-decrement",
+        "language/expressions/postfix-increment",
+        "language/expressions/postfix-decrement",
+        "language/expressions/unary-minus",
+        "language/expressions/unary-plus",
+        "language/expressions/delete",
+        "language/expressions/in",
+        "language/expressions/instanceof",
+        "language/expressions/typeof",
+        "language/expressions/object",
+        "language/expressions/array",
+        "language/expressions/function",
         "language/statements/if",
         "language/statements/while",
         "language/statements/for",
@@ -592,6 +601,16 @@ fn curated_test_dirs() -> Vec<&'static str> {
         "language/statements/empty",
         "language/statements/expression",
         "language/statements/return",
+        "language/statements/block",
+        "language/statements/break",
+        "language/statements/continue",
+        "language/statements/labeled",
+        "language/statements/throw",
+        "language/statements/try",
+        "language/statements/switch",
+        "language/statements/with",
+        "language/statements/let",
+        "language/statements/const",
     ]
 }
 

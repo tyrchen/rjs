@@ -446,9 +446,9 @@ fn to_string(val: JsValue) -> String {
                 String::new()
             }
         }
-        t if t == JsTag::Int as i32 => {
-            val.as_int().map_or_else(|| "0".to_owned(), |i| i.to_string())
-        }
+        t if t == JsTag::Int as i32 => val
+            .as_int()
+            .map_or_else(|| "0".to_owned(), |i| i.to_string()),
         t if t == JsTag::Float64 as i32 => {
             let f = val.as_float64().unwrap_or(0.0);
             js_format_number(f)
@@ -642,9 +642,7 @@ fn exec_get_global(
             } else {
                 // Check if the next opcode is TypeOf - if so, return undefined
                 // (typeof undeclaredVar === "undefined" is valid JS)
-                if state.pc < state.bytecode.len()
-                    && state.bytecode[state.pc] == Op::TypeOf as u8
-                {
+                if state.pc < state.bytecode.len() && state.bytecode[state.pc] == Op::TypeOf as u8 {
                     JsValue::UNDEFINED
                 } else {
                     return Err(JsError::Reference(format!("{name} is not defined")));
@@ -1005,9 +1003,7 @@ fn abstract_equal(a: JsValue, b: JsValue) -> bool {
     }
 
     // String == null/undefined -> false
-    if (a.is_string() && b.is_null_or_undefined())
-        || (b.is_string() && a.is_null_or_undefined())
-    {
+    if (a.is_string() && b.is_null_or_undefined()) || (b.is_string() && a.is_null_or_undefined()) {
         return false;
     }
 
@@ -1463,7 +1459,7 @@ fn call_builtin(id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
             let radix = args
                 .get(1)
                 .map(|v| to_number(*v) as u32)
-                .filter(|&r| r >= 2 && r <= 36)
+                .filter(|&r| (2..=36).contains(&r))
                 .unwrap_or(10);
 
             let (negative, digits) = if let Some(rest) = trimmed.strip_prefix('-') {
@@ -1476,7 +1472,9 @@ fn call_builtin(id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
 
             // Handle 0x prefix for hex
             let (radix, digits) = if radix == 10 || radix == 16 {
-                if let Some(rest) = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X"))
+                if let Some(rest) = digits
+                    .strip_prefix("0x")
+                    .or_else(|| digits.strip_prefix("0X"))
                 {
                     (16, rest)
                 } else {
@@ -1626,9 +1624,7 @@ fn exec_call_new(
             new_obj.set_property_by_name("message".to_owned(), *msg);
         }
         let obj_ptr = Box::into_raw(Box::new(new_obj)).cast::<u8>();
-        state
-            .stack
-            .push(JsValue::new_ptr(JsTag::Object, obj_ptr));
+        state.stack.push(JsValue::new_ptr(JsTag::Object, obj_ptr));
     }
     Ok(())
 }
@@ -1716,9 +1712,7 @@ fn exec_pop_catch(state: &mut VmState<'_>) -> Result<(), JsError> {
 
 fn exec_get_exception(state: &mut VmState<'_>, ctx: &mut JsContext) -> Result<(), JsError> {
     // First check the context exception (from Throw opcode), then fall back to VM-caught
-    let exc = ctx
-        .clear_exception()
-        .unwrap_or(state.last_exception);
+    let exc = ctx.clear_exception().unwrap_or(state.last_exception);
     state.stack.push(exc);
     Ok(())
 }
