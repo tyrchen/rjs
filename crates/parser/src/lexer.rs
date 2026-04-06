@@ -350,6 +350,60 @@ impl<'src> Lexer<'src> {
         }
     }
 
+    /// Parse a leading-dot float literal such as `.5` or `.123e4`.
+    ///
+    /// Called from `scan_dot` after the dot has already been consumed and the
+    /// next character is known to be a digit.
+    fn scan_leading_dot_number(&mut self) -> Result<Token, LexError> {
+        let start_col = self.col;
+        // The dot was already consumed; collect fractional digits.
+        let mut text = String::from("0.");
+        while self.pos < self.source.len()
+            && (self.source[self.pos].is_ascii_digit() || self.source[self.pos] == b'_')
+        {
+            if self.source[self.pos] != b'_' {
+                text.push(self.source[self.pos] as char);
+            }
+            self.pos += 1;
+            self.col += 1;
+        }
+
+        // Exponent part
+        if self.pos < self.source.len()
+            && (self.source[self.pos] == b'e' || self.source[self.pos] == b'E')
+        {
+            text.push('e');
+            self.pos += 1;
+            self.col += 1;
+            if self.pos < self.source.len()
+                && (self.source[self.pos] == b'+' || self.source[self.pos] == b'-')
+            {
+                text.push(self.source[self.pos] as char);
+                self.pos += 1;
+                self.col += 1;
+            }
+            if self.pos >= self.source.len() || !self.source[self.pos].is_ascii_digit() {
+                return Err(LexError::Syntax {
+                    line: self.line,
+                    col: start_col,
+                    message: "expected digit after exponent".into(),
+                });
+            }
+            while self.pos < self.source.len() && self.source[self.pos].is_ascii_digit() {
+                text.push(self.source[self.pos] as char);
+                self.pos += 1;
+                self.col += 1;
+            }
+        }
+
+        let val: f64 = text.parse().map_err(|_| LexError::Syntax {
+            line: self.line,
+            col: start_col,
+            message: format!("invalid number literal: {text}"),
+        })?;
+        Ok(Token::Number(val))
+    }
+
     // -- String scanning --
 
     fn scan_string(&mut self, quote: u8) -> Result<Token, LexError> {
@@ -754,6 +808,11 @@ impl<'src> Lexer<'src> {
             self.pos += 2;
             self.col += 2;
             Ok(Token::DotDotDot)
+        } else if self.peek().is_some_and(|c| c.is_ascii_digit()) {
+            // Leading-dot float literal like `.5` or `.123e4`.
+            // The dot has already been consumed by scan_punctuation, so we
+            // back up and let scan_number_after_dot handle the fractional part.
+            self.scan_leading_dot_number()
         } else {
             Ok(Token::Dot)
         }

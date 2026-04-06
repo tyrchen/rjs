@@ -364,10 +364,13 @@ fn is_truthy(val: JsValue) -> bool {
         }
         t if t == JsTag::Null as i32 || t == JsTag::Undefined as i32 => false,
         t if t == JsTag::String as i32 || t == JsTag::StringRope as i32 => {
-            // Non-empty strings are truthy; we can't check length without
-            // dereferencing the pointer, so treat all string pointers as truthy
-            // (empty string "" would not normally be allocated as a JsString pointer)
-            true
+            // Empty string is falsy in JavaScript; dereference the pointer to check.
+            if let Some(ptr) = val.as_ptr() {
+                let js_str: &JsString = unsafe { &*ptr.cast::<JsString>() };
+                !js_str.is_empty()
+            } else {
+                false
+            }
         }
         t if t == JsTag::Object as i32 => true,
         _ => true,
