@@ -1,7 +1,7 @@
 //! Error types for the rjs engine.
 
 /// Errors that can occur in the rjs engine.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, PartialEq, thiserror::Error)]
 pub enum JsError {
     /// Out of memory.
     #[error("out of memory")]

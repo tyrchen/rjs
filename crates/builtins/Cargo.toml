@@ -13,9 +13,6 @@ homepage.workspace = true
 
 [dependencies]
 rjs-core.workspace = true
-rjs-vm.workspace = true
-rjs-regexp.workspace = true
-rjs-unicode.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
