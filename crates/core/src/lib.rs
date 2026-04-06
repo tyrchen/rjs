@@ -1,0 +1,17 @@
+//! Core engine for rjs: values, objects, GC, runtime, and context.
+//!
+//! This crate provides the fundamental data structures for the rjs JavaScript
+//! engine, including the NaN-boxed value representation, garbage collector with
+//! reference counting and cycle detection, and the atom (string interning) table.
+
+#![warn(missing_docs, missing_debug_implementations)]
+
+mod atom;
+mod error;
+mod gc;
+mod value;
+
+pub use atom::{ATOM_EMPTY_STRING, Atom, AtomTable, AtomType};
+pub use error::{JsError, Result};
+pub use gc::{GcHeader, GcMark, GcObjType, GcPtr, GcState, GcThing, GcTracer};
+pub use value::{JsTag, JsValue};

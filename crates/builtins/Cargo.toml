@@ -1,0 +1,22 @@
+[package]
+name = "rjs-builtins"
+description = "Built-in JavaScript objects for rjs"
+categories = ["development-tools"]
+keywords = ["javascript", "builtins"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+rjs-core.workspace = true
+rjs-vm.workspace = true
+rjs-regexp.workspace = true
+rjs-unicode.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]

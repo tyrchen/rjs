@@ -1,0 +1,19 @@
+[package]
+name = "rjs-regexp"
+description = "Regular expression engine for rjs"
+categories = ["development-tools"]
+keywords = ["javascript", "regexp", "regex"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+rjs-core.workspace = true
+rjs-unicode.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]

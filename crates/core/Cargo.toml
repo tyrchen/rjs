@@ -1,0 +1,18 @@
+[package]
+name = "rjs-core"
+description = "Core engine for rjs: values, objects, GC, runtime, context"
+categories = ["development-tools"]
+keywords = ["javascript", "engine", "interpreter"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]

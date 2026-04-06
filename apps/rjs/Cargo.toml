@@ -1,0 +1,21 @@
+[package]
+name = "rjs-cli"
+description = "Command-line JavaScript interpreter"
+categories = ["development-tools"]
+keywords = ["javascript", "interpreter", "cli"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+rjs-core.workspace = true
+rjs-vm.workspace = true
+rjs-parser.workspace = true
+rjs-builtins.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,3 @@
+[submodule "vendors/quickjs"]
+	path = vendors/quickjs
+	url = https://github.com/quickjs-ng/quickjs

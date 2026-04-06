@@ -1,0 +1,16 @@
+[package]
+name = "rjs-unicode"
+description = "Unicode tables and algorithms for rjs"
+categories = ["development-tools"]
+keywords = ["javascript", "unicode"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+documentation.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
