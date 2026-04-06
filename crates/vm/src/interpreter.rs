@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use rjs_core::{JsContext, JsError, JsObject, JsRuntime, JsString, JsTag, JsValue};
-use rjs_parser::{Op, ParsedFunction};
+use rjs_parser::{Op, ParsedFunction, Parser};
 
 /// The bytecode interpreter.
 ///
@@ -60,6 +60,8 @@ enum BuiltinFn {
     RangeError = 14,
     URIError = 15,
     EvalError = 16,
+    // Eval
+    Eval = 20,
     // Test262 support
     Test262Error = 30,
 }
@@ -646,6 +648,7 @@ fn resolve_builtin_global(name: &str) -> Option<JsValue> {
         "RangeError" => Some(make_builtin_fn_value(BuiltinFn::RangeError)),
         "URIError" => Some(make_builtin_fn_value(BuiltinFn::URIError)),
         "EvalError" => Some(make_builtin_fn_value(BuiltinFn::EvalError)),
+        "eval" => Some(make_builtin_fn_value(BuiltinFn::Eval)),
         "Test262Error" => Some(make_builtin_fn_value(BuiltinFn::Test262Error)),
         _ => None,
     }
@@ -681,6 +684,7 @@ fn is_known_global(name: &str) -> bool {
             | "RangeError"
             | "URIError"
             | "EvalError"
+            | "eval"
     )
 }
 
@@ -987,6 +991,12 @@ fn exec_strict_eq(state: &mut VmState<'_>, negate: bool) -> Result<(), JsError> 
 /// Strict equality comparison (===).
 fn strict_equal(a: JsValue, b: JsValue) -> bool {
     if a.tag() != b.tag() {
+        // Int and Float64 are both "number" in JS; compare numerically.
+        if a.is_number() && b.is_number() {
+            let fa = a.to_f64().unwrap_or(f64::NAN);
+            let fb = b.to_f64().unwrap_or(f64::NAN);
+            return fa == fb;
+        }
         return false;
     }
     // Same tag: compare values
@@ -1497,6 +1507,11 @@ fn exec_call(
         // Check if this is a builtin function marker (high bit set)
         if func_idx >= BUILTIN_FN_MARKER {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            if builtin_id == BuiltinFn::Eval as usize {
+                let result = call_eval(&args, state.globals, ctx, runtime)?;
+                state.stack.push(result);
+                return Ok(());
+            }
             let result = call_builtin(builtin_id, &args)?;
             state.stack.push(result);
             return Ok(());
@@ -1517,6 +1532,11 @@ fn exec_call(
             }
         }
 
+        // Create the `arguments` object for the function body.
+        let arguments_obj = create_arguments_object(&args);
+        let globals = unsafe { &mut *state.globals };
+        let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
+
         let mut child_state = VmState {
             pc: 0,
             stack: Vec::with_capacity(32),
@@ -1531,8 +1551,17 @@ fn exec_call(
             this_val: JsValue::UNDEFINED,
         };
 
-        let result = run_vm_loop(&mut child_state, ctx, runtime)?;
-        state.stack.push(result);
+        let result = run_vm_loop(&mut child_state, ctx, runtime);
+
+        // Restore the previous `arguments` binding (or remove it).
+        let globals = unsafe { &mut *state.globals };
+        if let Some(prev) = old_arguments {
+            globals.insert("arguments".to_owned(), prev);
+        } else {
+            globals.remove("arguments");
+        }
+
+        state.stack.push(result?);
     } else {
         // Not a callable value: push undefined (lenient for now)
         state.stack.push(JsValue::UNDEFINED);
@@ -1592,6 +1621,52 @@ fn call_builtin(id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
         }
         _ => Err(JsError::Type("not a function".into())),
     }
+}
+
+/// Execute `eval()` built-in: parse the argument as JavaScript and execute it.
+///
+/// If the argument is not a string, it is returned unchanged per the spec.
+/// The eval'd code shares the caller's global scope.
+fn call_eval(
+    args: &[JsValue],
+    globals: *mut HashMap<String, JsValue>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+
+    // eval(non-string) returns the argument unchanged
+    if !arg0.is_string() {
+        return Ok(arg0);
+    }
+
+    let source = if let Some(ptr) = arg0.as_ptr() {
+        let js_str: &JsString = unsafe { &*ptr.cast::<JsString>() };
+        js_str.to_rust_string()
+    } else {
+        return Ok(JsValue::UNDEFINED);
+    };
+
+    let mut parser = Parser::new(source.as_bytes()).map_err(|e| JsError::Syntax(format!("{e}")))?;
+    let func = parser
+        .parse_script()
+        .map_err(|e| JsError::Syntax(format!("{e}")))?;
+
+    let mut eval_state = VmState {
+        pc: 0,
+        stack: Vec::with_capacity(32),
+        locals: vec![JsValue::UNDEFINED; func.var_count as usize],
+        bytecode: &func.bytecode,
+        constants: &func.constants,
+        catch_stack: Vec::new(),
+        last_exception: JsValue::UNDEFINED,
+        last_pop: JsValue::UNDEFINED,
+        functions: &func.functions,
+        globals,
+        this_val: JsValue::UNDEFINED,
+    };
+
+    run_vm_loop(&mut eval_state, ctx, runtime)
 }
 
 /// Dispatch a built-in constructor call (via `new` operator).
@@ -1776,6 +1851,22 @@ fn create_empty_array() -> JsValue {
     JsValue::new_ptr(JsTag::Object, ptr)
 }
 
+/// Create a JavaScript `arguments` object from function call arguments.
+///
+/// The resulting object has numeric indexed properties (`0`, `1`, ...)
+/// and a `length` property, mimicking the array-like `arguments` object.
+fn create_arguments_object(args: &[JsValue]) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    for (i, arg) in args.iter().enumerate() {
+        obj.set_property_by_name(i.to_string(), *arg);
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    obj.set_property_by_name("length".to_owned(), JsValue::new_int(args.len() as i32));
+    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+    JsValue::new_ptr(JsTag::Object, ptr)
+}
+
 /// Create a JavaScript error object with a `$$error_type` tag, `name`, and `message` properties.
 fn create_error_object(error_type_id: usize, args: &[JsValue]) -> JsValue {
     let shape = rjs_core::Shape::new(None);
@@ -1876,6 +1967,11 @@ fn exec_call_new(
             }
         }
 
+        // Create the `arguments` object for the constructor body.
+        let arguments_obj = create_arguments_object(&args);
+        let globals = unsafe { &mut *state.globals };
+        let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
+
         let mut child_state = VmState {
             pc: 0,
             stack: Vec::with_capacity(32),
@@ -1890,7 +1986,17 @@ fn exec_call_new(
             this_val,
         };
 
-        let result = run_vm_loop(&mut child_state, ctx, runtime)?;
+        let result = run_vm_loop(&mut child_state, ctx, runtime);
+
+        // Restore the previous `arguments` binding (or remove it).
+        let globals = unsafe { &mut *state.globals };
+        if let Some(prev) = old_arguments {
+            globals.insert("arguments".to_owned(), prev);
+        } else {
+            globals.remove("arguments");
+        }
+
+        let result = result?;
 
         // If the constructor explicitly returned an object, use that; otherwise use `this`
         if result.is_object() {

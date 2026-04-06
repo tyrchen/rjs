@@ -295,10 +295,6 @@ fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
         }
     }
 
-    // Skip tests that use constructs our engine can't handle.
-    if source.contains("eval(") || source.contains("eval ") {
-        return Some("uses eval()".into());
-    }
     // Skip tests that use built-in constructors we haven't fully implemented.
     if source.contains("new RegExp(")
         || source.contains("new Date(")

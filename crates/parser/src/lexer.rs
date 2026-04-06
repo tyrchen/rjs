@@ -115,6 +115,10 @@ impl<'src> Lexer<'src> {
             b'`' => self.scan_template(),
             b'#' => self.scan_private_name(),
             b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => self.scan_identifier(),
+            // Unicode escape \uHHHH at the start of an identifier
+            b'\\' if self.pos + 1 < self.source.len() && self.source[self.pos + 1] == b'u' => {
+                self.scan_identifier()
+            }
             _ if ch >= 0x80 && is_utf8_id_start(self.source, self.pos) => self.scan_identifier(),
             _ => self.scan_punctuation(),
         }
@@ -146,7 +150,7 @@ impl<'src> Lexer<'src> {
     fn skip_whitespace(&mut self) {
         while self.pos < self.source.len() {
             match self.source[self.pos] {
-                b' ' | b'\t' | b'\r' | 0x0C => {
+                b' ' | b'\t' | b'\r' | 0x0B | 0x0C => {
                     self.pos += 1;
                     self.col += 1;
                 }
@@ -669,24 +673,40 @@ impl<'src> Lexer<'src> {
     // -- Identifier scanning --
 
     fn scan_identifier(&mut self) -> Result<Token, LexError> {
-        let start = self.pos;
-        // Consume first character
-        if self.source[self.pos] >= 0x80 {
-            let (_, len) = decode_utf8_char(self.source, self.pos);
+        let mut decoded = String::new();
+        let mut has_escape = false;
+
+        // Consume first character (may be a Unicode escape)
+        if self.source[self.pos] == b'\\' {
+            let ch = self.scan_unicode_escape_in_ident()?;
+            decoded.push(ch);
+            has_escape = true;
+        } else if self.source[self.pos] >= 0x80 {
+            let (c, len) = decode_utf8_char(self.source, self.pos);
+            decoded.push(c);
             self.pos += len;
             self.col += 1;
         } else {
+            decoded.push(self.source[self.pos] as char);
             self.pos += 1;
             self.col += 1;
         }
+
         // Consume continuation characters
         while self.pos < self.source.len() {
             let ch = self.source[self.pos];
-            if ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'$' {
+            if ch == b'\\' && self.pos + 1 < self.source.len() && self.source[self.pos + 1] == b'u'
+            {
+                let c = self.scan_unicode_escape_in_ident()?;
+                decoded.push(c);
+                has_escape = true;
+            } else if ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'$' {
+                decoded.push(ch as char);
                 self.pos += 1;
                 self.col += 1;
             } else if ch >= 0x80 && is_utf8_id_continue(self.source, self.pos) {
-                let (_, len) = decode_utf8_char(self.source, self.pos);
+                let (c, len) = decode_utf8_char(self.source, self.pos);
+                decoded.push(c);
                 self.pos += len;
                 self.col += 1;
             } else {
@@ -694,17 +714,95 @@ impl<'src> Lexer<'src> {
             }
         }
 
-        let name =
-            std::str::from_utf8(&self.source[start..self.pos]).map_err(|_| LexError::Syntax {
+        // When there are no escapes, check for keywords
+        if !has_escape && let Some(kw) = lookup_keyword(&decoded) {
+            return Ok(kw);
+        }
+        // Identifiers with unicode escapes are never keywords (per spec)
+        Ok(Token::Ident(decoded))
+    }
+
+    /// Decode a `\uHHHH` or `\u{H...}` escape sequence within an identifier.
+    /// The lexer position must be at the `\` character.
+    fn scan_unicode_escape_in_ident(&mut self) -> Result<char, LexError> {
+        // Skip '\'
+        self.pos += 1;
+        self.col += 1;
+        // Skip 'u'
+        if self.pos >= self.source.len() || self.source[self.pos] != b'u' {
+            return Err(LexError::Syntax {
                 line: self.line,
                 col: self.col,
-                message: "invalid UTF-8 in identifier".into(),
-            })?;
+                message: "expected 'u' after '\\' in identifier".into(),
+            });
+        }
+        self.pos += 1;
+        self.col += 1;
 
-        if let Some(kw) = lookup_keyword(name) {
-            Ok(kw)
+        if self.pos < self.source.len() && self.source[self.pos] == b'{' {
+            // \u{H...} form
+            self.pos += 1;
+            self.col += 1;
+            let start = self.pos;
+            while self.pos < self.source.len() && self.source[self.pos] != b'}' {
+                self.pos += 1;
+                self.col += 1;
+            }
+            if self.pos >= self.source.len() {
+                return Err(LexError::Syntax {
+                    line: self.line,
+                    col: self.col,
+                    message: "unterminated unicode escape".into(),
+                });
+            }
+            let hex_str = std::str::from_utf8(&self.source[start..self.pos]).map_err(|_| {
+                LexError::Syntax {
+                    line: self.line,
+                    col: self.col,
+                    message: "invalid unicode escape".into(),
+                }
+            })?;
+            self.pos += 1; // skip '}'
+            self.col += 1;
+            let code_point = u32::from_str_radix(hex_str, 16).map_err(|_| LexError::Syntax {
+                line: self.line,
+                col: self.col,
+                message: "invalid unicode escape".into(),
+            })?;
+            char::from_u32(code_point).ok_or_else(|| LexError::Syntax {
+                line: self.line,
+                col: self.col,
+                message: "invalid unicode code point".into(),
+            })
         } else {
-            Ok(Token::Ident(name.to_owned()))
+            // \uHHHH form: exactly 4 hex digits
+            if self.pos + 4 > self.source.len() {
+                return Err(LexError::Syntax {
+                    line: self.line,
+                    col: self.col,
+                    message: "expected 4 hex digits in unicode escape".into(),
+                });
+            }
+            let hex_str =
+                std::str::from_utf8(&self.source[self.pos..self.pos + 4]).map_err(|_| {
+                    LexError::Syntax {
+                        line: self.line,
+                        col: self.col,
+                        message: "invalid unicode escape".into(),
+                    }
+                })?;
+            let code_point = u32::from_str_radix(hex_str, 16).map_err(|_| LexError::Syntax {
+                line: self.line,
+                col: self.col,
+                message: "invalid hex digits in unicode escape".into(),
+            })?;
+            self.pos += 4;
+            self.col += 4;
+            char::from_u32(code_point).ok_or_else(|| LexError::Syntax {
+                line: self.line,
+                col: self.col,
+                message: "invalid unicode code point".into(),
+            })
         }
     }
 

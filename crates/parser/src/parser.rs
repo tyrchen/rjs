@@ -1593,6 +1593,75 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// Emit a store-back for prefix increment/decrement.
+    ///
+    /// After `Inc`/`Dec`, the new value is on the stack. We need to also store
+    /// it back to the variable (local, global, or property).
+    fn emit_update_store_back(&mut self, bc_start: usize) {
+        let target = self.extract_lhs_target(bc_start);
+        match target {
+            LhsTarget::Local(idx) => {
+                self.emit_op(Op::Dup);
+                self.emit_op(Op::SetLocal);
+                self.emit_u16(idx);
+                self.emit_op(Op::Pop);
+            }
+            LhsTarget::Global(atom_idx) => {
+                self.emit_op(Op::Dup);
+                self.emit_op(Op::SetGlobal);
+                self.emit_u32(atom_idx);
+                self.emit_op(Op::Pop);
+            }
+            _ => {
+                // For property/element access, store-back is more complex;
+                // fall through without storing for now.
+            }
+        }
+    }
+
+    /// Emit postfix increment/decrement with proper store-back.
+    ///
+    /// For postfix `x++`, the OLD value should remain on the stack, but the
+    /// variable should be updated to the new value.
+    fn emit_postfix_update(&mut self, bc_start: usize, increment: bool) {
+        let target = self.extract_lhs_target(bc_start);
+        match target {
+            LhsTarget::Local(idx) => {
+                // Stack has: old_value
+                // We need: old_value on stack, new_value stored in local
+                self.emit_op(Op::Dup);
+                if increment {
+                    self.emit_op(Op::Inc);
+                } else {
+                    self.emit_op(Op::Dec);
+                }
+                self.emit_op(Op::SetLocal);
+                self.emit_u16(idx);
+                self.emit_op(Op::Pop);
+                // Stack: old_value
+            }
+            LhsTarget::Global(atom_idx) => {
+                self.emit_op(Op::Dup);
+                if increment {
+                    self.emit_op(Op::Inc);
+                } else {
+                    self.emit_op(Op::Dec);
+                }
+                self.emit_op(Op::SetGlobal);
+                self.emit_u32(atom_idx);
+                self.emit_op(Op::Pop);
+            }
+            _ => {
+                // For other targets, just do the increment without store
+                if increment {
+                    self.emit_op(Op::Inc);
+                } else {
+                    self.emit_op(Op::Dec);
+                }
+            }
+        }
+    }
+
     fn emit_compound_op(&mut self, op: &Token) {
         match op {
             Token::PlusEq => self.emit_op(Op::Add),
@@ -1768,14 +1837,18 @@ impl<'src> Parser<'src> {
             }
             Token::PlusPlus => {
                 self.advance()?;
+                let bc_start = self.bytecode.len();
                 self.parse_unary_expr()?;
                 self.emit_op(Op::Inc);
+                self.emit_update_store_back(bc_start);
                 Ok(())
             }
             Token::MinusMinus => {
                 self.advance()?;
+                let bc_start = self.bytecode.len();
                 self.parse_unary_expr()?;
                 self.emit_op(Op::Dec);
+                self.emit_update_store_back(bc_start);
                 Ok(())
             }
             _ => self.parse_postfix_expr(),
@@ -1783,13 +1856,14 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_postfix_expr(&mut self) -> Result<(), ParseError> {
+        let bc_start = self.bytecode.len();
         self.parse_call_expr()?;
 
         if !self.had_newline {
             if self.eat(&Token::PlusPlus)? {
-                self.emit_op(Op::Inc);
+                self.emit_postfix_update(bc_start, true);
             } else if self.eat(&Token::MinusMinus)? {
-                self.emit_op(Op::Dec);
+                self.emit_postfix_update(bc_start, false);
             }
         }
         Ok(())
@@ -2063,6 +2137,8 @@ impl<'src> Parser<'src> {
         }
 
         // Property name (identifier, string, or number)
+        // Note: `get` and `set` are contextual keywords. They act as getter/setter
+        // prefixes only when followed by a property name (not `:` or `,` or `}`).
         let key = match &self.current {
             Token::Ident(s) => {
                 let s = s.clone();
@@ -2076,6 +2152,16 @@ impl<'src> Parser<'src> {
             }
             Token::Number(n) => {
                 let s = format!("{n}");
+                self.advance()?;
+                s
+            }
+            Token::Get | Token::Set => {
+                let s = if self.current == Token::Get {
+                    "get"
+                } else {
+                    "set"
+                };
+                let s = s.to_owned();
                 self.advance()?;
                 s
             }
