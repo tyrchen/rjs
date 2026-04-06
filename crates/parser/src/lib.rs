@@ -22,5 +22,5 @@ pub mod parser;
 pub mod token;
 
 pub use error::{LexError, ParseError};
-pub use lexer::Lexer;
+pub use lexer::{Lexer, LexerPos};
 pub use parser::{Op, ParsedFunction, Parser};

@@ -10,11 +10,12 @@
 //! share a single runtime. Currently, contexts hold a raw pointer to their runtime;
 //! future phases will refine this to a safer ownership model.
 
-use std::fmt;
+use std::{collections::HashMap, fmt};
 
 use crate::{
     atom::{Atom, AtomTable},
     gc::GcState,
+    module::ModuleDef,
     value::JsValue,
 };
 
@@ -49,6 +50,8 @@ pub struct JsRuntime {
     pub gc_state: GcState,
     /// Registered class definitions, indexed by `ClassId`.
     pub classes: Vec<ClassDef>,
+    /// Loaded ES modules, keyed by their resolved path.
+    pub loaded_modules: HashMap<String, ModuleDef>,
 }
 
 impl JsRuntime {
@@ -70,6 +73,7 @@ impl JsRuntime {
             atom_table: AtomTable::new(),
             gc_state: GcState::new(),
             classes: Vec::new(),
+            loaded_modules: HashMap::new(),
         }
     }
 
@@ -118,6 +122,20 @@ impl JsRuntime {
         self.classes.push(def);
         id
     }
+
+    /// Get a loaded module by its resolved path.
+    ///
+    /// Returns `None` if no module has been loaded at that path.
+    pub fn get_module(&self, path: &str) -> Option<&ModuleDef> {
+        self.loaded_modules.get(path)
+    }
+
+    /// Insert a loaded module into the registry.
+    ///
+    /// Overwrites any previously loaded module at the same path.
+    pub fn insert_module(&mut self, path: String, module: ModuleDef) {
+        self.loaded_modules.insert(path, module);
+    }
 }
 
 impl Default for JsRuntime {
@@ -132,6 +150,7 @@ impl fmt::Debug for JsRuntime {
             .field("atom_table", &self.atom_table)
             .field("gc_state", &self.gc_state)
             .field("classes", &self.classes.len())
+            .field("loaded_modules", &self.loaded_modules.len())
             .finish()
     }
 }
@@ -374,5 +393,27 @@ mod tests {
     fn test_should_default_runtime() {
         let rt = JsRuntime::default();
         assert_eq!(rt.classes.len(), 0);
+    }
+
+    #[test]
+    fn test_should_insert_and_get_module() {
+        use crate::module::ModuleDef;
+
+        let mut rt = JsRuntime::new();
+        assert!(rt.get_module("test.js").is_none());
+
+        let m = ModuleDef::new("test.js".into());
+        rt.insert_module("test.js".into(), m);
+        assert!(rt.get_module("test.js").is_some());
+        assert_eq!(
+            rt.get_module("test.js").map(|m| &m.name),
+            Some(&"test.js".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_should_have_empty_modules_on_new_runtime() {
+        let rt = JsRuntime::new();
+        assert!(rt.loaded_modules.is_empty());
     }
 }

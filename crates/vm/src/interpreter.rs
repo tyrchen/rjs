@@ -144,6 +144,19 @@ impl Interpreter {
                 Some(Op::PopCatch) => exec_pop_catch(&mut state)?,
                 Some(Op::GetException) => exec_get_exception(&mut state, ctx)?,
                 Some(Op::EnterFinally | Op::LeaveFinally) => {}
+                Some(Op::MakeClosure) => {
+                    // Skip the u32 function index operand; push undefined as placeholder
+                    state.pc += 4;
+                    state.stack.push(JsValue::UNDEFINED);
+                }
+                Some(Op::ImportMeta) => {
+                    // Push undefined as placeholder for import.meta
+                    state.stack.push(JsValue::UNDEFINED);
+                }
+                Some(Op::DynamicImport) => {
+                    // Dynamic import not yet supported; push undefined
+                    state.stack.push(JsValue::UNDEFINED);
+                }
                 None => {
                     return Err(JsError::Internal(format!(
                         "unknown opcode: {op_byte} at pc {}",
@@ -221,6 +234,9 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         90 => Some(Op::NewObject),
         91 => Some(Op::NewArray),
         92 => Some(Op::DefineProperty),
+        93 => Some(Op::MakeClosure),
+        95 => Some(Op::ImportMeta),
+        96 => Some(Op::DynamicImport),
         100 => Some(Op::PushCatch),
         101 => Some(Op::PopCatch),
         102 => Some(Op::GetException),

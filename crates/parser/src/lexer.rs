@@ -10,6 +10,17 @@ use crate::{
     token::{Token, lookup_keyword},
 };
 
+/// Saved lexer position for backtracking during speculative parsing.
+///
+/// Created by [`Lexer::save_pos`] and consumed by [`Lexer::restore_pos`].
+#[derive(Debug, Clone)]
+pub struct LexerPos {
+    pos: usize,
+    line: u32,
+    col: u32,
+    had_newline: bool,
+}
+
 /// A JavaScript lexer that produces tokens from UTF-8 source bytes.
 ///
 /// # Examples
@@ -58,6 +69,29 @@ impl<'src> Lexer<'src> {
     /// This is used by the parser for automatic semicolon insertion (ASI).
     pub fn had_newline(&self) -> bool {
         self.had_newline
+    }
+
+    /// Save the current lexer position for backtracking.
+    ///
+    /// Returns an opaque snapshot that can be passed to [`restore_pos`](Self::restore_pos).
+    pub fn save_pos(&self) -> LexerPos {
+        LexerPos {
+            pos: self.pos,
+            line: self.line,
+            col: self.col,
+            had_newline: self.had_newline,
+        }
+    }
+
+    /// Restore the lexer to a previously saved position.
+    ///
+    /// Used by the parser for speculative parsing (e.g., detecting arrow
+    /// functions vs. parenthesized expressions).
+    pub fn restore_pos(&mut self, saved: LexerPos) {
+        self.pos = saved.pos;
+        self.line = saved.line;
+        self.col = saved.col;
+        self.had_newline = saved.had_newline;
     }
 
     /// Scan and return the next token.

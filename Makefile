@@ -4,6 +4,21 @@ build:
 test:
 	@cargo nextest run --all-features
 
+run:
+	@cargo run --package rjs-cli -- $(ARGS)
+
+repl:
+	@cargo run --package rjs-cli
+
+fmt:
+	@cargo +nightly fmt
+
+lint:
+	@cargo clippy -- -D warnings
+
+check: fmt lint test
+	@echo "All checks passed!"
+
 release:
 	@cargo release tag --execute
 	@git cliff -o CHANGELOG.md
@@ -14,4 +29,4 @@ release:
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build test release update-submodule
+.PHONY: build test run repl fmt lint check release update-submodule

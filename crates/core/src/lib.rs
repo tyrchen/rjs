@@ -9,6 +9,7 @@
 mod atom;
 mod error;
 mod gc;
+pub mod module;
 mod object;
 mod runtime;
 mod string;

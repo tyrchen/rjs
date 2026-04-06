@@ -139,6 +139,12 @@ pub enum Op {
     NewArray = 91,
     /// Define a property on an object (key, value on stack).
     DefineProperty = 92,
+    /// Create a closure from a nested function: `MakeClosure <u32 index>`.
+    MakeClosure = 93,
+    /// Access `import.meta` object.
+    ImportMeta = 95,
+    /// Dynamic `import()` expression: `DynamicImport`.
+    DynamicImport = 96,
     /// Push exception handler: `PushCatch <i32 catch_offset>`.
     PushCatch = 100,
     /// Pop exception handler.
@@ -171,6 +177,14 @@ pub struct ParsedFunction {
     pub is_strict: bool,
     /// The function name (empty for anonymous/script).
     pub name: String,
+    /// Module import entries: (local_name, module_specifier).
+    pub imports: Vec<(String, String)>,
+    /// Module export entries: (export_name, local_name).
+    pub exports: Vec<(String, String)>,
+    /// Whether this was parsed as a module (contains import/export).
+    pub is_module: bool,
+    /// Nested function definitions.
+    pub functions: Vec<ParsedFunction>,
 }
 
 /// Information about a declared local variable.
@@ -197,7 +211,7 @@ pub struct Parser<'src> {
     current: Token,
     previous: Token,
     had_newline: bool,
-    _is_module: bool,
+    is_module: bool,
     strict_mode: bool,
     file: String,
     // Bytecode emission state
@@ -209,6 +223,11 @@ pub struct Parser<'src> {
     // Variable tracking
     locals: Vec<LocalVar>,
     next_local: u16,
+    // Module metadata
+    imports: Vec<(String, String)>,
+    exports: Vec<(String, String)>,
+    // Nested functions
+    functions: Vec<ParsedFunction>,
 }
 
 impl<'src> Parser<'src> {
@@ -226,7 +245,7 @@ impl<'src> Parser<'src> {
             current: first,
             previous: Token::Eof,
             had_newline,
-            _is_module: false,
+            is_module: false,
             strict_mode: false,
             file: "<input>".into(),
             bytecode: Vec::with_capacity(256),
@@ -235,6 +254,9 @@ impl<'src> Parser<'src> {
             label_offsets: Vec::new(),
             locals: Vec::new(),
             next_local: 0,
+            imports: Vec::new(),
+            exports: Vec::new(),
+            functions: Vec::new(),
         })
     }
 
@@ -243,7 +265,11 @@ impl<'src> Parser<'src> {
         self.file = file.to_owned();
     }
 
-    /// Parse a complete script.
+    /// Parse a complete script or module.
+    ///
+    /// If the source contains `import` or `export` declarations at the top
+    /// level, the result will have `is_module` set to `true` and modules
+    /// are implicitly strict.
     ///
     /// # Errors
     ///
@@ -259,7 +285,16 @@ impl<'src> Parser<'src> {
         }
 
         while self.current != Token::Eof {
-            self.parse_statement()?;
+            match &self.current {
+                Token::Import => self.parse_import_declaration()?,
+                Token::Export => self.parse_export_declaration()?,
+                _ => self.parse_statement()?,
+            }
+        }
+
+        // Modules are implicitly strict
+        if self.is_module {
+            self.strict_mode = true;
         }
 
         self.emit_op(Op::Halt);
@@ -271,6 +306,10 @@ impl<'src> Parser<'src> {
             var_count: self.next_local,
             is_strict: self.strict_mode,
             name: String::new(),
+            imports: std::mem::take(&mut self.imports),
+            exports: std::mem::take(&mut self.exports),
+            is_module: self.is_module,
+            functions: std::mem::take(&mut self.functions),
         })
     }
 
@@ -345,6 +384,7 @@ impl<'src> Parser<'src> {
             Token::Throw => self.parse_throw_statement(),
             Token::Try => self.parse_try_statement(),
             Token::Switch => self.parse_switch_statement(),
+            Token::Function => self.parse_function_declaration(),
             Token::Break => {
                 self.advance()?;
                 // Optional label (not yet supported)
@@ -732,6 +772,538 @@ impl<'src> Parser<'src> {
 
         self.expect(&Token::RBrace)?;
         Ok(())
+    }
+
+    // -- Import/export parsing --
+
+    fn parse_import_declaration(&mut self) -> Result<(), ParseError> {
+        self.is_module = true;
+        self.advance()?; // skip 'import'
+
+        // Dynamic import as expression statement: import(...)
+        if self.check(&Token::LParen) {
+            self.emit_op(Op::DynamicImport);
+            self.advance()?;
+            self.parse_assignment_expr()?;
+            self.expect(&Token::RParen)?;
+            self.emit_op(Op::Pop);
+            self.expect_semicolon()?;
+            return Ok(());
+        }
+
+        // import.meta
+        if self.check(&Token::Dot) {
+            self.advance()?;
+            if let Token::Ident(ref s) = self.current
+                && s == "meta"
+            {
+                self.advance()?;
+                self.emit_op(Op::ImportMeta);
+                self.emit_op(Op::Pop);
+                self.expect_semicolon()?;
+                return Ok(());
+            }
+            return Err(self.error("expected 'meta' after 'import.'"));
+        }
+
+        // import 'module'; (side-effect import)
+        if let Token::String(ref specifier) = self.current {
+            let specifier = specifier.clone();
+            self.advance()?;
+            self.imports.push(("*side-effect*".into(), specifier));
+            self.expect_semicolon()?;
+            return Ok(());
+        }
+
+        // import * as ns from 'module';
+        if self.check(&Token::Star) {
+            self.advance()?;
+            self.expect_as()?;
+            let local = self.expect_identifier()?;
+            self.expect_from()?;
+            let specifier = self.expect_string_literal()?;
+            self.imports.push((local.clone(), specifier));
+            let local_idx = self.declare_local(&local);
+            self.emit_op(Op::LoadUndefined);
+            self.emit_op(Op::SetLocal);
+            self.emit_u16(local_idx);
+            self.emit_op(Op::Pop);
+            self.expect_semicolon()?;
+            return Ok(());
+        }
+
+        // import default, or import { named } from 'module'
+        // import default from 'module';
+        if let Token::Ident(_) = &self.current {
+            let default_local = self.expect_identifier()?;
+
+            if self.check(&Token::Comma) {
+                // import default, { ... } from 'module'
+                self.advance()?;
+                let named = self.parse_import_named_bindings()?;
+                self.expect_from()?;
+                let specifier = self.expect_string_literal()?;
+                self.imports
+                    .push((default_local.clone(), specifier.clone()));
+                for (imported, local) in &named {
+                    self.imports.push((local.clone(), specifier.clone()));
+                    let _ = imported; // used for linking, not bytecode
+                }
+                let local_idx = self.declare_local(&default_local);
+                self.emit_op(Op::LoadUndefined);
+                self.emit_op(Op::SetLocal);
+                self.emit_u16(local_idx);
+                self.emit_op(Op::Pop);
+                for (_, local) in &named {
+                    let idx = self.declare_local(local);
+                    self.emit_op(Op::LoadUndefined);
+                    self.emit_op(Op::SetLocal);
+                    self.emit_u16(idx);
+                    self.emit_op(Op::Pop);
+                }
+                self.expect_semicolon()?;
+                return Ok(());
+            }
+
+            // import default from 'module';
+            self.expect_from()?;
+            let specifier = self.expect_string_literal()?;
+            self.imports.push((default_local.clone(), specifier));
+            let local_idx = self.declare_local(&default_local);
+            self.emit_op(Op::LoadUndefined);
+            self.emit_op(Op::SetLocal);
+            self.emit_u16(local_idx);
+            self.emit_op(Op::Pop);
+            self.expect_semicolon()?;
+            return Ok(());
+        }
+
+        // import { x, y as z } from 'module';
+        if self.check(&Token::LBrace) {
+            let named = self.parse_import_named_bindings()?;
+            self.expect_from()?;
+            let specifier = self.expect_string_literal()?;
+            for (_, local) in &named {
+                self.imports.push((local.clone(), specifier.clone()));
+                let idx = self.declare_local(local);
+                self.emit_op(Op::LoadUndefined);
+                self.emit_op(Op::SetLocal);
+                self.emit_u16(idx);
+                self.emit_op(Op::Pop);
+            }
+            self.expect_semicolon()?;
+            return Ok(());
+        }
+
+        Err(self.error("invalid import declaration"))
+    }
+
+    fn parse_import_named_bindings(&mut self) -> Result<Vec<(String, String)>, ParseError> {
+        self.expect(&Token::LBrace)?;
+        let mut bindings = Vec::new();
+        if !self.check(&Token::RBrace) {
+            loop {
+                let imported = self.expect_identifier_or_keyword()?;
+                let local = if self.eat_contextual("as")? {
+                    self.expect_identifier()?
+                } else {
+                    imported.clone()
+                };
+                bindings.push((imported, local));
+                if !self.eat(&Token::Comma)? {
+                    break;
+                }
+                if self.check(&Token::RBrace) {
+                    break;
+                }
+            }
+        }
+        self.expect(&Token::RBrace)?;
+        Ok(bindings)
+    }
+
+    fn parse_export_declaration(&mut self) -> Result<(), ParseError> {
+        self.is_module = true;
+        self.advance()?; // skip 'export'
+
+        // export default expr;
+        if self.check(&Token::Default) {
+            self.advance()?;
+            self.exports.push(("default".into(), "default".into()));
+
+            // export default function ...
+            if self.check(&Token::Function) {
+                self.parse_function_declaration()?;
+                self.expect_semicolon()?;
+                return Ok(());
+            }
+
+            // export default class ... (minimal: skip as expression)
+            // export default <expression>;
+            self.parse_assignment_expr()?;
+            self.emit_op(Op::Pop);
+            self.expect_semicolon()?;
+            return Ok(());
+        }
+
+        // export { x, y as z };
+        if self.check(&Token::LBrace) {
+            self.advance()?;
+            if !self.check(&Token::RBrace) {
+                loop {
+                    let local = self.expect_identifier_or_keyword()?;
+                    let export_name = if self.eat_contextual("as")? {
+                        self.expect_identifier_or_keyword()?
+                    } else {
+                        local.clone()
+                    };
+                    self.exports.push((export_name, local));
+                    if !self.eat(&Token::Comma)? {
+                        break;
+                    }
+                    if self.check(&Token::RBrace) {
+                        break;
+                    }
+                }
+            }
+            self.expect(&Token::RBrace)?;
+
+            // Optional: export { x } from 'module'; (re-export)
+            if self.check(&Token::From) || self.check_contextual("from") {
+                self.advance()?;
+                let _specifier = self.expect_string_literal()?;
+            }
+
+            self.expect_semicolon()?;
+            return Ok(());
+        }
+
+        // export * from 'module';
+        if self.check(&Token::Star) {
+            self.advance()?;
+            // export * as ns from 'module';
+            if self.eat_contextual("as")? {
+                let _ns = self.expect_identifier()?;
+            }
+            self.expect_from()?;
+            let _specifier = self.expect_string_literal()?;
+            self.expect_semicolon()?;
+            return Ok(());
+        }
+
+        // export var/let/const ...
+        if self.check(&Token::Var) || self.check(&Token::Let) || self.check(&Token::Const) {
+            let saved_count = self.locals.len();
+            if self.check(&Token::Var) {
+                self.parse_var_statement()?;
+            } else {
+                self.parse_let_const_statement()?;
+            }
+            // Record all newly declared locals as exports
+            for local in &self.locals[saved_count..] {
+                self.exports.push((local.name.clone(), local.name.clone()));
+            }
+            return Ok(());
+        }
+
+        // export function f() { ... }
+        if self.check(&Token::Function) {
+            let saved_count = self.locals.len();
+            self.parse_function_declaration()?;
+            if let Some(local) = self.locals.get(saved_count) {
+                self.exports.push((local.name.clone(), local.name.clone()));
+            }
+            return Ok(());
+        }
+
+        // export async function f() { ... }
+        if self.check(&Token::Async) {
+            let saved_count = self.locals.len();
+            self.parse_function_declaration()?;
+            if let Some(local) = self.locals.get(saved_count) {
+                self.exports.push((local.name.clone(), local.name.clone()));
+            }
+            return Ok(());
+        }
+
+        Err(self.error("invalid export declaration"))
+    }
+
+    // -- Module parsing helpers --
+
+    fn expect_from(&mut self) -> Result<(), ParseError> {
+        if self.check(&Token::From) || self.check_contextual("from") {
+            self.advance()?;
+            Ok(())
+        } else {
+            Err(self.error_expected("'from'"))
+        }
+    }
+
+    fn expect_as(&mut self) -> Result<(), ParseError> {
+        if self.check(&Token::As) || self.check_contextual("as") {
+            self.advance()?;
+            Ok(())
+        } else {
+            Err(self.error_expected("'as'"))
+        }
+    }
+
+    fn expect_string_literal(&mut self) -> Result<String, ParseError> {
+        if let Token::String(ref s) = self.current {
+            let s = s.clone();
+            self.advance()?;
+            Ok(s)
+        } else {
+            Err(self.error_expected("string literal"))
+        }
+    }
+
+    fn check_contextual(&self, keyword: &str) -> bool {
+        matches!(&self.current, Token::Ident(s) if s == keyword)
+    }
+
+    fn eat_contextual(&mut self, keyword: &str) -> Result<bool, ParseError> {
+        if self.check_contextual(keyword)
+            || matches!(
+                (&self.current, keyword),
+                (Token::As, "as") | (Token::From, "from")
+            )
+        {
+            self.advance()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    // -- Function parsing --
+
+    fn parse_function_declaration(&mut self) -> Result<(), ParseError> {
+        // Optional 'async' prefix
+        let _is_async = self.eat(&Token::Async)?;
+        self.advance()?; // skip 'function'
+
+        // Optional generator '*'
+        let _is_generator = self.eat(&Token::Star)?;
+
+        // Function name (required for declarations)
+        let name = if let Token::Ident(_) = &self.current {
+            self.expect_identifier()?
+        } else {
+            String::new()
+        };
+
+        let func = self.parse_function_body(&name)?;
+
+        // Store nested function and emit closure creation
+        let func_idx = self.functions.len();
+        self.functions.push(func);
+
+        if !name.is_empty() {
+            let local_idx = self.declare_local(&name);
+            self.emit_op(Op::MakeClosure);
+            #[allow(clippy::cast_possible_truncation)]
+            self.emit_u32(func_idx as u32);
+            self.emit_op(Op::SetLocal);
+            self.emit_u16(local_idx);
+            self.emit_op(Op::Pop);
+        } else {
+            self.emit_op(Op::MakeClosure);
+            #[allow(clippy::cast_possible_truncation)]
+            self.emit_u32(func_idx as u32);
+        }
+
+        Ok(())
+    }
+
+    fn parse_function_expression(&mut self) -> Result<(), ParseError> {
+        self.advance()?; // skip 'function'
+
+        // Optional generator '*'
+        let _is_generator = self.eat(&Token::Star)?;
+
+        // Optional name for named function expressions
+        let name = if let Token::Ident(_) = &self.current {
+            self.expect_identifier()?
+        } else {
+            String::new()
+        };
+
+        let func = self.parse_function_body(&name)?;
+
+        let func_idx = self.functions.len();
+        self.functions.push(func);
+
+        self.emit_op(Op::MakeClosure);
+        #[allow(clippy::cast_possible_truncation)]
+        self.emit_u32(func_idx as u32);
+        Ok(())
+    }
+
+    fn parse_arrow_function(&mut self, params: Vec<String>) -> Result<(), ParseError> {
+        self.advance()?; // skip '=>'
+
+        // Save outer parser state
+        let outer_bytecode = std::mem::take(&mut self.bytecode);
+        let outer_constants = std::mem::take(&mut self.constants);
+        let outer_locals = std::mem::take(&mut self.locals);
+        let outer_next_local = self.next_local;
+        let outer_label_count = self.label_count;
+        let outer_label_offsets = std::mem::take(&mut self.label_offsets);
+        let outer_functions = std::mem::take(&mut self.functions);
+
+        self.bytecode = Vec::with_capacity(64);
+        self.constants = Vec::new();
+        self.locals = Vec::new();
+        self.next_local = 0;
+        self.label_count = 0;
+        self.label_offsets = Vec::new();
+        self.functions = Vec::new();
+
+        // Declare parameters as locals
+        for param in &params {
+            self.declare_local(param);
+        }
+
+        if self.check(&Token::LBrace) {
+            // Block body
+            self.parse_block()?;
+            // Implicit undefined return if no explicit return
+            self.emit_op(Op::LoadUndefined);
+            self.emit_op(Op::Return);
+        } else {
+            // Expression body - implicit return
+            self.parse_assignment_expr()?;
+            self.emit_op(Op::Return);
+        }
+
+        #[allow(clippy::cast_possible_truncation)]
+        let func = ParsedFunction {
+            bytecode: std::mem::take(&mut self.bytecode),
+            constants: std::mem::take(&mut self.constants),
+            arg_count: params.len() as u16,
+            var_count: self.next_local,
+            is_strict: self.strict_mode,
+            name: String::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+            is_module: false,
+            functions: std::mem::take(&mut self.functions),
+        };
+
+        // Restore outer state
+        self.bytecode = outer_bytecode;
+        self.constants = outer_constants;
+        self.locals = outer_locals;
+        self.next_local = outer_next_local;
+        self.label_count = outer_label_count;
+        self.label_offsets = outer_label_offsets;
+
+        let func_idx = outer_functions.len();
+        self.functions = outer_functions;
+        self.functions.push(func);
+
+        self.emit_op(Op::MakeClosure);
+        #[allow(clippy::cast_possible_truncation)]
+        self.emit_u32(func_idx as u32);
+        Ok(())
+    }
+
+    fn parse_function_body(&mut self, name: &str) -> Result<ParsedFunction, ParseError> {
+        self.expect(&Token::LParen)?;
+        let params = self.parse_parameter_list()?;
+        self.expect(&Token::RParen)?;
+
+        // Save outer parser state
+        let outer_bytecode = std::mem::take(&mut self.bytecode);
+        let outer_constants = std::mem::take(&mut self.constants);
+        let outer_locals = std::mem::take(&mut self.locals);
+        let outer_next_local = self.next_local;
+        let outer_label_count = self.label_count;
+        let outer_label_offsets = std::mem::take(&mut self.label_offsets);
+        let outer_functions = std::mem::take(&mut self.functions);
+
+        self.bytecode = Vec::with_capacity(64);
+        self.constants = Vec::new();
+        self.locals = Vec::new();
+        self.next_local = 0;
+        self.label_count = 0;
+        self.label_offsets = Vec::new();
+        self.functions = Vec::new();
+
+        // Declare parameters as locals in the new scope
+        for param in &params {
+            self.declare_local(param);
+        }
+
+        self.parse_block()?;
+
+        // Implicit undefined return
+        self.emit_op(Op::LoadUndefined);
+        self.emit_op(Op::Return);
+
+        #[allow(clippy::cast_possible_truncation)]
+        let func = ParsedFunction {
+            bytecode: std::mem::take(&mut self.bytecode),
+            constants: std::mem::take(&mut self.constants),
+            arg_count: params.len() as u16,
+            var_count: self.next_local,
+            is_strict: self.strict_mode,
+            name: name.to_owned(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+            is_module: false,
+            functions: std::mem::take(&mut self.functions),
+        };
+
+        // Restore outer state
+        self.bytecode = outer_bytecode;
+        self.constants = outer_constants;
+        self.locals = outer_locals;
+        self.next_local = outer_next_local;
+        self.label_count = outer_label_count;
+        self.label_offsets = outer_label_offsets;
+        self.functions = outer_functions;
+
+        Ok(func)
+    }
+
+    fn parse_parameter_list(&mut self) -> Result<Vec<String>, ParseError> {
+        let mut params = Vec::new();
+        if !self.check(&Token::RParen) {
+            // Handle rest parameter
+            if self.eat(&Token::DotDotDot)? {
+                let name = self.expect_identifier()?;
+                params.push(name);
+                return Ok(params);
+            }
+
+            let name = self.expect_identifier()?;
+            params.push(name);
+
+            // Skip default value if present
+            if self.eat(&Token::Eq)? {
+                self.parse_assignment_expr()?;
+            }
+
+            while self.eat(&Token::Comma)? {
+                if self.check(&Token::RParen) {
+                    break; // trailing comma
+                }
+                if self.eat(&Token::DotDotDot)? {
+                    let name = self.expect_identifier()?;
+                    params.push(name);
+                    break; // rest must be last
+                }
+                let name = self.expect_identifier()?;
+                params.push(name);
+                if self.eat(&Token::Eq)? {
+                    self.parse_assignment_expr()?;
+                }
+            }
+        }
+        Ok(params)
     }
 
     fn parse_expression_statement(&mut self) -> Result<(), ParseError> {
@@ -1124,10 +1696,19 @@ impl<'src> Parser<'src> {
             Token::Ident(name) => {
                 let name = name.clone();
                 self.advance()?;
+                // Single-param arrow function: x => expr
+                if self.check(&Token::Arrow) {
+                    return self.parse_arrow_function(vec![name]);
+                }
                 self.emit_load_name(&name);
                 Ok(())
             }
             Token::LParen => {
+                // Could be: (expr), or (params) => body
+                // Try to detect arrow function by peeking
+                if let Some(params) = self.try_parse_arrow_params()? {
+                    return self.parse_arrow_function(params);
+                }
                 self.advance()?;
                 self.parse_expression()?;
                 self.expect(&Token::RParen)?;
@@ -1136,20 +1717,74 @@ impl<'src> Parser<'src> {
             Token::LBracket => self.parse_array_literal(),
             Token::LBrace => self.parse_object_literal(),
             Token::New => self.parse_new_expr(),
-            Token::Function => {
-                // Function expression - minimal support
-                self.advance()?;
-                // Optional name
-                if self.check(&Token::Ident("".into())) {
-                    self.advance()?;
-                }
-                // Skip function body for now, emit undefined
-                self.emit_op(Op::LoadUndefined);
-                Ok(())
-            }
+            Token::Function => self.parse_function_expression(),
             _ => Err(ParseError::UnexpectedToken(TokenDisplay::new(
                 self.current.clone(),
             ))),
+        }
+    }
+
+    /// Try to detect an arrow function parameter list at the current `(` token.
+    ///
+    /// This uses a heuristic: if we see `()` followed by `=>`, or a simple
+    /// `(ident, ident, ...)` followed by `=>`, return the parameter names.
+    /// Otherwise return `None` and leave the parser state unchanged.
+    fn try_parse_arrow_params(&mut self) -> Result<Option<Vec<String>>, ParseError> {
+        // Save lexer state for backtracking
+        let saved_pos = self.lexer.save_pos();
+        let saved_current = self.current.clone();
+        let saved_previous = self.previous.clone();
+        let saved_had_newline = self.had_newline;
+
+        self.advance()?; // skip '('
+
+        let mut params = Vec::new();
+        let is_arrow = if self.check(&Token::RParen) {
+            // () => ...
+            self.advance()?;
+            self.check(&Token::Arrow)
+        } else {
+            // Try parsing as (ident, ident, ...) => ...
+            let mut looks_like_params = true;
+            loop {
+                // Allow rest params
+                if self.check(&Token::DotDotDot) {
+                    self.advance()?;
+                }
+                if let Token::Ident(ref name) = self.current {
+                    params.push(name.clone());
+                    self.advance()?;
+                    // Skip default value
+                    if self.check(&Token::Eq) {
+                        // Not a simple arrow detection - abort
+                        looks_like_params = false;
+                        break;
+                    }
+                } else {
+                    looks_like_params = false;
+                    break;
+                }
+                if self.check(&Token::RParen) {
+                    self.advance()?;
+                    break;
+                }
+                if !self.eat(&Token::Comma)? {
+                    looks_like_params = false;
+                    break;
+                }
+            }
+            looks_like_params && self.check(&Token::Arrow)
+        };
+
+        if is_arrow {
+            Ok(Some(params))
+        } else {
+            // Restore parser state
+            self.lexer.restore_pos(saved_pos);
+            self.current = saved_current;
+            self.previous = saved_previous;
+            self.had_newline = saved_had_newline;
+            Ok(None)
         }
     }
 
@@ -1754,5 +2389,192 @@ mod tests {
             .filter(|&&b| b == Op::GetProp as u8)
             .count();
         assert_eq!(prop_count, 3);
+    }
+
+    // -- Module import/export tests --
+
+    #[test]
+    fn test_should_parse_import_named() {
+        let result = parse_ok("import { x, y } from 'module';");
+        assert!(result.is_module);
+        assert!(result.is_strict);
+        assert_eq!(result.imports.len(), 2);
+        assert_eq!(result.imports[0].1, "module");
+        assert_eq!(result.imports[1].1, "module");
+    }
+
+    #[test]
+    fn test_should_parse_import_default() {
+        let result = parse_ok("import foo from 'bar';");
+        assert!(result.is_module);
+        assert_eq!(result.imports.len(), 1);
+        assert_eq!(result.imports[0].0, "foo");
+        assert_eq!(result.imports[0].1, "bar");
+    }
+
+    #[test]
+    fn test_should_parse_import_namespace() {
+        let result = parse_ok("import * as ns from 'mod';");
+        assert!(result.is_module);
+        assert_eq!(result.imports.len(), 1);
+        assert_eq!(result.imports[0].0, "ns");
+    }
+
+    #[test]
+    fn test_should_parse_import_side_effect() {
+        let result = parse_ok("import 'polyfill';");
+        assert!(result.is_module);
+        assert_eq!(result.imports.len(), 1);
+        assert_eq!(result.imports[0].1, "polyfill");
+    }
+
+    #[test]
+    fn test_should_parse_import_with_alias() {
+        let result = parse_ok("import { x as y } from 'mod';");
+        assert!(result.is_module);
+        assert_eq!(result.imports.len(), 1);
+        assert_eq!(result.imports[0].0, "y");
+    }
+
+    #[test]
+    fn test_should_parse_export_named() {
+        let result = parse_ok("var x = 1; export { x };");
+        assert!(result.is_module);
+        assert_eq!(result.exports.len(), 1);
+        assert_eq!(result.exports[0].0, "x");
+    }
+
+    #[test]
+    fn test_should_parse_export_default() {
+        let result = parse_ok("export default 42;");
+        assert!(result.is_module);
+        assert_eq!(result.exports.len(), 1);
+        assert_eq!(result.exports[0].0, "default");
+    }
+
+    #[test]
+    fn test_should_parse_export_var() {
+        let result = parse_ok("export var x = 1;");
+        assert!(result.is_module);
+        assert!(!result.exports.is_empty());
+    }
+
+    #[test]
+    fn test_should_parse_export_let() {
+        let result = parse_ok("export let x = 1;");
+        assert!(result.is_module);
+        assert!(!result.exports.is_empty());
+    }
+
+    #[test]
+    fn test_should_parse_export_const() {
+        let result = parse_ok("export const x = 1;");
+        assert!(result.is_module);
+        assert!(!result.exports.is_empty());
+    }
+
+    #[test]
+    fn test_should_parse_export_function() {
+        let result = parse_ok("export function foo() {}");
+        assert!(result.is_module);
+        assert!(!result.exports.is_empty());
+    }
+
+    #[test]
+    fn test_should_parse_export_default_function() {
+        let result = parse_ok("export default function foo() {}");
+        assert!(result.is_module);
+        assert_eq!(result.exports[0].0, "default");
+    }
+
+    // -- Function parsing tests --
+
+    #[test]
+    fn test_should_parse_function_declaration() {
+        let result = parse_ok("function foo() { return 1; }");
+        assert!(result.bytecode.contains(&(Op::MakeClosure as u8)));
+        assert_eq!(result.functions.len(), 1);
+        assert_eq!(result.functions[0].name, "foo");
+    }
+
+    #[test]
+    fn test_should_parse_function_with_params() {
+        let result = parse_ok("function add(a, b) { return a; }");
+        assert_eq!(result.functions.len(), 1);
+        assert_eq!(result.functions[0].arg_count, 2);
+    }
+
+    #[test]
+    fn test_should_parse_function_expression() {
+        let result = parse_ok("var f = function() { return 1; };");
+        assert!(result.bytecode.contains(&(Op::MakeClosure as u8)));
+        assert!(!result.functions.is_empty());
+    }
+
+    #[test]
+    fn test_should_parse_named_function_expression() {
+        let result = parse_ok("var f = function factorial(n) { return n; };");
+        assert_eq!(result.functions[0].name, "factorial");
+    }
+
+    #[test]
+    fn test_should_parse_arrow_function_expression_body() {
+        let result = parse_ok("var f = x => x;");
+        assert!(result.bytecode.contains(&(Op::MakeClosure as u8)));
+        assert!(!result.functions.is_empty());
+    }
+
+    #[test]
+    fn test_should_parse_arrow_function_block_body() {
+        let result = parse_ok("var f = (x) => { return x; };");
+        assert!(result.bytecode.contains(&(Op::MakeClosure as u8)));
+        assert!(!result.functions.is_empty());
+    }
+
+    #[test]
+    fn test_should_parse_arrow_no_params() {
+        let result = parse_ok("var f = () => 42;");
+        assert!(!result.functions.is_empty());
+        assert_eq!(result.functions[0].arg_count, 0);
+    }
+
+    #[test]
+    fn test_should_parse_arrow_multiple_params() {
+        let result = parse_ok("var f = (a, b) => a;");
+        assert!(!result.functions.is_empty());
+        assert_eq!(result.functions[0].arg_count, 2);
+    }
+
+    #[test]
+    fn test_should_not_be_module_without_import_export() {
+        let result = parse_ok("var x = 1;");
+        assert!(!result.is_module);
+    }
+
+    #[test]
+    fn test_should_parse_import_default_and_named() {
+        let result = parse_ok("import def, { x } from 'mod';");
+        assert!(result.is_module);
+        assert!(result.imports.len() >= 2);
+    }
+
+    #[test]
+    fn test_should_parse_export_star() {
+        let result = parse_ok("export * from 'mod';");
+        assert!(result.is_module);
+    }
+
+    #[test]
+    fn test_should_parse_export_named_with_alias() {
+        let result = parse_ok("var x = 1; export { x as y };");
+        assert!(result.is_module);
+        assert_eq!(result.exports[0].0, "y");
+        assert_eq!(result.exports[0].1, "x");
+    }
+
+    #[test]
+    fn test_should_parse_function_with_rest_params() {
+        let result = parse_ok("function f(...args) { return args; }");
+        assert_eq!(result.functions[0].arg_count, 1);
     }
 }
