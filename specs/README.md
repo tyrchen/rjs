@@ -7,3 +7,4 @@ All specs for AI to generate code.
 - [rjs-prd.md](rjs-prd.md) - Product Requirements Document: goals, non-goals, crate structure, requirements
 - [rjs-design.md](rjs-design.md) - Architecture Design: value representation, object model, GC, bytecode, parser, interpreter, modules, regexp
 - [rjs-impl-plan.md](rjs-impl-plan.md) - Implementation Plan: phased roadmap from foundation through Test262 compliance
+- [test262-compliance.md](test262-compliance.md) - Test262 Compliance: root cause analysis of all 2851 tests, 9-phase fix plan with task breakdown

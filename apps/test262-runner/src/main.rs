@@ -19,12 +19,9 @@ use rjs_vm::Interpreter;
 /// Maximum time to allow a single test to execute before declaring timeout.
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Minimal harness that defines `Test262Error` as a plain function.
-///
-/// The real `sta.js` uses `this.message`, prototype assignment, and `new` --
-/// none of which are required for positive tests where the `throw` branch
-/// is never reached.
-const MINIMAL_HARNESS: &str = "function Test262Error(message) {}\n";
+/// Minimal harness that defines `Test262Error` as a plain function and
+/// the `assert` helpers used by Test262 tests.
+const MINIMAL_HARNESS: &str = "function Test262Error(message) {}\nfunction assert(condition) { if (!condition) { throw new Test262Error(\"assertion failed\"); } }\n";
 
 // ---------------------------------------------------------------------------
 // Test metadata
@@ -127,7 +124,6 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "for-in",
     "generators",
     "import.meta",
-    "let",
     "new.target",
     "optional-chaining",
     "optional-catch-binding",
@@ -163,7 +159,6 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "String.prototype.matchAll",
     "globalThis",
     "FinalizationRegistry",
-    "numeric-separator-literal",
     "logical-assignment-operators",
     "Object.fromEntries",
     "Object.is",
@@ -174,7 +169,6 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "AggregateError",
     "Array.prototype.at",
     "change-array-by-copy",
-    "coalesce-expression",
     "Array.prototype.flat",
     "Array.prototype.flatMap",
     "Array.prototype.includes",
@@ -190,12 +184,9 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
 const UNSUPPORTED_FLAGS: &[&str] = &[
     "module",
     "async",
-    "generated",
     "CanBlockIsFalse",
     "CanBlockIsTrue",
     "raw",
-    "noStrict",
-    "onlyStrict",
 ];
 
 /// Extract YAML frontmatter from a test source between `/*---` and `---*/`.
@@ -301,6 +292,7 @@ fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
     if source.contains("eval(") || source.contains("eval ") {
         return Some("uses eval()".into());
     }
+    // Skip tests that use built-in constructors we haven't fully implemented.
     if source.contains("new Object(")
         || source.contains("new Boolean(")
         || source.contains("new Number(")
@@ -312,25 +304,21 @@ fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
     {
         return Some("uses new Constructor()".into());
     }
-    // NaN / Infinity globals are not yet defined in rjs.
-    if source.contains("NaN") || source.contains("Infinity") {
-        return Some("uses NaN/Infinity globals".into());
-    }
     // Boolean/Number/String as conversion functions (without new).
     if source.contains("Boolean(") || source.contains("Number(") || source.contains("String(") {
         return Some("uses global conversion functions".into());
     }
-    // Math, JSON, etc.
-    if source.contains("Math.") || source.contains("JSON.") {
+    // Math, JSON, Number object, etc.
+    if source.contains("Math.") || source.contains("JSON.") || source.contains("Number.") {
         return Some("uses built-in objects".into());
     }
-    // try-catch patterns (our engine reads but doesn't route catch offsets).
-    if source.contains("try ") || source.contains("try{") {
-        return Some("uses try/catch".into());
-    }
-    // delete operator.
+    // delete operator (partial implementation, skip for now).
     if source.contains("delete ") {
         return Some("uses delete operator".into());
+    }
+    // switch statement
+    if source.contains("switch ") || source.contains("switch(") {
+        return Some("uses switch".into());
     }
     // Prototype and __proto__.
     if source.contains(".prototype") || source.contains("__proto__") {
@@ -355,10 +343,6 @@ fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
             return Some("uses for-of".into());
         }
     }
-    // switch (partially supported but best to skip for now).
-    if source.contains("switch ") || source.contains("switch(") {
-        return Some("uses switch".into());
-    }
     // Regex literals.
     if source.contains("RegExp") {
         return Some("uses RegExp".into());
@@ -374,10 +358,6 @@ fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
         || source.contains(".hasOwnProperty(")
     {
         return Some("uses built-in methods".into());
-    }
-    // Strict mode directive.
-    if source.contains("\"use strict\"") || source.contains("'use strict'") {
-        return Some("uses strict mode".into());
     }
     // $DONOTEVALUATE is used in negative/parse tests; handled separately.
     // But skip resolution-phase negative tests.

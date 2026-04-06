@@ -4,6 +4,8 @@
 //! using a stack-based virtual machine. It handles arithmetic, comparisons,
 //! control flow, variable access, and basic object operations.
 
+use std::collections::HashMap;
+
 use rjs_core::{JsContext, JsError, JsObject, JsRuntime, JsString, JsTag, JsValue};
 use rjs_parser::{Op, ParsedFunction};
 
@@ -27,6 +29,33 @@ use rjs_parser::{Op, ParsedFunction};
 #[derive(Debug)]
 pub struct Interpreter;
 
+/// A catch handler entry saved on the catch stack.
+#[derive(Debug, Clone)]
+struct CatchHandler {
+    /// PC to jump to when an exception is caught.
+    catch_pc: usize,
+    /// Stack depth to restore when catching.
+    stack_depth: usize,
+}
+
+/// Built-in function identifiers for global functions like `isNaN`, `isFinite`, etc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum BuiltinFn {
+    IsNaN = 0,
+    IsFinite = 1,
+    ParseInt = 2,
+    ParseFloat = 3,
+    // Error constructors
+    Error = 10,
+    TypeError = 11,
+    ReferenceError = 12,
+    SyntaxError = 13,
+    RangeError = 14,
+    URIError = 15,
+    EvalError = 16,
+}
+
 /// VM state during execution.
 #[derive(Debug)]
 struct VmState<'a> {
@@ -35,11 +64,15 @@ struct VmState<'a> {
     locals: Vec<JsValue>,
     bytecode: &'a [u8],
     constants: &'a [JsValue],
-    catch_depth: usize,
+    catch_stack: Vec<CatchHandler>,
+    /// The last caught exception value (for `GetException`).
+    last_exception: JsValue,
     /// The last value that was popped (for script completion value).
     last_pop: JsValue,
     /// Nested function definitions for closure creation and calls.
     functions: &'a [ParsedFunction],
+    /// Global variable storage (shared across calls via pointer).
+    globals: *mut HashMap<String, JsValue>,
 }
 
 impl Interpreter {
@@ -57,15 +90,18 @@ impl Interpreter {
         runtime: &mut JsRuntime,
         func: &ParsedFunction,
     ) -> Result<JsValue, JsError> {
+        let mut globals = HashMap::new();
         let mut state = VmState {
             pc: 0,
             stack: Vec::with_capacity(64),
             locals: vec![JsValue::UNDEFINED; func.var_count as usize],
             bytecode: &func.bytecode,
             constants: &func.constants,
-            catch_depth: 0,
+            catch_stack: Vec::new(),
+            last_exception: JsValue::UNDEFINED,
             last_pop: JsValue::UNDEFINED,
             functions: &func.functions,
+            globals: &mut globals,
         };
 
         run_vm_loop(&mut state, ctx, runtime)
@@ -89,95 +125,143 @@ fn run_vm_loop(
         let op_byte = state.bytecode[state.pc];
         state.pc += 1;
 
-        let op = byte_to_op(op_byte);
-        match op {
-            Some(Op::Nop) => {}
-            Some(Op::Halt) => break,
-            Some(Op::LoadConst) => exec_load_const(state)?,
-            Some(Op::LoadUndefined) => state.stack.push(JsValue::UNDEFINED),
-            Some(Op::LoadNull) => state.stack.push(JsValue::NULL),
-            Some(Op::LoadTrue) => state.stack.push(JsValue::TRUE),
-            Some(Op::LoadFalse) => state.stack.push(JsValue::FALSE),
-            Some(Op::LoadThis) => state.stack.push(JsValue::UNDEFINED),
-            Some(Op::GetLocal) => exec_get_local(state)?,
-            Some(Op::SetLocal) => exec_set_local(state)?,
-            Some(Op::GetGlobal) => exec_get_global(state, ctx, runtime)?,
-            Some(Op::SetGlobal) => exec_set_global(state, ctx, runtime)?,
-            Some(Op::GetProp) => exec_get_prop(state)?,
-            Some(Op::SetProp) => exec_set_prop(state)?,
-            Some(Op::GetElem) => exec_get_elem(state)?,
-            Some(Op::SetElem) => exec_set_elem(state)?,
-            Some(Op::Add) => exec_add(state)?,
-            Some(Op::Sub) => exec_sub(state)?,
-            Some(Op::Mul) => exec_mul(state)?,
-            Some(Op::Div) => exec_div(state)?,
-            Some(Op::Mod) => exec_mod(state)?,
-            Some(Op::Pow) => exec_pow(state)?,
-            Some(Op::BitAnd) => exec_bitwise(state, BitwiseOp::And)?,
-            Some(Op::BitOr) => exec_bitwise(state, BitwiseOp::Or)?,
-            Some(Op::BitXor) => exec_bitwise(state, BitwiseOp::Xor)?,
-            Some(Op::Shl) => exec_bitwise(state, BitwiseOp::Shl)?,
-            Some(Op::Shr) => exec_bitwise(state, BitwiseOp::Shr)?,
-            Some(Op::UShr) => exec_bitwise(state, BitwiseOp::UShr)?,
-            Some(Op::StrictEq) => exec_strict_eq(state, false)?,
-            Some(Op::StrictNe) => exec_strict_eq(state, true)?,
-            Some(Op::Eq) => exec_abstract_eq(state, false)?,
-            Some(Op::Ne) => exec_abstract_eq(state, true)?,
-            Some(Op::Lt) => exec_comparison(state, CmpOp::Lt)?,
-            Some(Op::Le) => exec_comparison(state, CmpOp::Le)?,
-            Some(Op::Gt) => exec_comparison(state, CmpOp::Gt)?,
-            Some(Op::Ge) => exec_comparison(state, CmpOp::Ge)?,
-            Some(Op::InstanceOf) => exec_instanceof(state)?,
-            Some(Op::In) => exec_in(state)?,
-            Some(Op::Neg) => exec_neg(state)?,
-            Some(Op::Pos) => exec_pos(state)?,
-            Some(Op::Not) => exec_log_not(state)?,
-            Some(Op::BitNot) => exec_bit_not(state)?,
-            Some(Op::TypeOf) => exec_typeof(state)?,
-            Some(Op::Void) => exec_void(state)?,
-            Some(Op::Delete) => exec_delete(state)?,
-            Some(Op::Inc) => exec_inc_dec(state, true)?,
-            Some(Op::Dec) => exec_inc_dec(state, false)?,
-            Some(Op::Jump) => exec_jump(state)?,
-            Some(Op::JumpIfFalse) => exec_jump_if(state, false)?,
-            Some(Op::JumpIfTrue) => exec_jump_if(state, true)?,
-            Some(Op::Call) => exec_call(state, ctx, runtime)?,
-            Some(Op::CallNew) => exec_call_new(state)?,
-            Some(Op::Return) => return exec_return(state),
-            Some(Op::Throw) => {
-                let val = stack_pop(&mut state.stack)?;
-                ctx.throw_exception(val);
-                return Err(JsError::Exception);
-            }
-            Some(Op::Pop) => {
-                state.last_pop = stack_pop(&mut state.stack)?;
-            }
-            Some(Op::Dup) => exec_dup(state)?,
-            Some(Op::Swap) => exec_swap(state)?,
-            Some(Op::NewObject) => exec_new_object(state)?,
-            Some(Op::NewArray) => exec_new_array(state)?,
-            Some(Op::DefineProperty) => exec_define_property(state)?,
-            Some(Op::PushCatch) => exec_push_catch(state)?,
-            Some(Op::PopCatch) => exec_pop_catch(state)?,
-            Some(Op::GetException) => exec_get_exception(state, ctx)?,
-            Some(Op::EnterFinally | Op::LeaveFinally) => {}
-            Some(Op::MakeClosure) => exec_make_closure(state)?,
-            Some(Op::ImportMeta) => {
-                state.stack.push(JsValue::UNDEFINED);
-            }
-            Some(Op::DynamicImport) => {
-                state.stack.push(JsValue::UNDEFINED);
-            }
-            None => {
-                return Err(JsError::Internal(format!(
-                    "unknown opcode: {op_byte} at pc {}",
-                    state.pc - 1
-                )));
+        let result = dispatch_op(op_byte, state, ctx, runtime);
+
+        match result {
+            Ok(DispatchResult::Continue) => {}
+            Ok(DispatchResult::Return(val)) => return Ok(val),
+            Ok(DispatchResult::Halt) => break,
+            Err(err) => {
+                // Try to route to a catch handler
+                let thrown_val = match &err {
+                    JsError::Exception => ctx.clear_exception().unwrap_or(JsValue::UNDEFINED),
+                    _ => js_error_to_value(&err),
+                };
+
+                if let Some(handler) = state.catch_stack.pop() {
+                    // Restore stack depth and jump to catch block
+                    state.stack.truncate(handler.stack_depth);
+                    state.last_exception = thrown_val;
+                    state.pc = handler.catch_pc;
+                } else {
+                    // No catch handler: re-throw
+                    if matches!(err, JsError::Exception) {
+                        ctx.throw_exception(thrown_val);
+                    }
+                    return Err(err);
+                }
             }
         }
     }
 
     Ok(state.stack.pop().unwrap_or(state.last_pop))
+}
+
+/// Result of dispatching a single opcode.
+enum DispatchResult {
+    Continue,
+    Return(JsValue),
+    Halt,
+}
+
+/// Dispatch a single opcode byte.
+fn dispatch_op(
+    op_byte: u8,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<DispatchResult, JsError> {
+    let op = byte_to_op(op_byte);
+    match op {
+        Some(Op::Nop) => {}
+        Some(Op::Halt) => return Ok(DispatchResult::Halt),
+        Some(Op::LoadConst) => exec_load_const(state)?,
+        Some(Op::LoadUndefined) => state.stack.push(JsValue::UNDEFINED),
+        Some(Op::LoadNull) => state.stack.push(JsValue::NULL),
+        Some(Op::LoadTrue) => state.stack.push(JsValue::TRUE),
+        Some(Op::LoadFalse) => state.stack.push(JsValue::FALSE),
+        Some(Op::LoadThis) => state.stack.push(JsValue::UNDEFINED),
+        Some(Op::GetLocal) => exec_get_local(state)?,
+        Some(Op::SetLocal) => exec_set_local(state)?,
+        Some(Op::GetGlobal) => exec_get_global(state, ctx, runtime)?,
+        Some(Op::SetGlobal) => exec_set_global(state, ctx, runtime)?,
+        Some(Op::GetProp) => exec_get_prop(state)?,
+        Some(Op::SetProp) => exec_set_prop(state)?,
+        Some(Op::GetElem) => exec_get_elem(state)?,
+        Some(Op::SetElem) => exec_set_elem(state)?,
+        Some(Op::Add) => exec_add(state)?,
+        Some(Op::Sub) => exec_sub(state)?,
+        Some(Op::Mul) => exec_mul(state)?,
+        Some(Op::Div) => exec_div(state)?,
+        Some(Op::Mod) => exec_mod(state)?,
+        Some(Op::Pow) => exec_pow(state)?,
+        Some(Op::BitAnd) => exec_bitwise(state, BitwiseOp::And)?,
+        Some(Op::BitOr) => exec_bitwise(state, BitwiseOp::Or)?,
+        Some(Op::BitXor) => exec_bitwise(state, BitwiseOp::Xor)?,
+        Some(Op::Shl) => exec_bitwise(state, BitwiseOp::Shl)?,
+        Some(Op::Shr) => exec_bitwise(state, BitwiseOp::Shr)?,
+        Some(Op::UShr) => exec_bitwise(state, BitwiseOp::UShr)?,
+        Some(Op::StrictEq) => exec_strict_eq(state, false)?,
+        Some(Op::StrictNe) => exec_strict_eq(state, true)?,
+        Some(Op::Eq) => exec_abstract_eq(state, false)?,
+        Some(Op::Ne) => exec_abstract_eq(state, true)?,
+        Some(Op::Lt) => exec_comparison(state, CmpOp::Lt)?,
+        Some(Op::Le) => exec_comparison(state, CmpOp::Le)?,
+        Some(Op::Gt) => exec_comparison(state, CmpOp::Gt)?,
+        Some(Op::Ge) => exec_comparison(state, CmpOp::Ge)?,
+        Some(Op::InstanceOf) => exec_instanceof(state)?,
+        Some(Op::In) => exec_in(state)?,
+        Some(Op::Neg) => exec_neg(state)?,
+        Some(Op::Pos) => exec_pos(state)?,
+        Some(Op::Not) => exec_log_not(state)?,
+        Some(Op::BitNot) => exec_bit_not(state)?,
+        Some(Op::TypeOf) => exec_typeof(state)?,
+        Some(Op::Void) => exec_void(state)?,
+        Some(Op::Delete) => exec_delete(state)?,
+        Some(Op::Inc) => exec_inc_dec(state, true)?,
+        Some(Op::Dec) => exec_inc_dec(state, false)?,
+        Some(Op::Jump) => exec_jump(state)?,
+        Some(Op::JumpIfFalse) => exec_jump_if(state, false)?,
+        Some(Op::JumpIfTrue) => exec_jump_if(state, true)?,
+        Some(Op::Call) => exec_call(state, ctx, runtime)?,
+        Some(Op::CallNew) => exec_call_new(state, ctx, runtime)?,
+        Some(Op::Return) => {
+            let val = exec_return(state)?;
+            return Ok(DispatchResult::Return(val));
+        }
+        Some(Op::Throw) => {
+            let val = stack_pop(&mut state.stack)?;
+            ctx.throw_exception(val);
+            return Err(JsError::Exception);
+        }
+        Some(Op::Pop) => {
+            state.last_pop = stack_pop(&mut state.stack)?;
+        }
+        Some(Op::Dup) => exec_dup(state)?,
+        Some(Op::Swap) => exec_swap(state)?,
+        Some(Op::NewObject) => exec_new_object(state)?,
+        Some(Op::NewArray) => exec_new_array(state)?,
+        Some(Op::DefineProperty) => exec_define_property(state)?,
+        Some(Op::PushCatch) => exec_push_catch(state)?,
+        Some(Op::PopCatch) => exec_pop_catch(state)?,
+        Some(Op::GetException) => exec_get_exception(state, ctx)?,
+        Some(Op::EnterFinally | Op::LeaveFinally) => {}
+        Some(Op::MakeClosure) => exec_make_closure(state)?,
+        Some(Op::ImportMeta) => {
+            state.stack.push(JsValue::UNDEFINED);
+        }
+        Some(Op::DynamicImport) => {
+            state.stack.push(JsValue::UNDEFINED);
+        }
+        None => {
+            return Err(JsError::Internal(format!(
+                "unknown opcode: {op_byte} at pc {}",
+                state.pc - 1
+            )));
+        }
+    }
+
+    Ok(DispatchResult::Continue)
 }
 
 // -- Opcode decoding --
@@ -332,7 +416,76 @@ fn to_number(val: JsValue) -> f64 {
         }
         t if t == JsTag::Null as i32 => 0.0,
         t if t == JsTag::Undefined as i32 => f64::NAN,
+        t if t == JsTag::String as i32 || t == JsTag::StringRope as i32 => {
+            // String to number coercion
+            if let Some(ptr) = val.as_ptr() {
+                let js_str: &JsString = unsafe { &*ptr.cast::<JsString>() };
+                let s = js_str.to_rust_string();
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    0.0
+                } else {
+                    trimmed.parse::<f64>().unwrap_or(f64::NAN)
+                }
+            } else {
+                f64::NAN
+            }
+        }
         _ => f64::NAN,
+    }
+}
+
+/// Convert a `JsValue` to a string following JavaScript ToString semantics.
+fn to_string(val: JsValue) -> String {
+    match val.tag() {
+        t if t == JsTag::String as i32 || t == JsTag::StringRope as i32 => {
+            if let Some(ptr) = val.as_ptr() {
+                let js_str: &JsString = unsafe { &*ptr.cast::<JsString>() };
+                js_str.to_rust_string()
+            } else {
+                String::new()
+            }
+        }
+        t if t == JsTag::Int as i32 => {
+            val.as_int().map_or_else(|| "0".to_owned(), |i| i.to_string())
+        }
+        t if t == JsTag::Float64 as i32 => {
+            let f = val.as_float64().unwrap_or(0.0);
+            js_format_number(f)
+        }
+        t if t == JsTag::Bool as i32 => {
+            if val.as_bool().unwrap_or(false) {
+                "true".to_owned()
+            } else {
+                "false".to_owned()
+            }
+        }
+        t if t == JsTag::Null as i32 => "null".to_owned(),
+        t if t == JsTag::Undefined as i32 => "undefined".to_owned(),
+        t if t == JsTag::Object as i32 => "[object Object]".to_owned(),
+        _ => "".to_owned(),
+    }
+}
+
+/// Format a number as JavaScript would.
+fn js_format_number(f: f64) -> String {
+    if f.is_nan() {
+        "NaN".to_owned()
+    } else if f.is_infinite() {
+        if f > 0.0 {
+            "Infinity".to_owned()
+        } else {
+            "-Infinity".to_owned()
+        }
+    } else if f == 0.0 {
+        "0".to_owned()
+    } else if f.fract() == 0.0 && f.abs() < 1e20 {
+        // Integer-valued float: display without decimal point
+        #[allow(clippy::cast_possible_truncation)]
+        let i = f as i64;
+        i.to_string()
+    } else {
+        format!("{f}")
     }
 }
 
@@ -427,16 +580,80 @@ fn exec_set_local(state: &mut VmState<'_>) -> Result<(), JsError> {
     Ok(())
 }
 
+/// Names that are known global bindings (built-in or commonly available).
+fn is_known_global(name: &str) -> bool {
+    matches!(
+        name,
+        "NaN"
+            | "Infinity"
+            | "undefined"
+            | "isNaN"
+            | "isFinite"
+            | "parseInt"
+            | "parseFloat"
+            | "Test262Error"
+            | "assert"
+            | "print"
+            | "console"
+            | "Object"
+            | "Array"
+            | "Error"
+            | "TypeError"
+            | "ReferenceError"
+            | "SyntaxError"
+            | "RangeError"
+            | "URIError"
+            | "EvalError"
+    )
+}
+
 fn exec_get_global(
     state: &mut VmState<'_>,
     _ctx: &mut JsContext,
     _runtime: &mut JsRuntime,
 ) -> Result<(), JsError> {
-    // Read the u32 constant index (the parser stores a string constant index).
-    // Since the parser stores UNDEFINED as a placeholder for string constants,
-    // global variable access is not yet fully functional. Push undefined.
-    let _atom_idx = read_u32(state)?;
-    state.stack.push(JsValue::UNDEFINED);
+    let atom_idx = read_u32(state)?;
+    let name = get_constant_string_name(state, atom_idx);
+
+    // Check built-in globals first
+    let val = match name.as_str() {
+        "NaN" => JsValue::new_float64(f64::NAN),
+        "Infinity" => JsValue::new_float64(f64::INFINITY),
+        "undefined" => JsValue::UNDEFINED,
+        "isNaN" => make_builtin_fn_value(BuiltinFn::IsNaN),
+        "isFinite" => make_builtin_fn_value(BuiltinFn::IsFinite),
+        "parseInt" => make_builtin_fn_value(BuiltinFn::ParseInt),
+        "parseFloat" => make_builtin_fn_value(BuiltinFn::ParseFloat),
+        "Error" => make_builtin_fn_value(BuiltinFn::Error),
+        "TypeError" => make_builtin_fn_value(BuiltinFn::TypeError),
+        "ReferenceError" => make_builtin_fn_value(BuiltinFn::ReferenceError),
+        "SyntaxError" => make_builtin_fn_value(BuiltinFn::SyntaxError),
+        "RangeError" => make_builtin_fn_value(BuiltinFn::RangeError),
+        "URIError" => make_builtin_fn_value(BuiltinFn::URIError),
+        "EvalError" => make_builtin_fn_value(BuiltinFn::EvalError),
+        _ => {
+            // Check user-defined globals
+            let globals = unsafe { &*state.globals };
+            if let Some(v) = globals.get(&name) {
+                *v
+            } else if is_known_global(&name) {
+                // Known global but not yet defined -- return UNDEFINED
+                JsValue::UNDEFINED
+            } else {
+                // Check if the next opcode is TypeOf - if so, return undefined
+                // (typeof undeclaredVar === "undefined" is valid JS)
+                if state.pc < state.bytecode.len()
+                    && state.bytecode[state.pc] == Op::TypeOf as u8
+                {
+                    JsValue::UNDEFINED
+                } else {
+                    return Err(JsError::Reference(format!("{name} is not defined")));
+                }
+            }
+        }
+    };
+
+    state.stack.push(val);
     Ok(())
 }
 
@@ -445,9 +662,11 @@ fn exec_set_global(
     _ctx: &mut JsContext,
     _runtime: &mut JsRuntime,
 ) -> Result<(), JsError> {
-    let _atom_idx = read_u32(state)?;
-    // Pop the value but don't store it (global object not yet wired up)
-    let _val = stack_peek(&state.stack)?;
+    let atom_idx = read_u32(state)?;
+    let val = stack_peek(&state.stack)?;
+    let name = get_constant_string_name(state, atom_idx);
+    let globals = unsafe { &mut *state.globals };
+    globals.insert(name, val);
     Ok(())
 }
 
@@ -545,7 +764,16 @@ fn exec_add(state: &mut VmState<'_>) -> Result<(), JsError> {
         return Ok(());
     }
 
-    // Float path
+    // If either operand is a string, do string concatenation
+    if a.is_string() || b.is_string() {
+        let sa = to_string(a);
+        let sb = to_string(b);
+        let result = format!("{sa}{sb}");
+        state.stack.push(make_string_value(&result));
+        return Ok(());
+    }
+
+    // Numeric addition with coercion
     let fa = to_number(a);
     let fb = to_number(b);
     state.stack.push(number_value(fa + fb));
@@ -763,8 +991,23 @@ fn abstract_equal(a: JsValue, b: JsValue) -> bool {
         return abstract_equal(a, JsValue::new_int(i32::from(b.as_bool().unwrap_or(false))));
     }
 
+    // String vs Number: convert string to number
+    if a.is_number() && b.is_string() {
+        return to_number(a) == to_number(b);
+    }
+    if a.is_string() && b.is_number() {
+        return to_number(a) == to_number(b);
+    }
+
     // Number vs non-number coercion
     if (a.is_number() && b.is_null_or_undefined()) || (b.is_number() && a.is_null_or_undefined()) {
+        return false;
+    }
+
+    // String == null/undefined -> false
+    if (a.is_string() && b.is_null_or_undefined())
+        || (b.is_string() && a.is_null_or_undefined())
+    {
         return false;
     }
 
@@ -784,6 +1027,24 @@ fn exec_comparison(state: &mut VmState<'_>, op: CmpOp) -> Result<(), JsError> {
     let b = stack_pop(&mut state.stack)?;
     let a = stack_pop(&mut state.stack)?;
 
+    // String comparison
+    if a.is_string() && b.is_string() {
+        let sa = to_string(a);
+        let sb = to_string(b);
+        let result = match op {
+            CmpOp::Lt => sa < sb,
+            CmpOp::Le => sa <= sb,
+            CmpOp::Gt => sa > sb,
+            CmpOp::Ge => sa >= sb,
+        };
+        state.stack.push(if result {
+            JsValue::TRUE
+        } else {
+            JsValue::FALSE
+        });
+        return Ok(());
+    }
+
     let fa = to_number(a);
     let fb = to_number(b);
 
@@ -802,18 +1063,63 @@ fn exec_comparison(state: &mut VmState<'_>, op: CmpOp) -> Result<(), JsError> {
     Ok(())
 }
 
-/// `instanceof` operator: check if rhs.prototype is in lhs's prototype chain.
+/// `instanceof` operator: check if lhs is an instance of rhs constructor.
 ///
-/// For now, returns false for non-objects since prototype chains are not yet
-/// wired through the runtime.
+/// For built-in error types, we check the object's class ID. For other types,
+/// we fall back to `false` since prototype chains are not fully wired yet.
 fn exec_instanceof(state: &mut VmState<'_>) -> Result<(), JsError> {
     let rhs = stack_pop(&mut state.stack)?;
     let lhs = stack_pop(&mut state.stack)?;
 
-    // Both must be objects for instanceof to be meaningful.
-    // Without prototype chain wiring, we return false.
-    let _ = (lhs, rhs);
-    state.stack.push(JsValue::FALSE);
+    if !lhs.is_object() {
+        state.stack.push(JsValue::FALSE);
+        return Ok(());
+    }
+
+    let obj_ptr = match lhs.as_ptr() {
+        Some(p) => p,
+        None => {
+            state.stack.push(JsValue::FALSE);
+            return Ok(());
+        }
+    };
+    let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+    let class = obj.class_id();
+
+    // Check what error class the object is, and match it against known global names.
+    // The rhs should be a known constructor name; we check if the rhs is the same
+    // function that was loaded via GetGlobal for error constructors.
+    // For a simple approach, check if the object has a "$$error_type" property that matches.
+    let result = if let Some(err_type_val) = obj.get_property_by_name("$$error_type") {
+        // Compare the error type with the rhs function identity.
+        // rhs is the constructor loaded from GetGlobal. We tag error constructors
+        // with a known marker.
+        if let Some(rhs_ptr) = rhs.as_ptr() {
+            let rhs_idx = rhs_ptr as usize;
+            if rhs_idx >= BUILTIN_FN_MARKER {
+                let builtin_id = rhs_idx - BUILTIN_FN_MARKER;
+                // Check error type matches
+                if let Some(type_int) = err_type_val.as_int() {
+                    type_int == builtin_id as i32
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        // Fall back: check class_id for error objects
+        class == rjs_core::CLASS_ERROR
+    };
+
+    state.stack.push(if result {
+        JsValue::TRUE
+    } else {
+        JsValue::FALSE
+    });
     Ok(())
 }
 
@@ -896,6 +1202,7 @@ fn exec_typeof(state: &mut VmState<'_>) -> Result<(), JsError> {
         t if t == JsTag::Undefined as i32 => "undefined",
         t if t == JsTag::Null as i32 => "object", // typeof null === "object"
         t if t == JsTag::Bool as i32 => "boolean",
+        t if t == JsTag::FunctionBytecode as i32 => "function",
         t if t == JsTag::Int as i32 || t == JsTag::Float64 as i32 => "number",
         t if t == JsTag::String as i32 || t == JsTag::StringRope as i32 => "string",
         t if t == JsTag::Symbol as i32 => "symbol",
@@ -1073,6 +1380,15 @@ fn exec_call(
     if func_val.tag() == JsTag::FunctionBytecode as i32 {
         // The pointer field stores the function index (not a real pointer).
         let func_idx = func_val.as_ptr().map_or(0, |p| p as usize);
+
+        // Check if this is a builtin function marker (high bit set)
+        if func_idx >= BUILTIN_FN_MARKER {
+            let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            let result = call_builtin(builtin_id, &args)?;
+            state.stack.push(result);
+            return Ok(());
+        }
+
         if func_idx >= state.functions.len() {
             return Err(JsError::Internal(format!(
                 "function index {func_idx} out of bounds (len {})",
@@ -1094,9 +1410,11 @@ fn exec_call(
             locals: child_locals,
             bytecode: &child_func.bytecode,
             constants: &child_func.constants,
-            catch_depth: 0,
+            catch_stack: Vec::new(),
+            last_exception: JsValue::UNDEFINED,
             last_pop: JsValue::UNDEFINED,
             functions: &child_func.functions,
+            globals: state.globals,
         };
 
         let result = run_vm_loop(&mut child_state, ctx, runtime)?;
@@ -1108,13 +1426,210 @@ fn exec_call(
     Ok(())
 }
 
-fn exec_call_new(state: &mut VmState<'_>) -> Result<(), JsError> {
-    let argc = read_u16(state)? as usize;
-    for _ in 0..argc {
-        stack_pop(&mut state.stack)?;
+/// Marker offset for built-in function pointers.
+const BUILTIN_FN_MARKER: usize = 0x7FFF_FF00;
+
+/// Create a `JsValue` representing a built-in function.
+fn make_builtin_fn_value(builtin: BuiltinFn) -> JsValue {
+    let marker = BUILTIN_FN_MARKER + builtin as usize;
+    #[allow(clippy::cast_possible_truncation)]
+    JsValue::new_ptr(JsTag::FunctionBytecode, marker as *mut u8)
+}
+
+/// Dispatch a built-in function call.
+fn call_builtin(id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    match id {
+        id if id == BuiltinFn::IsNaN as usize => {
+            let n = to_number(arg0);
+            Ok(if n.is_nan() {
+                JsValue::TRUE
+            } else {
+                JsValue::FALSE
+            })
+        }
+        id if id == BuiltinFn::IsFinite as usize => {
+            let n = to_number(arg0);
+            Ok(if n.is_finite() {
+                JsValue::TRUE
+            } else {
+                JsValue::FALSE
+            })
+        }
+        id if id == BuiltinFn::ParseInt as usize => {
+            let s = to_string(arg0);
+            let trimmed = s.trim();
+            // Handle optional radix (second argument)
+            let radix = args
+                .get(1)
+                .map(|v| to_number(*v) as u32)
+                .filter(|&r| r >= 2 && r <= 36)
+                .unwrap_or(10);
+
+            let (negative, digits) = if let Some(rest) = trimmed.strip_prefix('-') {
+                (true, rest)
+            } else if let Some(rest) = trimmed.strip_prefix('+') {
+                (false, rest)
+            } else {
+                (false, trimmed)
+            };
+
+            // Handle 0x prefix for hex
+            let (radix, digits) = if radix == 10 || radix == 16 {
+                if let Some(rest) = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X"))
+                {
+                    (16, rest)
+                } else {
+                    (radix, digits)
+                }
+            } else {
+                (radix, digits)
+            };
+
+            match i64::from_str_radix(digits, radix) {
+                Ok(val) => {
+                    let val = if negative { -val } else { val };
+                    if val >= i64::from(i32::MIN) && val <= i64::from(i32::MAX) {
+                        #[allow(clippy::cast_possible_truncation)]
+                        Ok(JsValue::new_int(val as i32))
+                    } else {
+                        Ok(JsValue::new_float64(val as f64))
+                    }
+                }
+                Err(_) => Ok(JsValue::new_float64(f64::NAN)),
+            }
+        }
+        id if id == BuiltinFn::ParseFloat as usize => {
+            let s = to_string(arg0);
+            let trimmed = s.trim();
+            match trimmed.parse::<f64>() {
+                Ok(f) => Ok(number_value(f)),
+                Err(_) => Ok(JsValue::new_float64(f64::NAN)),
+            }
+        }
+        id if id >= BuiltinFn::Error as usize && id <= BuiltinFn::EvalError as usize => {
+            // Error constructor: create an error object
+            #[allow(clippy::cast_possible_truncation)]
+            Ok(create_error_object(id as i32, args))
+        }
+        _ => Err(JsError::Type("not a function".into())),
     }
-    stack_pop(&mut state.stack)?;
-    state.stack.push(JsValue::UNDEFINED);
+}
+
+/// Create a JavaScript error object with a `$$error_type` tag and `message` property.
+fn create_error_object(error_type_id: i32, args: &[JsValue]) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_ERROR);
+    obj.set_property_by_name("$$error_type".to_owned(), JsValue::new_int(error_type_id));
+    if let Some(msg) = args.first() {
+        obj.set_property_by_name("message".to_owned(), *msg);
+    }
+    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+    JsValue::new_ptr(JsTag::Object, ptr)
+}
+
+/// Convert a Rust `JsError` to a JavaScript error object for catch handlers.
+fn js_error_to_value(err: &JsError) -> JsValue {
+    let (error_type_id, message) = match err {
+        JsError::Type(msg) => (BuiltinFn::TypeError as i32, msg.clone()),
+        JsError::Reference(msg) => (BuiltinFn::ReferenceError as i32, msg.clone()),
+        JsError::Syntax(msg) => (BuiltinFn::SyntaxError as i32, msg.clone()),
+        JsError::Range(msg) => (BuiltinFn::RangeError as i32, msg.clone()),
+        JsError::Exception => return JsValue::UNDEFINED,
+        _ => (BuiltinFn::Error as i32, err.to_string()),
+    };
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_ERROR);
+    obj.set_property_by_name("$$error_type".to_owned(), JsValue::new_int(error_type_id));
+    obj.set_property_by_name("message".to_owned(), make_string_value(&message));
+    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+    JsValue::new_ptr(JsTag::Object, ptr)
+}
+
+fn exec_call_new(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let argc = read_u16(state)? as usize;
+    // Pop arguments in reverse order.
+    let mut args = Vec::with_capacity(argc);
+    for _ in 0..argc {
+        args.push(stack_pop(&mut state.stack)?);
+    }
+    args.reverse();
+
+    // Pop the constructor function.
+    let constructor = stack_pop(&mut state.stack)?;
+
+    if constructor.tag() == JsTag::FunctionBytecode as i32 {
+        let func_idx = constructor.as_ptr().map_or(0, |p| p as usize);
+
+        // Check if this is a builtin constructor (error types, etc.)
+        if func_idx >= BUILTIN_FN_MARKER {
+            let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            let result = call_builtin(builtin_id, &args)?;
+            state.stack.push(result);
+            return Ok(());
+        }
+
+        if func_idx >= state.functions.len() {
+            return Err(JsError::Internal(format!(
+                "function index {func_idx} out of bounds (len {})",
+                state.functions.len()
+            )));
+        }
+        let child_func = &state.functions[func_idx];
+
+        // Create a new object to serve as `this`
+        let shape = rjs_core::Shape::new(None);
+        let new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+        let obj_ptr = Box::into_raw(Box::new(new_obj)).cast::<u8>();
+        let this_val = JsValue::new_ptr(JsTag::Object, obj_ptr);
+
+        let mut child_locals = vec![JsValue::UNDEFINED; child_func.var_count as usize];
+        for (i, arg) in args.iter().enumerate() {
+            if i < child_locals.len() {
+                child_locals[i] = *arg;
+            }
+        }
+
+        let mut child_state = VmState {
+            pc: 0,
+            stack: Vec::with_capacity(32),
+            locals: child_locals,
+            bytecode: &child_func.bytecode,
+            constants: &child_func.constants,
+            catch_stack: Vec::new(),
+            last_exception: JsValue::UNDEFINED,
+            last_pop: JsValue::UNDEFINED,
+            functions: &child_func.functions,
+            globals: state.globals,
+        };
+
+        let result = run_vm_loop(&mut child_state, ctx, runtime)?;
+
+        // If the constructor explicitly returned an object, use that; otherwise use `this`
+        if result.is_object() {
+            state.stack.push(result);
+        } else {
+            state.stack.push(this_val);
+        }
+    } else {
+        // Not a function constructor: just create a plain object
+        // This handles cases like `new Test262Error(msg)` where Test262Error
+        // is a simple function.
+        let shape = rjs_core::Shape::new(None);
+        let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+        // Store the first argument as "message" property (common pattern)
+        if let Some(msg) = args.first() {
+            new_obj.set_property_by_name("message".to_owned(), *msg);
+        }
+        let obj_ptr = Box::into_raw(Box::new(new_obj)).cast::<u8>();
+        state
+            .stack
+            .push(JsValue::new_ptr(JsTag::Object, obj_ptr));
+    }
     Ok(())
 }
 
@@ -1184,19 +1699,26 @@ fn exec_define_property(state: &mut VmState<'_>) -> Result<(), JsError> {
 }
 
 fn exec_push_catch(state: &mut VmState<'_>) -> Result<(), JsError> {
-    // Read and discard the catch offset; full exception routing not yet wired.
-    let _offset = read_i32(state)?;
-    state.catch_depth += 1;
+    let offset = read_i32(state)?;
+    // The offset is relative to the current pc (after reading the i32).
+    let catch_pc = (state.pc as i64 + i64::from(offset)) as usize;
+    state.catch_stack.push(CatchHandler {
+        catch_pc,
+        stack_depth: state.stack.len(),
+    });
     Ok(())
 }
 
 fn exec_pop_catch(state: &mut VmState<'_>) -> Result<(), JsError> {
-    state.catch_depth = state.catch_depth.saturating_sub(1);
+    state.catch_stack.pop();
     Ok(())
 }
 
 fn exec_get_exception(state: &mut VmState<'_>, ctx: &mut JsContext) -> Result<(), JsError> {
-    let exc = ctx.clear_exception().unwrap_or(JsValue::UNDEFINED);
+    // First check the context exception (from Throw opcode), then fall back to VM-caught
+    let exc = ctx
+        .clear_exception()
+        .unwrap_or(state.last_exception);
     state.stack.push(exc);
     Ok(())
 }
