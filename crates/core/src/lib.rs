@@ -9,9 +9,19 @@
 mod atom;
 mod error;
 mod gc;
+mod object;
+mod runtime;
+mod string;
 mod value;
 
 pub use atom::{ATOM_EMPTY_STRING, Atom, AtomTable, AtomType};
 pub use error::{JsError, Result};
 pub use gc::{GcHeader, GcMark, GcObjType, GcPtr, GcState, GcThing, GcTracer};
+pub use object::{
+    CLASS_ARRAY, CLASS_BOOLEAN, CLASS_DATE, CLASS_ERROR, CLASS_FUNCTION, CLASS_NUMBER,
+    CLASS_OBJECT, CLASS_REGEXP, CLASS_STRING, CLASS_SYMBOL, ClassId, JsObject, ObjectData,
+    Property, PropertyFlags, Shape, ShapeProperty,
+};
+pub use runtime::{ClassDef, JsContext, JsRuntime};
+pub use string::{JsString, JsStringKind};
 pub use value::{JsTag, JsValue};

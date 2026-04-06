@@ -1,0 +1,828 @@
+//! JavaScript object model with shape-based (hidden class) property storage.
+//!
+//! Objects in rjs use a shape-based system inspired by V8's hidden classes and
+//! QuickJS's approach. Each object references a [`Shape`] that describes the
+//! layout of its properties. Shapes are immutable and shared across objects
+//! with the same property structure, enabling efficient property lookups.
+//!
+//! ## Property Storage
+//!
+//! Properties are stored in a flat `Vec<Property>` on the object, with the
+//! shape providing name-to-index mapping via a hash table. Property flags
+//! (configurable, enumerable, writable, getter/setter) follow the ECMAScript
+//! specification.
+
+use std::fmt;
+
+use crate::{
+    atom::Atom,
+    gc::{GcHeader, GcObjType, GcThing},
+    value::JsValue,
+};
+
+/// Flags describing a property's attributes per the ECMAScript specification.
+///
+/// These correspond to the `[[Configurable]]`, `[[Enumerable]]`, `[[Writable]]`
+/// attributes and the getter/setter indicator.
+///
+/// # Examples
+///
+/// ```
+/// use rjs_core::PropertyFlags;
+///
+/// let flags = PropertyFlags::CONFIGURABLE | PropertyFlags::ENUMERABLE | PropertyFlags::WRITABLE;
+/// assert!(flags.contains(PropertyFlags::WRITABLE));
+/// assert!(!flags.contains(PropertyFlags::GETSET));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PropertyFlags(u8);
+
+impl PropertyFlags {
+    /// The property can be deleted and its attributes changed.
+    pub const CONFIGURABLE: Self = Self(1);
+    /// The property appears in `for...in` loops and `Object.keys()`.
+    pub const ENUMERABLE: Self = Self(2);
+    /// The property value can be changed (data properties only).
+    pub const WRITABLE: Self = Self(4);
+    /// The property is an accessor (getter/setter) rather than a data property.
+    pub const GETSET: Self = Self(8);
+
+    /// Default flags for a data property: configurable, enumerable, writable.
+    pub const DEFAULT_DATA: Self = Self(1 | 2 | 4);
+
+    /// No flags set.
+    pub const EMPTY: Self = Self(0);
+
+    /// Create flags from a raw byte.
+    #[inline]
+    pub const fn from_raw(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    /// Get the raw byte value.
+    #[inline]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Check if all bits in `other` are set in `self`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rjs_core::PropertyFlags;
+    ///
+    /// let flags = PropertyFlags::CONFIGURABLE | PropertyFlags::WRITABLE;
+    /// assert!(flags.contains(PropertyFlags::CONFIGURABLE));
+    /// assert!(!flags.contains(PropertyFlags::ENUMERABLE));
+    /// ```
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl std::ops::BitOr for PropertyFlags {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitAnd for PropertyFlags {
+    type Output = Self;
+
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self {
+        Self(self.0 & rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for PropertyFlags {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+/// A property descriptor within a [`Shape`].
+///
+/// Describes the name (atom), flags, and hash chain linkage for a single
+/// property slot.
+#[derive(Debug, Clone)]
+pub struct ShapeProperty {
+    /// The interned property name.
+    pub atom: Atom,
+    /// Property attribute flags.
+    pub flags: PropertyFlags,
+    /// Next index in the property hash chain (u32::MAX = end of chain).
+    pub hash_next: u32,
+}
+
+/// Sentinel value indicating end of a hash chain.
+const HASH_CHAIN_END: u32 = u32::MAX;
+
+/// An object shape (hidden class) describing property layout.
+///
+/// Shapes are immutable once created. When a property is added to an object,
+/// a new shape is created (or an existing transition is reused). Multiple
+/// objects with the same property structure share the same shape.
+pub struct Shape {
+    header: GcHeader,
+    proto: Option<JsValue>,
+    properties: Vec<ShapeProperty>,
+    prop_hash: Vec<u32>,
+    hash_size: u32,
+    deleted_count: u32,
+}
+
+impl Shape {
+    /// Create a new empty shape with an optional prototype.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rjs_core::Shape;
+    ///
+    /// let shape = Shape::new(None);
+    /// assert_eq!(shape.property_count(), 0);
+    /// ```
+    pub fn new(proto: Option<JsValue>) -> Self {
+        let hash_size = 4u32;
+        Self {
+            header: GcHeader::new(GcObjType::Shape),
+            proto,
+            properties: Vec::new(),
+            prop_hash: vec![HASH_CHAIN_END; hash_size as usize],
+            hash_size,
+            deleted_count: 0,
+        }
+    }
+
+    /// Get the prototype value, if any.
+    #[inline]
+    pub fn proto(&self) -> Option<JsValue> {
+        self.proto
+    }
+
+    /// Get the number of properties (including deleted slots).
+    #[inline]
+    pub fn property_count(&self) -> usize {
+        self.properties.len()
+    }
+
+    /// Get the number of deleted property slots.
+    #[inline]
+    pub fn deleted_count(&self) -> u32 {
+        self.deleted_count
+    }
+
+    /// Get a reference to the properties list.
+    #[inline]
+    pub fn properties(&self) -> &[ShapeProperty] {
+        &self.properties
+    }
+
+    /// Find a property by atom, returning its index in the properties array.
+    ///
+    /// Returns `None` if the property is not found.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rjs_core::{Atom, PropertyFlags, Shape};
+    ///
+    /// let shape = Shape::new(None);
+    /// let shape = shape.add_property(Atom::from_raw(1), PropertyFlags::DEFAULT_DATA);
+    /// assert!(shape.find_property(Atom::from_raw(1)).is_some());
+    /// assert!(shape.find_property(Atom::from_raw(2)).is_none());
+    /// ```
+    pub fn find_property(&self, atom: Atom) -> Option<usize> {
+        if self.properties.is_empty() {
+            return None;
+        }
+
+        let bucket = (atom.as_raw() % self.hash_size) as usize;
+        let mut idx = self.prop_hash[bucket];
+
+        while idx != HASH_CHAIN_END {
+            let prop = &self.properties[idx as usize];
+            if prop.atom == atom {
+                return Some(idx as usize);
+            }
+            idx = prop.hash_next;
+        }
+
+        None
+    }
+
+    /// Create a new shape with an additional property.
+    ///
+    /// Returns a new shape; the original is not modified.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rjs_core::{Atom, PropertyFlags, Shape};
+    ///
+    /// let shape = Shape::new(None);
+    /// let shape2 = shape.add_property(Atom::from_raw(1), PropertyFlags::DEFAULT_DATA);
+    /// assert_eq!(shape2.property_count(), 1);
+    /// ```
+    pub fn add_property(&self, atom: Atom, flags: PropertyFlags) -> Self {
+        let mut new_props = self.properties.clone();
+        let new_len = new_props.len() + 1;
+
+        // Determine if we need to grow the hash table
+        let new_hash_size = if new_len as u32 > self.hash_size {
+            next_power_of_two(new_len as u32)
+        } else {
+            self.hash_size
+        };
+
+        let needs_rehash = new_hash_size != self.hash_size;
+        let mut new_hash = if needs_rehash {
+            vec![HASH_CHAIN_END; new_hash_size as usize]
+        } else {
+            self.prop_hash.clone()
+        };
+
+        // Add the new property
+        let new_idx = new_props.len() as u32;
+        let bucket = (atom.as_raw() % new_hash_size) as usize;
+        new_props.push(ShapeProperty {
+            atom,
+            flags,
+            hash_next: new_hash[bucket],
+        });
+        new_hash[bucket] = new_idx;
+
+        // If we resized, rehash all existing properties
+        if needs_rehash {
+            for (i, prop) in new_props.iter_mut().enumerate() {
+                if i == new_idx as usize {
+                    continue; // Already inserted above
+                }
+                let b = (prop.atom.as_raw() % new_hash_size) as usize;
+                prop.hash_next = new_hash[b];
+                new_hash[b] = i as u32;
+            }
+        }
+
+        Self {
+            header: GcHeader::new(GcObjType::Shape),
+            proto: self.proto,
+            properties: new_props,
+            prop_hash: new_hash,
+            hash_size: new_hash_size,
+            deleted_count: self.deleted_count,
+        }
+    }
+}
+
+/// Round up to the next power of two (minimum 4).
+fn next_power_of_two(n: u32) -> u32 {
+    let p = n.next_power_of_two();
+    p.max(4)
+}
+
+impl GcThing for Shape {
+    fn gc_header(&self) -> &GcHeader {
+        &self.header
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(&GcHeader)) {
+        // The prototype, if it is a GC-managed value, would need tracing.
+        // For now we only trace if proto is an object (has ref count).
+        // This is a simplified version; full tracing requires runtime support.
+        let _ = visitor;
+        // Prototype tracing will be connected when runtime is more complete.
+    }
+}
+
+impl Clone for Shape {
+    fn clone(&self) -> Self {
+        Self {
+            header: GcHeader::new(GcObjType::Shape),
+            proto: self.proto,
+            properties: self.properties.clone(),
+            prop_hash: self.prop_hash.clone(),
+            hash_size: self.hash_size,
+            deleted_count: self.deleted_count,
+        }
+    }
+}
+
+impl fmt::Debug for Shape {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Shape")
+            .field("property_count", &self.properties.len())
+            .field("hash_size", &self.hash_size)
+            .field("deleted_count", &self.deleted_count)
+            .field("proto", &self.proto)
+            .finish()
+    }
+}
+
+/// A property value stored on a [`JsObject`].
+///
+/// Can be either a plain data value or an accessor (getter/setter pair).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Property {
+    /// A data property holding a single value.
+    Value(JsValue),
+    /// An accessor property with getter and/or setter functions.
+    GetSet {
+        /// The getter function, or `JsValue::UNDEFINED` if none.
+        getter: JsValue,
+        /// The setter function, or `JsValue::UNDEFINED` if none.
+        setter: JsValue,
+    },
+}
+
+impl Property {
+    /// Create a data property with the given value.
+    #[inline]
+    pub fn data(value: JsValue) -> Self {
+        Self::Value(value)
+    }
+
+    /// Create an accessor property with getter and setter.
+    #[inline]
+    pub fn accessor(getter: JsValue, setter: JsValue) -> Self {
+        Self::GetSet { getter, setter }
+    }
+}
+
+impl Default for Property {
+    fn default() -> Self {
+        Self::Value(JsValue::UNDEFINED)
+    }
+}
+
+/// A class identifier for object type dispatch.
+///
+/// Each built-in object type (Object, Array, Function, etc.) has a unique
+/// class ID used to dispatch type-specific behavior.
+///
+/// # Examples
+///
+/// ```
+/// use rjs_core::{ClassId, CLASS_OBJECT, CLASS_ARRAY};
+///
+/// assert_ne!(CLASS_OBJECT, CLASS_ARRAY);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClassId(pub u16);
+
+/// Plain object class.
+pub const CLASS_OBJECT: ClassId = ClassId(0);
+/// Array object class.
+pub const CLASS_ARRAY: ClassId = ClassId(1);
+/// Function object class.
+pub const CLASS_FUNCTION: ClassId = ClassId(2);
+/// Error object class.
+pub const CLASS_ERROR: ClassId = ClassId(3);
+/// Number wrapper object class.
+pub const CLASS_NUMBER: ClassId = ClassId(4);
+/// String wrapper object class.
+pub const CLASS_STRING: ClassId = ClassId(5);
+/// Boolean wrapper object class.
+pub const CLASS_BOOLEAN: ClassId = ClassId(6);
+/// RegExp object class.
+pub const CLASS_REGEXP: ClassId = ClassId(7);
+/// Date object class.
+pub const CLASS_DATE: ClassId = ClassId(8);
+/// Symbol wrapper object class.
+pub const CLASS_SYMBOL: ClassId = ClassId(9);
+
+/// Internal data associated with specific object types.
+///
+/// Most objects have no extra data (`None`). Specialized object types
+/// such as arrays and functions store additional state here.
+#[derive(Debug, Clone, Default)]
+pub enum ObjectData {
+    /// No internal data (plain object).
+    #[default]
+    None,
+    /// Array internal data.
+    Array {
+        /// The array length. Stored separately from properties for
+        /// fast access and spec-compliant length semantics.
+        length: u32,
+    },
+    /// Function internal data (stub for later phases).
+    Function {
+        /// Placeholder for function bytecode reference.
+        bytecode_index: u32,
+    },
+}
+
+/// A JavaScript object.
+///
+/// Objects store their properties in a flat vector, indexed by the shape's
+/// property descriptors. The shape provides O(1) property name lookup via
+/// its hash table.
+///
+/// # Examples
+///
+/// ```
+/// use rjs_core::{Shape, JsObject, CLASS_OBJECT, JsValue, PropertyFlags, Atom};
+///
+/// let shape = Shape::new(None);
+/// let mut obj = JsObject::new(shape, CLASS_OBJECT);
+/// assert!(obj.is_extensible());
+/// ```
+pub struct JsObject {
+    header: GcHeader,
+    shape: Shape,
+    properties: Vec<Property>,
+    class_id: ClassId,
+    extensible: bool,
+    data: ObjectData,
+}
+
+impl JsObject {
+    /// Create a new object with the given shape and class.
+    ///
+    /// The object starts with no property values and is extensible.
+    pub fn new(shape: Shape, class_id: ClassId) -> Self {
+        let prop_count = shape.property_count();
+        Self {
+            header: GcHeader::new(GcObjType::JsObject),
+            shape,
+            properties: vec![Property::default(); prop_count],
+            class_id,
+            extensible: true,
+            data: ObjectData::None,
+        }
+    }
+
+    /// Create a new object with specific internal data.
+    pub fn with_data(shape: Shape, class_id: ClassId, data: ObjectData) -> Self {
+        let prop_count = shape.property_count();
+        Self {
+            header: GcHeader::new(GcObjType::JsObject),
+            shape,
+            properties: vec![Property::default(); prop_count],
+            class_id,
+            extensible: true,
+            data,
+        }
+    }
+
+    /// Get the class ID of this object.
+    #[inline]
+    pub fn class_id(&self) -> ClassId {
+        self.class_id
+    }
+
+    /// Check if this object is extensible (new properties can be added).
+    #[inline]
+    pub fn is_extensible(&self) -> bool {
+        self.extensible
+    }
+
+    /// Prevent new properties from being added to this object.
+    #[inline]
+    pub fn prevent_extensions(&mut self) {
+        self.extensible = false;
+    }
+
+    /// Get a reference to the object's shape.
+    #[inline]
+    pub fn shape(&self) -> &Shape {
+        &self.shape
+    }
+
+    /// Get a reference to the internal data.
+    #[inline]
+    pub fn data(&self) -> &ObjectData {
+        &self.data
+    }
+
+    /// Get a mutable reference to the internal data.
+    #[inline]
+    pub fn data_mut(&mut self) -> &mut ObjectData {
+        &mut self.data
+    }
+
+    /// Look up a property by atom name, returning its value if found.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rjs_core::{Shape, JsObject, CLASS_OBJECT, JsValue, PropertyFlags, Property, Atom};
+    ///
+    /// let shape = Shape::new(None);
+    /// let shape = shape.add_property(Atom::from_raw(1), PropertyFlags::DEFAULT_DATA);
+    /// let mut obj = JsObject::new(shape, CLASS_OBJECT);
+    /// obj.set_property_value(0, JsValue::new_int(42));
+    /// assert_eq!(obj.get_property(Atom::from_raw(1)), Some(&Property::Value(JsValue::new_int(42))));
+    /// ```
+    pub fn get_property(&self, atom: Atom) -> Option<&Property> {
+        self.shape
+            .find_property(atom)
+            .map(|idx| &self.properties[idx])
+    }
+
+    /// Set the property value at a given index.
+    ///
+    /// The index corresponds to the property's position in the shape.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` is out of bounds.
+    pub fn set_property_value(&mut self, index: usize, value: JsValue) {
+        self.properties[index] = Property::Value(value);
+    }
+
+    /// Add a new property to this object, transitioning to a new shape.
+    ///
+    /// Returns the index of the new property, or `None` if the object is
+    /// not extensible.
+    pub fn define_property(
+        &mut self,
+        atom: Atom,
+        flags: PropertyFlags,
+        value: Property,
+    ) -> Option<usize> {
+        if !self.extensible {
+            return None;
+        }
+
+        self.shape = self.shape.add_property(atom, flags);
+        self.properties.push(value);
+        Some(self.properties.len() - 1)
+    }
+
+    /// Get the number of properties on this object.
+    #[inline]
+    pub fn property_count(&self) -> usize {
+        self.properties.len()
+    }
+}
+
+impl GcThing for JsObject {
+    fn gc_header(&self) -> &GcHeader {
+        &self.header
+    }
+
+    fn trace(&self, visitor: &mut dyn FnMut(&GcHeader)) {
+        // Trace the shape
+        visitor(self.shape.gc_header());
+
+        // Trace property values that are GC-managed
+        // (Full tracing requires runtime pointer resolution, deferred)
+        let _ = visitor;
+    }
+}
+
+impl fmt::Debug for JsObject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JsObject")
+            .field("class_id", &self.class_id)
+            .field("extensible", &self.extensible)
+            .field("property_count", &self.properties.len())
+            .field("data", &self.data)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_create_property_flags() {
+        let flags =
+            PropertyFlags::CONFIGURABLE | PropertyFlags::ENUMERABLE | PropertyFlags::WRITABLE;
+        assert!(flags.contains(PropertyFlags::CONFIGURABLE));
+        assert!(flags.contains(PropertyFlags::ENUMERABLE));
+        assert!(flags.contains(PropertyFlags::WRITABLE));
+        assert!(!flags.contains(PropertyFlags::GETSET));
+    }
+
+    #[test]
+    fn test_should_combine_flags_with_bitor() {
+        let mut flags = PropertyFlags::CONFIGURABLE;
+        flags |= PropertyFlags::ENUMERABLE;
+        assert!(flags.contains(PropertyFlags::CONFIGURABLE));
+        assert!(flags.contains(PropertyFlags::ENUMERABLE));
+    }
+
+    #[test]
+    fn test_should_create_empty_shape() {
+        let shape = Shape::new(None);
+        assert_eq!(shape.property_count(), 0);
+        assert!(shape.proto().is_none());
+        assert_eq!(shape.deleted_count(), 0);
+    }
+
+    #[test]
+    fn test_should_create_shape_with_proto() {
+        let proto = JsValue::new_int(1); // simplified; real proto would be an object
+        let shape = Shape::new(Some(proto));
+        assert!(shape.proto().is_some());
+    }
+
+    #[test]
+    fn test_should_add_property_to_shape() {
+        let shape = Shape::new(None);
+        let atom = Atom::from_raw(10);
+        let shape2 = shape.add_property(atom, PropertyFlags::DEFAULT_DATA);
+        assert_eq!(shape2.property_count(), 1);
+        assert_eq!(shape.property_count(), 0); // original unchanged
+    }
+
+    #[test]
+    fn test_should_find_property_in_shape() {
+        let shape = Shape::new(None);
+        let a1 = Atom::from_raw(10);
+        let a2 = Atom::from_raw(20);
+        let a3 = Atom::from_raw(30);
+
+        let shape = shape.add_property(a1, PropertyFlags::DEFAULT_DATA);
+        let shape = shape.add_property(a2, PropertyFlags::DEFAULT_DATA);
+        let shape = shape.add_property(a3, PropertyFlags::CONFIGURABLE);
+
+        assert_eq!(shape.find_property(a1), Some(0));
+        assert_eq!(shape.find_property(a2), Some(1));
+        assert_eq!(shape.find_property(a3), Some(2));
+        assert_eq!(shape.find_property(Atom::from_raw(99)), None);
+    }
+
+    #[test]
+    fn test_should_find_property_in_empty_shape() {
+        let shape = Shape::new(None);
+        assert_eq!(shape.find_property(Atom::from_raw(1)), None);
+    }
+
+    #[test]
+    fn test_should_handle_many_properties_in_shape() {
+        let mut shape = Shape::new(None);
+        for i in 1..=50 {
+            shape = shape.add_property(Atom::from_raw(i), PropertyFlags::DEFAULT_DATA);
+        }
+        assert_eq!(shape.property_count(), 50);
+
+        for i in 1..=50 {
+            assert_eq!(
+                shape.find_property(Atom::from_raw(i)),
+                Some((i - 1) as usize)
+            );
+        }
+    }
+
+    #[test]
+    fn test_should_create_data_property() {
+        let prop = Property::data(JsValue::new_int(42));
+        assert!(matches!(prop, Property::Value(v) if v.as_int() == Some(42)));
+    }
+
+    #[test]
+    fn test_should_create_accessor_property() {
+        let getter = JsValue::new_int(1);
+        let setter = JsValue::new_int(2);
+        let prop = Property::accessor(getter, setter);
+        assert!(matches!(prop, Property::GetSet { .. }));
+    }
+
+    #[test]
+    fn test_should_create_plain_object() {
+        let shape = Shape::new(None);
+        let obj = JsObject::new(shape, CLASS_OBJECT);
+        assert_eq!(obj.class_id(), CLASS_OBJECT);
+        assert!(obj.is_extensible());
+        assert_eq!(obj.property_count(), 0);
+    }
+
+    #[test]
+    fn test_should_create_array_object() {
+        let shape = Shape::new(None);
+        let obj = JsObject::with_data(shape, CLASS_ARRAY, ObjectData::Array { length: 0 });
+        assert_eq!(obj.class_id(), CLASS_ARRAY);
+        assert!(matches!(obj.data(), ObjectData::Array { length: 0 }));
+    }
+
+    #[test]
+    fn test_should_define_and_get_property() {
+        let shape = Shape::new(None);
+        let mut obj = JsObject::new(shape, CLASS_OBJECT);
+        let atom = Atom::from_raw(10);
+
+        let idx = obj.define_property(
+            atom,
+            PropertyFlags::DEFAULT_DATA,
+            Property::data(JsValue::new_int(42)),
+        );
+        assert_eq!(idx, Some(0));
+        assert_eq!(obj.property_count(), 1);
+
+        let prop = obj.get_property(atom);
+        assert!(matches!(prop, Some(Property::Value(v)) if v.as_int() == Some(42)));
+    }
+
+    #[test]
+    fn test_should_set_property_value_by_index() {
+        let shape = Shape::new(None);
+        let shape = shape.add_property(Atom::from_raw(1), PropertyFlags::DEFAULT_DATA);
+        let mut obj = JsObject::new(shape, CLASS_OBJECT);
+
+        obj.set_property_value(0, JsValue::new_int(99));
+        let prop = obj.get_property(Atom::from_raw(1));
+        assert!(matches!(prop, Some(Property::Value(v)) if v.as_int() == Some(99)));
+    }
+
+    #[test]
+    fn test_should_prevent_extensions() {
+        let shape = Shape::new(None);
+        let mut obj = JsObject::new(shape, CLASS_OBJECT);
+        assert!(obj.is_extensible());
+
+        obj.prevent_extensions();
+        assert!(!obj.is_extensible());
+
+        let result = obj.define_property(
+            Atom::from_raw(1),
+            PropertyFlags::DEFAULT_DATA,
+            Property::data(JsValue::new_int(1)),
+        );
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_should_implement_gc_thing_for_object() {
+        let shape = Shape::new(None);
+        let obj = JsObject::new(shape, CLASS_OBJECT);
+        assert_eq!(obj.gc_header().ref_count(), 1);
+        assert_eq!(obj.gc_header().obj_type(), GcObjType::JsObject);
+    }
+
+    #[test]
+    fn test_should_implement_gc_thing_for_shape() {
+        let shape = Shape::new(None);
+        assert_eq!(shape.gc_header().ref_count(), 1);
+        assert_eq!(shape.gc_header().obj_type(), GcObjType::Shape);
+    }
+
+    #[test]
+    fn test_should_debug_format_object() {
+        let shape = Shape::new(None);
+        let obj = JsObject::new(shape, CLASS_OBJECT);
+        let dbg = format!("{obj:?}");
+        assert!(dbg.contains("JsObject"));
+        assert!(dbg.contains("class_id"));
+    }
+
+    #[test]
+    fn test_should_debug_format_shape() {
+        let shape = Shape::new(None);
+        let dbg = format!("{shape:?}");
+        assert!(dbg.contains("Shape"));
+    }
+
+    #[test]
+    fn test_should_distinguish_class_ids() {
+        assert_ne!(CLASS_OBJECT, CLASS_ARRAY);
+        assert_ne!(CLASS_ARRAY, CLASS_FUNCTION);
+        assert_eq!(CLASS_OBJECT, ClassId(0));
+    }
+
+    #[test]
+    fn test_should_default_property_to_undefined() {
+        let prop = Property::default();
+        assert!(matches!(prop, Property::Value(v) if v.is_undefined()));
+    }
+
+    #[test]
+    fn test_should_default_object_data_to_none() {
+        let data = ObjectData::default();
+        assert!(matches!(data, ObjectData::None));
+    }
+
+    #[test]
+    fn test_should_mutate_object_data() {
+        let shape = Shape::new(None);
+        let mut obj = JsObject::with_data(shape, CLASS_ARRAY, ObjectData::Array { length: 0 });
+
+        if let ObjectData::Array { length } = obj.data_mut() {
+            *length = 10;
+        }
+
+        assert!(matches!(obj.data(), ObjectData::Array { length: 10 }));
+    }
+
+    #[test]
+    fn test_should_clone_shape() {
+        let shape = Shape::new(None);
+        let shape = shape.add_property(Atom::from_raw(1), PropertyFlags::DEFAULT_DATA);
+        let cloned = shape.clone();
+        assert_eq!(cloned.property_count(), 1);
+        assert!(cloned.find_property(Atom::from_raw(1)).is_some());
+        // Cloned shape has fresh GC header
+        assert_eq!(cloned.gc_header().ref_count(), 1);
+    }
+}
