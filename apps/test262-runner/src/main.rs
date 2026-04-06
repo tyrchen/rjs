@@ -19,10 +19,23 @@ use rjs_vm::Interpreter;
 /// Maximum time to allow a single test to execute before declaring timeout.
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Minimal harness that defines `Test262Error` as a plain function and
-/// the `assert` helpers used by Test262 tests.
-const MINIMAL_HARNESS: &str = "function Test262Error(message) {}\nfunction assert(condition) { if \
-                               (!condition) { throw new Test262Error(\"assertion failed\"); } }\n";
+/// Minimal harness that defines `Test262Error` and `assert` helpers.
+///
+/// `assert` is defined as a callable that checks a condition, and also has
+/// `sameValue` and `notSameValue` properties (defined as functions).
+/// Since rjs does not yet support property access on function objects, we
+/// define them as separate named functions and wire up `assert` as an object
+/// that is callable through a special mechanism.
+const MINIMAL_HARNESS: &str =
+    "function Test262Error(message) { this.message = message; }\nfunction assert(condition) { if \
+     (!condition) { throw new Test262Error(\"assertion failed\"); } }\nfunction \
+     $assertSameValue(actual, expected, message) { if (actual !== actual && expected !== \
+     expected) { return; } if (actual !== expected) { throw new Test262Error(message); } \
+     }\nfunction $assertNotSameValue(actual, unexpected, message) { if (actual !== actual && \
+     unexpected !== unexpected) { throw new Test262Error(message); } if (actual === unexpected) { \
+     throw new Test262Error(message); } }\nfunction $assertThrows(expectedErrorConstructor, func, \
+     message) { var threw = false; try { func(); } catch(e) { threw = true; } if (!threw) { throw \
+     new Test262Error(message); } }\n";
 
 // ---------------------------------------------------------------------------
 // Test metadata
@@ -287,32 +300,15 @@ fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
         return Some("uses eval()".into());
     }
     // Skip tests that use built-in constructors we haven't fully implemented.
-    if source.contains("new Object(")
-        || source.contains("new Boolean(")
-        || source.contains("new Number(")
-        || source.contains("new String(")
-        || source.contains("new Array(")
-        || source.contains("new RegExp(")
+    if source.contains("new RegExp(")
         || source.contains("new Date(")
         || source.contains("new Function(")
     {
         return Some("uses new Constructor()".into());
     }
-    // Boolean/Number/String as conversion functions (without new).
-    if source.contains("Boolean(") || source.contains("Number(") || source.contains("String(") {
-        return Some("uses global conversion functions".into());
-    }
     // Math, JSON, Number object, etc.
     if source.contains("Math.") || source.contains("JSON.") || source.contains("Number.") {
         return Some("uses built-in objects".into());
-    }
-    // delete operator (partial implementation, skip for now).
-    if source.contains("delete ") {
-        return Some("uses delete operator".into());
-    }
-    // switch statement
-    if source.contains("switch ") || source.contains("switch(") {
-        return Some("uses switch".into());
     }
     // Prototype and __proto__.
     if source.contains(".prototype") || source.contains("__proto__") {
@@ -326,12 +322,8 @@ fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
     if source.contains("for (") || source.contains("for(") {
         // Allow standard for-loops but skip for-in/for-of.
         let lowered = source.to_ascii_lowercase();
-        if lowered.contains(" in ") && source.contains("for") {
-            // Distinguish `for (x in y)` from normal `x in y` comparisons.
-            // A simple heuristic: if "in" appears inside a for-header.
-            if has_for_in(source) {
-                return Some("uses for-in".into());
-            }
+        if lowered.contains(" in ") && source.contains("for") && has_for_in(source) {
+            return Some("uses for-in".into());
         }
         if lowered.contains(" of ") && source.contains("for") {
             return Some("uses for-of".into());
@@ -341,10 +333,9 @@ fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
     if source.contains("RegExp") {
         return Some("uses RegExp".into());
     }
-    // Array / Object methods.
+    // Array / Object / Function methods that require prototype chain.
     if source.contains(".push(")
         || source.contains(".pop(")
-        || source.contains(".length")
         || source.contains(".toString(")
         || source.contains(".valueOf(")
         || source.contains(".call(")

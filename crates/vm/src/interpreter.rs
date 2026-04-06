@@ -46,6 +46,12 @@ enum BuiltinFn {
     IsFinite = 1,
     ParseInt = 2,
     ParseFloat = 3,
+    // Conversion functions / constructors
+    Boolean = 5,
+    Number = 6,
+    StringFn = 7,
+    Object = 8,
+    Array = 9,
     // Error constructors
     Error = 10,
     TypeError = 11,
@@ -54,6 +60,8 @@ enum BuiltinFn {
     RangeError = 14,
     URIError = 15,
     EvalError = 16,
+    // Test262 support
+    Test262Error = 30,
 }
 
 /// VM state during execution.
@@ -73,6 +81,8 @@ struct VmState<'a> {
     functions: &'a [ParsedFunction],
     /// Global variable storage (shared across calls via pointer).
     globals: *mut HashMap<String, JsValue>,
+    /// The `this` value for the current execution context.
+    this_val: JsValue,
 }
 
 impl Interpreter {
@@ -102,6 +112,7 @@ impl Interpreter {
             last_pop: JsValue::UNDEFINED,
             functions: &func.functions,
             globals: &mut globals,
+            this_val: JsValue::UNDEFINED,
         };
 
         run_vm_loop(&mut state, ctx, runtime)
@@ -180,7 +191,7 @@ fn dispatch_op(
         Some(Op::LoadNull) => state.stack.push(JsValue::NULL),
         Some(Op::LoadTrue) => state.stack.push(JsValue::TRUE),
         Some(Op::LoadFalse) => state.stack.push(JsValue::FALSE),
-        Some(Op::LoadThis) => state.stack.push(JsValue::UNDEFINED),
+        Some(Op::LoadThis) => state.stack.push(state.this_val),
         Some(Op::GetLocal) => exec_get_local(state)?,
         Some(Op::SetLocal) => exec_set_local(state)?,
         Some(Op::GetGlobal) => exec_get_global(state, ctx, runtime)?,
@@ -416,22 +427,48 @@ fn to_number(val: JsValue) -> f64 {
         }
         t if t == JsTag::Null as i32 => 0.0,
         t if t == JsTag::Undefined as i32 => f64::NAN,
-        t if t == JsTag::String as i32 || t == JsTag::StringRope as i32 => {
-            // String to number coercion
-            if let Some(ptr) = val.as_ptr() {
-                let js_str: &JsString = unsafe { &*ptr.cast::<JsString>() };
-                let s = js_str.to_rust_string();
-                let trimmed = s.trim();
-                if trimmed.is_empty() {
-                    0.0
-                } else {
-                    trimmed.parse::<f64>().unwrap_or(f64::NAN)
-                }
+        t if t == JsTag::String as i32 || t == JsTag::StringRope as i32 => string_to_number(val),
+        t if t == JsTag::Object as i32 => {
+            // ToPrimitive(number hint): check for $$primitive_value (wrapper objects)
+            if let Some(prim) = get_primitive_value(val) {
+                to_number(prim)
             } else {
                 f64::NAN
             }
         }
         _ => f64::NAN,
+    }
+}
+
+/// Convert a string JsValue to f64.
+fn string_to_number(val: JsValue) -> f64 {
+    if let Some(ptr) = val.as_ptr() {
+        let js_str: &JsString = unsafe { &*ptr.cast::<JsString>() };
+        let s = js_str.to_rust_string();
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            0.0
+        } else if let Some(rest) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            // Hex literal
+            i64::from_str_radix(rest, 16).map_or(f64::NAN, |v| v as f64)
+        } else {
+            trimmed.parse::<f64>().unwrap_or(f64::NAN)
+        }
+    } else {
+        f64::NAN
+    }
+}
+
+/// Get the `$$primitive_value` from a wrapper object (Boolean, Number, String wrappers).
+fn get_primitive_value(val: JsValue) -> Option<JsValue> {
+    if let Some(ptr) = val.as_ptr() {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        obj.get_property_by_name("$$primitive_value")
+    } else {
+        None
     }
 }
 
@@ -462,7 +499,14 @@ fn to_string(val: JsValue) -> String {
         }
         t if t == JsTag::Null as i32 => "null".to_owned(),
         t if t == JsTag::Undefined as i32 => "undefined".to_owned(),
-        t if t == JsTag::Object as i32 => "[object Object]".to_owned(),
+        t if t == JsTag::Object as i32 => {
+            // ToPrimitive(string hint): check for wrapper objects
+            if let Some(prim) = get_primitive_value(val) {
+                to_string(prim)
+            } else {
+                "[object Object]".to_owned()
+            }
+        }
         _ => "".to_owned(),
     }
 }
@@ -580,6 +624,33 @@ fn exec_set_local(state: &mut VmState<'_>) -> Result<(), JsError> {
     Ok(())
 }
 
+/// Resolve a built-in global name to its value.
+fn resolve_builtin_global(name: &str) -> Option<JsValue> {
+    match name {
+        "NaN" => Some(JsValue::new_float64(f64::NAN)),
+        "Infinity" => Some(JsValue::new_float64(f64::INFINITY)),
+        "undefined" => Some(JsValue::UNDEFINED),
+        "isNaN" => Some(make_builtin_fn_value(BuiltinFn::IsNaN)),
+        "isFinite" => Some(make_builtin_fn_value(BuiltinFn::IsFinite)),
+        "parseInt" => Some(make_builtin_fn_value(BuiltinFn::ParseInt)),
+        "parseFloat" => Some(make_builtin_fn_value(BuiltinFn::ParseFloat)),
+        "Boolean" => Some(make_builtin_fn_value(BuiltinFn::Boolean)),
+        "Number" => Some(make_builtin_fn_value(BuiltinFn::Number)),
+        "String" => Some(make_builtin_fn_value(BuiltinFn::StringFn)),
+        "Object" => Some(make_builtin_fn_value(BuiltinFn::Object)),
+        "Array" => Some(make_builtin_fn_value(BuiltinFn::Array)),
+        "Error" => Some(make_builtin_fn_value(BuiltinFn::Error)),
+        "TypeError" => Some(make_builtin_fn_value(BuiltinFn::TypeError)),
+        "ReferenceError" => Some(make_builtin_fn_value(BuiltinFn::ReferenceError)),
+        "SyntaxError" => Some(make_builtin_fn_value(BuiltinFn::SyntaxError)),
+        "RangeError" => Some(make_builtin_fn_value(BuiltinFn::RangeError)),
+        "URIError" => Some(make_builtin_fn_value(BuiltinFn::URIError)),
+        "EvalError" => Some(make_builtin_fn_value(BuiltinFn::EvalError)),
+        "Test262Error" => Some(make_builtin_fn_value(BuiltinFn::Test262Error)),
+        _ => None,
+    }
+}
+
 /// Names that are known global bindings (built-in or commonly available).
 fn is_known_global(name: &str) -> bool {
     matches!(
@@ -587,16 +658,22 @@ fn is_known_global(name: &str) -> bool {
         "NaN"
             | "Infinity"
             | "undefined"
+            | "null"
+            | "true"
+            | "false"
             | "isNaN"
             | "isFinite"
             | "parseInt"
             | "parseFloat"
+            | "Boolean"
+            | "Number"
+            | "String"
+            | "Object"
+            | "Array"
             | "Test262Error"
             | "assert"
             | "print"
             | "console"
-            | "Object"
-            | "Array"
             | "Error"
             | "TypeError"
             | "ReferenceError"
@@ -615,40 +692,19 @@ fn exec_get_global(
     let atom_idx = read_u32(state)?;
     let name = get_constant_string_name(state, atom_idx);
 
-    // Check built-in globals first
-    let val = match name.as_str() {
-        "NaN" => JsValue::new_float64(f64::NAN),
-        "Infinity" => JsValue::new_float64(f64::INFINITY),
-        "undefined" => JsValue::UNDEFINED,
-        "isNaN" => make_builtin_fn_value(BuiltinFn::IsNaN),
-        "isFinite" => make_builtin_fn_value(BuiltinFn::IsFinite),
-        "parseInt" => make_builtin_fn_value(BuiltinFn::ParseInt),
-        "parseFloat" => make_builtin_fn_value(BuiltinFn::ParseFloat),
-        "Error" => make_builtin_fn_value(BuiltinFn::Error),
-        "TypeError" => make_builtin_fn_value(BuiltinFn::TypeError),
-        "ReferenceError" => make_builtin_fn_value(BuiltinFn::ReferenceError),
-        "SyntaxError" => make_builtin_fn_value(BuiltinFn::SyntaxError),
-        "RangeError" => make_builtin_fn_value(BuiltinFn::RangeError),
-        "URIError" => make_builtin_fn_value(BuiltinFn::URIError),
-        "EvalError" => make_builtin_fn_value(BuiltinFn::EvalError),
-        _ => {
-            // Check user-defined globals
-            let globals = unsafe { &*state.globals };
-            if let Some(v) = globals.get(&name) {
-                *v
-            } else if is_known_global(&name) {
-                // Known global but not yet defined -- return UNDEFINED
-                JsValue::UNDEFINED
-            } else {
-                // Check if the next opcode is TypeOf - if so, return undefined
-                // (typeof undeclaredVar === "undefined" is valid JS)
-                if state.pc < state.bytecode.len() && state.bytecode[state.pc] == Op::TypeOf as u8 {
-                    JsValue::UNDEFINED
-                } else {
-                    return Err(JsError::Reference(format!("{name} is not defined")));
-                }
-            }
-        }
+    // Check user-defined globals first (so harness overrides take effect)
+    let globals = unsafe { &*state.globals };
+    let val = if let Some(v) = globals.get(&name) {
+        *v
+    } else if let Some(builtin) = resolve_builtin_global(&name) {
+        builtin
+    } else if is_known_global(&name) {
+        JsValue::UNDEFINED
+    } else if state.pc < state.bytecode.len() && state.bytecode[state.pc] == Op::TypeOf as u8 {
+        // typeof undeclaredVar === "undefined" is valid JS
+        JsValue::UNDEFINED
+    } else {
+        return Err(JsError::Reference(format!("{name} is not defined")));
     };
 
     state.stack.push(val);
@@ -671,9 +727,9 @@ fn exec_set_global(
 fn exec_get_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
     let atom_idx = read_u32(state)?;
     let obj_val = stack_pop(&mut state.stack)?;
+    let name = get_constant_string_name(state, atom_idx);
 
     if obj_val.is_object() {
-        let name = get_constant_string_name(state, atom_idx);
         let obj_ptr = obj_val
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
@@ -683,10 +739,25 @@ fn exec_get_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
         } else {
             state.stack.push(JsValue::UNDEFINED);
         }
+    } else if obj_val.is_string() {
+        // String property access (e.g., "hello".length)
+        state.stack.push(get_string_property(obj_val, &name));
     } else {
         state.stack.push(JsValue::UNDEFINED);
     }
     Ok(())
+}
+
+/// Get a property from a string value (length, charAt, etc.).
+fn get_string_property(val: JsValue, name: &str) -> JsValue {
+    if name == "length"
+        && let Some(ptr) = val.as_ptr()
+    {
+        let js_str: &JsString = unsafe { &*ptr.cast::<JsString>() };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        return JsValue::new_int(js_str.len() as i32);
+    }
+    JsValue::UNDEFINED
 }
 
 fn exec_set_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
@@ -762,6 +833,10 @@ fn exec_add(state: &mut VmState<'_>) -> Result<(), JsError> {
         return Ok(());
     }
 
+    // ToPrimitive for objects before checking types
+    let a = to_primitive(a);
+    let b = to_primitive(b);
+
     // If either operand is a string, do string concatenation
     if a.is_string() || b.is_string() {
         let sa = to_string(a);
@@ -778,6 +853,17 @@ fn exec_add(state: &mut VmState<'_>) -> Result<(), JsError> {
     Ok(())
 }
 
+/// Convert an object to its primitive value for operators.
+/// Uses `$$primitive_value` for wrapper objects, otherwise returns as-is.
+fn to_primitive(val: JsValue) -> JsValue {
+    if val.is_object()
+        && let Some(prim) = get_primitive_value(val)
+    {
+        return prim;
+    }
+    val
+}
+
 fn exec_sub(state: &mut VmState<'_>) -> Result<(), JsError> {
     let b = stack_pop(&mut state.stack)?;
     let a = stack_pop(&mut state.stack)?;
@@ -789,8 +875,8 @@ fn exec_sub(state: &mut VmState<'_>) -> Result<(), JsError> {
         return Ok(());
     }
 
-    let fa = to_number(a);
-    let fb = to_number(b);
+    let fa = to_number(to_primitive(a));
+    let fb = to_number(to_primitive(b));
     state.stack.push(number_value(fa - fb));
     Ok(())
 }
@@ -806,8 +892,8 @@ fn exec_mul(state: &mut VmState<'_>) -> Result<(), JsError> {
         return Ok(());
     }
 
-    let fa = to_number(a);
-    let fb = to_number(b);
+    let fa = to_number(to_primitive(a));
+    let fb = to_number(to_primitive(b));
     state.stack.push(number_value(fa * fb));
     Ok(())
 }
@@ -816,9 +902,8 @@ fn exec_div(state: &mut VmState<'_>) -> Result<(), JsError> {
     let b = stack_pop(&mut state.stack)?;
     let a = stack_pop(&mut state.stack)?;
 
-    let fa = to_number(a);
-    let fb = to_number(b);
-    // JS division always returns float semantics (Infinity, NaN on /0)
+    let fa = to_number(to_primitive(a));
+    let fb = to_number(to_primitive(b));
     state.stack.push(number_value(fa / fb));
     Ok(())
 }
@@ -827,8 +912,8 @@ fn exec_mod(state: &mut VmState<'_>) -> Result<(), JsError> {
     let b = stack_pop(&mut state.stack)?;
     let a = stack_pop(&mut state.stack)?;
 
-    let fa = to_number(a);
-    let fb = to_number(b);
+    let fa = to_number(to_primitive(a));
+    let fb = to_number(to_primitive(b));
     state.stack.push(number_value(fa % fb));
     Ok(())
 }
@@ -837,8 +922,8 @@ fn exec_pow(state: &mut VmState<'_>) -> Result<(), JsError> {
     let b = stack_pop(&mut state.stack)?;
     let a = stack_pop(&mut state.stack)?;
 
-    let fa = to_number(a);
-    let fb = to_number(b);
+    let fa = to_number(to_primitive(a));
+    let fb = to_number(to_primitive(b));
     state.stack.push(number_value(fa.powf(fb)));
     Ok(())
 }
@@ -1007,6 +1092,20 @@ fn abstract_equal(a: JsValue, b: JsValue) -> bool {
         return false;
     }
 
+    // Object == primitive: ToPrimitive and retry
+    if a.is_object()
+        && !b.is_object()
+        && let Some(prim) = get_primitive_value(a)
+    {
+        return abstract_equal(prim, b);
+    }
+    if b.is_object()
+        && !a.is_object()
+        && let Some(prim) = get_primitive_value(b)
+    {
+        return abstract_equal(a, prim);
+    }
+
     false
 }
 
@@ -1022,6 +1121,10 @@ enum CmpOp {
 fn exec_comparison(state: &mut VmState<'_>, op: CmpOp) -> Result<(), JsError> {
     let b = stack_pop(&mut state.stack)?;
     let a = stack_pop(&mut state.stack)?;
+
+    // ToPrimitive for objects
+    let a = to_primitive(a);
+    let b = to_primitive(b);
 
     // String comparison
     if a.is_string() && b.is_string() {
@@ -1061,8 +1164,9 @@ fn exec_comparison(state: &mut VmState<'_>, op: CmpOp) -> Result<(), JsError> {
 
 /// `instanceof` operator: check if lhs is an instance of rhs constructor.
 ///
-/// For built-in error types, we check the object's class ID. For other types,
-/// we fall back to `false` since prototype chains are not fully wired yet.
+/// Without full prototype chains, we use class IDs and builtin markers to
+/// determine the result. All objects are instances of Object. Error objects
+/// are checked against their `$$error_type` marker.
 fn exec_instanceof(state: &mut VmState<'_>) -> Result<(), JsError> {
     let rhs = stack_pop(&mut state.stack)?;
     let lhs = stack_pop(&mut state.stack)?;
@@ -1072,51 +1176,64 @@ fn exec_instanceof(state: &mut VmState<'_>) -> Result<(), JsError> {
         return Ok(());
     }
 
+    let rhs_builtin_id = extract_builtin_id(rhs);
+    let result = instanceof_check(lhs, rhs_builtin_id);
+    state.stack.push(JsValue::new_bool(result));
+    Ok(())
+}
+
+/// Extract the builtin function id from a value, if it is a builtin.
+fn extract_builtin_id(val: JsValue) -> Option<usize> {
+    if val.tag() == JsTag::FunctionBytecode as i32 {
+        let idx = val.as_ptr().map_or(0, |p| p as usize);
+        if idx >= BUILTIN_FN_MARKER {
+            return Some(idx - BUILTIN_FN_MARKER);
+        }
+    }
+    None
+}
+
+/// Perform the instanceof check given a builtin constructor id.
+fn instanceof_check(lhs: JsValue, rhs_builtin_id: Option<usize>) -> bool {
+    let rhs_id = match rhs_builtin_id {
+        Some(id) => id,
+        None => return false, // user-defined constructors: no prototype chain yet
+    };
+
+    // `x instanceof Object` -- all objects are instances of Object
+    if rhs_id == BuiltinFn::Object as usize {
+        return true;
+    }
+
     let obj_ptr = match lhs.as_ptr() {
         Some(p) => p,
-        None => {
-            state.stack.push(JsValue::FALSE);
-            return Ok(());
-        }
+        None => return false,
     };
     let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
-    let class = obj.class_id();
 
-    // Check what error class the object is, and match it against known global names.
-    // The rhs should be a known constructor name; we check if the rhs is the same
-    // function that was loaded via GetGlobal for error constructors.
-    // For a simple approach, check if the object has a "$$error_type" property that matches.
-    let result = if let Some(err_type_val) = obj.get_property_by_name("$$error_type") {
-        // Compare the error type with the rhs function identity.
-        // rhs is the constructor loaded from GetGlobal. We tag error constructors
-        // with a known marker.
-        if let Some(rhs_ptr) = rhs.as_ptr() {
-            let rhs_idx = rhs_ptr as usize;
-            if rhs_idx >= BUILTIN_FN_MARKER {
-                let builtin_id = rhs_idx - BUILTIN_FN_MARKER;
-                // Check error type matches
-                if let Some(type_int) = err_type_val.as_int() {
-                    type_int == builtin_id as i32
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        } else {
-            false
+    // Check error type marker
+    if let Some(err_type_val) = obj.get_property_by_name("$$error_type")
+        && let Some(type_int) = err_type_val.as_int()
+    {
+        // Direct match
+        if type_int == rhs_id as i32 {
+            return true;
         }
-    } else {
-        // Fall back: check class_id for error objects
-        class == rjs_core::CLASS_ERROR
-    };
+        // All error types are instances of Error
+        if rhs_id == BuiltinFn::Error as usize && is_error_builtin(type_int as usize) {
+            return true;
+        }
+    }
 
-    state.stack.push(if result {
-        JsValue::TRUE
-    } else {
-        JsValue::FALSE
-    });
-    Ok(())
+    // Check class ID for wrapper objects
+    let class = obj.class_id();
+    match rhs_id {
+        id if id == BuiltinFn::Boolean as usize => class == rjs_core::CLASS_BOOLEAN,
+        id if id == BuiltinFn::Number as usize => class == rjs_core::CLASS_NUMBER,
+        id if id == BuiltinFn::StringFn as usize => class == rjs_core::CLASS_STRING,
+        id if id == BuiltinFn::Array as usize => class == rjs_core::CLASS_ARRAY,
+        _ => false,
+    }
 }
 
 /// `in` operator: check if a property name exists on an object.
@@ -1411,12 +1528,13 @@ fn exec_call(
             last_pop: JsValue::UNDEFINED,
             functions: &child_func.functions,
             globals: state.globals,
+            this_val: JsValue::UNDEFINED,
         };
 
         let result = run_vm_loop(&mut child_state, ctx, runtime)?;
         state.stack.push(result);
     } else {
-        // Not a callable value; push undefined.
+        // Not a callable value: push undefined (lenient for now)
         state.stack.push(JsValue::UNDEFINED);
     }
     Ok(())
@@ -1432,116 +1550,282 @@ fn make_builtin_fn_value(builtin: BuiltinFn) -> JsValue {
     JsValue::new_ptr(JsTag::FunctionBytecode, marker as *mut u8)
 }
 
-/// Dispatch a built-in function call.
+/// Dispatch a built-in function call (non-constructor invocation).
 fn call_builtin(id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
     let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     match id {
         id if id == BuiltinFn::IsNaN as usize => {
             let n = to_number(arg0);
-            Ok(if n.is_nan() {
-                JsValue::TRUE
-            } else {
-                JsValue::FALSE
-            })
+            Ok(JsValue::new_bool(n.is_nan()))
         }
         id if id == BuiltinFn::IsFinite as usize => {
             let n = to_number(arg0);
-            Ok(if n.is_finite() {
-                JsValue::TRUE
-            } else {
-                JsValue::FALSE
-            })
+            Ok(JsValue::new_bool(n.is_finite()))
         }
-        id if id == BuiltinFn::ParseInt as usize => {
-            let s = to_string(arg0);
-            let trimmed = s.trim();
-            // Handle optional radix (second argument)
-            let radix = args
-                .get(1)
-                .map(|v| to_number(*v) as u32)
-                .filter(|&r| (2..=36).contains(&r))
-                .unwrap_or(10);
-
-            let (negative, digits) = if let Some(rest) = trimmed.strip_prefix('-') {
-                (true, rest)
-            } else if let Some(rest) = trimmed.strip_prefix('+') {
-                (false, rest)
+        id if id == BuiltinFn::ParseInt as usize => call_parse_int(args),
+        id if id == BuiltinFn::ParseFloat as usize => call_parse_float(arg0),
+        id if id == BuiltinFn::Boolean as usize => Ok(JsValue::new_bool(is_truthy(arg0))),
+        id if id == BuiltinFn::Number as usize => Ok(number_value(to_number(arg0))),
+        id if id == BuiltinFn::StringFn as usize => Ok(make_string_value(&to_string(arg0))),
+        id if id == BuiltinFn::Object as usize => {
+            // Object() as function: converts to object or creates empty object
+            if arg0.is_null_or_undefined() {
+                let shape = rjs_core::Shape::new(None);
+                let obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+                let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+                Ok(JsValue::new_ptr(JsTag::Object, ptr))
+            } else if arg0.is_object() {
+                Ok(arg0)
             } else {
-                (false, trimmed)
-            };
-
-            // Handle 0x prefix for hex
-            let (radix, digits) = if radix == 10 || radix == 16 {
-                if let Some(rest) = digits
-                    .strip_prefix("0x")
-                    .or_else(|| digits.strip_prefix("0X"))
-                {
-                    (16, rest)
-                } else {
-                    (radix, digits)
-                }
-            } else {
-                (radix, digits)
-            };
-
-            match i64::from_str_radix(digits, radix) {
-                Ok(val) => {
-                    let val = if negative { -val } else { val };
-                    if val >= i64::from(i32::MIN) && val <= i64::from(i32::MAX) {
-                        #[allow(clippy::cast_possible_truncation)]
-                        Ok(JsValue::new_int(val as i32))
-                    } else {
-                        Ok(JsValue::new_float64(val as f64))
-                    }
-                }
-                Err(_) => Ok(JsValue::new_float64(f64::NAN)),
+                // ToObject for primitives -- simplified: return as-is for now
+                Ok(arg0)
             }
         }
-        id if id == BuiltinFn::ParseFloat as usize => {
-            let s = to_string(arg0);
-            let trimmed = s.trim();
-            match trimmed.parse::<f64>() {
-                Ok(f) => Ok(number_value(f)),
-                Err(_) => Ok(JsValue::new_float64(f64::NAN)),
-            }
+        id if id == BuiltinFn::Array as usize => {
+            // Array() as function creates an empty array
+            Ok(create_empty_array())
         }
-        id if id >= BuiltinFn::Error as usize && id <= BuiltinFn::EvalError as usize => {
-            // Error constructor: create an error object
+        id if is_error_builtin(id) => {
+            // Error constructors also work as functions (same as new)
             #[allow(clippy::cast_possible_truncation)]
-            Ok(create_error_object(id as i32, args))
+            Ok(create_error_object(id, args))
         }
         _ => Err(JsError::Type("not a function".into())),
     }
 }
 
-/// Create a JavaScript error object with a `$$error_type` tag and `message` property.
-fn create_error_object(error_type_id: i32, args: &[JsValue]) -> JsValue {
+/// Dispatch a built-in constructor call (via `new` operator).
+fn new_builtin(id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
+    match id {
+        id if id == BuiltinFn::Object as usize => {
+            let shape = rjs_core::Shape::new(None);
+            let obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+            let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+            Ok(JsValue::new_ptr(JsTag::Object, ptr))
+        }
+        id if id == BuiltinFn::Array as usize => Ok(create_empty_array()),
+        id if id == BuiltinFn::Boolean as usize => {
+            // new Boolean(val) creates a wrapper object
+            let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+            let shape = rjs_core::Shape::new(None);
+            let mut obj = JsObject::new(shape, rjs_core::CLASS_BOOLEAN);
+            obj.set_property_by_name(
+                "$$primitive_value".to_owned(),
+                JsValue::new_bool(is_truthy(arg0)),
+            );
+            let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+            Ok(JsValue::new_ptr(JsTag::Object, ptr))
+        }
+        id if id == BuiltinFn::Number as usize => {
+            let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+            let shape = rjs_core::Shape::new(None);
+            let mut obj = JsObject::new(shape, rjs_core::CLASS_NUMBER);
+            obj.set_property_by_name(
+                "$$primitive_value".to_owned(),
+                number_value(to_number(arg0)),
+            );
+            let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+            Ok(JsValue::new_ptr(JsTag::Object, ptr))
+        }
+        id if id == BuiltinFn::StringFn as usize => {
+            let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+            let shape = rjs_core::Shape::new(None);
+            let mut obj = JsObject::new(shape, rjs_core::CLASS_STRING);
+            obj.set_property_by_name(
+                "$$primitive_value".to_owned(),
+                make_string_value(&to_string(arg0)),
+            );
+            let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+            Ok(JsValue::new_ptr(JsTag::Object, ptr))
+        }
+        id if is_error_builtin(id) => Ok(create_error_object(id, args)),
+        _ => Err(JsError::Type("not a constructor".into())),
+    }
+}
+
+/// Check if a builtin id is an error constructor.
+fn is_error_builtin(id: usize) -> bool {
+    (id >= BuiltinFn::Error as usize && id <= BuiltinFn::EvalError as usize)
+        || id == BuiltinFn::Test262Error as usize
+}
+
+/// Dispatch `parseInt` built-in.
+fn call_parse_int(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let s = to_string(arg0);
+    let trimmed = s.trim();
+    let radix = args
+        .get(1)
+        .map(|v| to_number(*v) as u32)
+        .filter(|&r| (2..=36).contains(&r))
+        .unwrap_or(10);
+
+    let (negative, digits) = if let Some(rest) = trimmed.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, trimmed)
+    };
+
+    let (radix, digits) = if radix == 10 || radix == 16 {
+        if let Some(rest) = digits
+            .strip_prefix("0x")
+            .or_else(|| digits.strip_prefix("0X"))
+        {
+            (16, rest)
+        } else {
+            (radix, digits)
+        }
+    } else {
+        (radix, digits)
+    };
+
+    // parseInt stops at first non-valid character
+    let valid_len = digits.chars().take_while(|c| c.is_digit(radix)).count();
+    if valid_len == 0 {
+        return Ok(JsValue::new_float64(f64::NAN));
+    }
+    let valid_digits = &digits[..valid_len];
+
+    match i64::from_str_radix(valid_digits, radix) {
+        Ok(val) => {
+            let val = if negative { -val } else { val };
+            if val >= i64::from(i32::MIN) && val <= i64::from(i32::MAX) {
+                #[allow(clippy::cast_possible_truncation)]
+                Ok(JsValue::new_int(val as i32))
+            } else {
+                Ok(JsValue::new_float64(val as f64))
+            }
+        }
+        Err(_) => Ok(JsValue::new_float64(f64::NAN)),
+    }
+}
+
+/// Dispatch `parseFloat` built-in.
+fn call_parse_float(arg0: JsValue) -> Result<JsValue, JsError> {
+    let s = to_string(arg0);
+    let trimmed = s.trim();
+    // parseFloat should parse as much valid float as possible
+    let valid_len = parse_float_prefix_len(trimmed);
+    if valid_len == 0 {
+        return Ok(JsValue::new_float64(f64::NAN));
+    }
+    match trimmed[..valid_len].parse::<f64>() {
+        Ok(f) => Ok(number_value(f)),
+        Err(_) => Ok(JsValue::new_float64(f64::NAN)),
+    }
+}
+
+/// Return the length of the longest prefix of `s` that forms a valid float literal.
+fn parse_float_prefix_len(s: &str) -> usize {
+    if s.is_empty() {
+        return 0;
+    }
+    // Special cases
+    if s.starts_with("Infinity") || s.starts_with("+Infinity") || s.starts_with("-Infinity") {
+        return if s.starts_with("Infinity") { 8 } else { 9 };
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    // Optional sign
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let start = i;
+    // Digits before decimal
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    // Decimal point
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i == start || (i == start + 1 && bytes.get(start) == Some(&b'.')) {
+        return 0;
+    }
+    // Exponent
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let saved = i;
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            // No digits after exponent: revert
+            i = saved;
+        }
+    }
+    i
+}
+
+/// Create an empty JavaScript array object.
+fn create_empty_array() -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let data = rjs_core::ObjectData::Array { length: 0 };
+    let mut obj = rjs_core::JsObject::with_data(shape, rjs_core::CLASS_ARRAY, data);
+    obj.set_property_by_name("length".to_owned(), JsValue::new_int(0));
+    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+    JsValue::new_ptr(JsTag::Object, ptr)
+}
+
+/// Create a JavaScript error object with a `$$error_type` tag, `name`, and `message` properties.
+fn create_error_object(error_type_id: usize, args: &[JsValue]) -> JsValue {
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_ERROR);
-    obj.set_property_by_name("$$error_type".to_owned(), JsValue::new_int(error_type_id));
-    if let Some(msg) = args.first() {
-        obj.set_property_by_name("message".to_owned(), *msg);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let id_i32 = error_type_id as i32;
+    obj.set_property_by_name("$$error_type".to_owned(), JsValue::new_int(id_i32));
+    // Set the name property
+    let name = error_builtin_name(error_type_id);
+    obj.set_property_by_name("name".to_owned(), make_string_value(name));
+    if let Some(msg) = args.first()
+        && !msg.is_undefined()
+    {
+        if msg.is_string() {
+            obj.set_property_by_name("message".to_owned(), *msg);
+        } else {
+            obj.set_property_by_name("message".to_owned(), make_string_value(&to_string(*msg)));
+        }
     }
     let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
     JsValue::new_ptr(JsTag::Object, ptr)
 }
 
+/// Get the JavaScript name string for an error builtin id.
+fn error_builtin_name(id: usize) -> &'static str {
+    match id {
+        id if id == BuiltinFn::Error as usize => "Error",
+        id if id == BuiltinFn::TypeError as usize => "TypeError",
+        id if id == BuiltinFn::ReferenceError as usize => "ReferenceError",
+        id if id == BuiltinFn::SyntaxError as usize => "SyntaxError",
+        id if id == BuiltinFn::RangeError as usize => "RangeError",
+        id if id == BuiltinFn::URIError as usize => "URIError",
+        id if id == BuiltinFn::EvalError as usize => "EvalError",
+        id if id == BuiltinFn::Test262Error as usize => "Test262Error",
+        _ => "Error",
+    }
+}
+
 /// Convert a Rust `JsError` to a JavaScript error object for catch handlers.
 fn js_error_to_value(err: &JsError) -> JsValue {
     let (error_type_id, message) = match err {
-        JsError::Type(msg) => (BuiltinFn::TypeError as i32, msg.clone()),
-        JsError::Reference(msg) => (BuiltinFn::ReferenceError as i32, msg.clone()),
-        JsError::Syntax(msg) => (BuiltinFn::SyntaxError as i32, msg.clone()),
-        JsError::Range(msg) => (BuiltinFn::RangeError as i32, msg.clone()),
+        JsError::Type(msg) => (BuiltinFn::TypeError as usize, msg.clone()),
+        JsError::Reference(msg) => (BuiltinFn::ReferenceError as usize, msg.clone()),
+        JsError::Syntax(msg) => (BuiltinFn::SyntaxError as usize, msg.clone()),
+        JsError::Range(msg) => (BuiltinFn::RangeError as usize, msg.clone()),
         JsError::Exception => return JsValue::UNDEFINED,
-        _ => (BuiltinFn::Error as i32, err.to_string()),
+        _ => (BuiltinFn::Error as usize, err.to_string()),
     };
-    let shape = rjs_core::Shape::new(None);
-    let mut obj = JsObject::new(shape, rjs_core::CLASS_ERROR);
-    obj.set_property_by_name("$$error_type".to_owned(), JsValue::new_int(error_type_id));
-    obj.set_property_by_name("message".to_owned(), make_string_value(&message));
-    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
-    JsValue::new_ptr(JsTag::Object, ptr)
+    let msg_val = make_string_value(&message);
+    create_error_object(error_type_id, &[msg_val])
 }
 
 fn exec_call_new(
@@ -1566,7 +1850,7 @@ fn exec_call_new(
         // Check if this is a builtin constructor (error types, etc.)
         if func_idx >= BUILTIN_FN_MARKER {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
-            let result = call_builtin(builtin_id, &args)?;
+            let result = new_builtin(builtin_id, &args)?;
             state.stack.push(result);
             return Ok(());
         }
@@ -1603,6 +1887,7 @@ fn exec_call_new(
             last_pop: JsValue::UNDEFINED,
             functions: &child_func.functions,
             globals: state.globals,
+            this_val,
         };
 
         let result = run_vm_loop(&mut child_state, ctx, runtime)?;
@@ -1614,17 +1899,8 @@ fn exec_call_new(
             state.stack.push(this_val);
         }
     } else {
-        // Not a function constructor: just create a plain object
-        // This handles cases like `new Test262Error(msg)` where Test262Error
-        // is a simple function.
-        let shape = rjs_core::Shape::new(None);
-        let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
-        // Store the first argument as "message" property (common pattern)
-        if let Some(msg) = args.first() {
-            new_obj.set_property_by_name("message".to_owned(), *msg);
-        }
-        let obj_ptr = Box::into_raw(Box::new(new_obj)).cast::<u8>();
-        state.stack.push(JsValue::new_ptr(JsTag::Object, obj_ptr));
+        // Not a function constructor: throw TypeError
+        return Err(JsError::Type("not a constructor".into()));
     }
     Ok(())
 }
@@ -1984,5 +2260,103 @@ mod tests {
         // "1; 2; 3;" returns the completion value of the last statement (3).
         let result = eval_ok("1; 2; 3;");
         assert_eq!(result.as_int(), Some(3));
+    }
+
+    #[test]
+    fn test_should_eval_string_concatenation_with_number() {
+        assert_eq!(eval_str("\"hello\" + 1;"), "hello1");
+        assert_eq!(eval_str("1 + \"hello\";"), "1hello");
+    }
+
+    #[test]
+    fn test_should_eval_boolean_to_number_coercion() {
+        let result = eval_ok("true + true;");
+        assert_eq!(result.as_int(), Some(2));
+        let result = eval_ok("true + 1;");
+        assert_eq!(result.as_int(), Some(2));
+    }
+
+    #[test]
+    fn test_should_eval_try_catch_basic() {
+        let result = eval_ok("var x = 0; try { x = 1; } catch(e) { x = 2; } x;");
+        assert_eq!(result.as_int(), Some(1));
+    }
+
+    #[test]
+    fn test_should_eval_try_catch_with_throw() {
+        let result = eval_ok("var x = 0; try { throw 42; } catch(e) { x = e; } x;");
+        assert_eq!(result.as_int(), Some(42));
+    }
+
+    #[test]
+    fn test_should_eval_break_in_while() {
+        let result = eval_ok("var x = 0; while (true) { x = 1; break; } x;");
+        assert_eq!(result.as_int(), Some(1));
+    }
+
+    #[test]
+    fn test_should_eval_continue_in_while() {
+        let result = eval_ok(
+            "var i = 0; var s = 0; while (i < 5) { i = i + 1; if (i === 3) { continue; } s = s + \
+             i; } s;",
+        );
+        // s = 1 + 2 + 4 + 5 = 12 (skips 3)
+        assert_eq!(result.as_int(), Some(12));
+    }
+
+    #[test]
+    fn test_should_eval_break_in_for() {
+        let result = eval_ok(
+            "var x = 0; for (var i = 0; i < 10; i = i + 1) { if (i === 5) { break; } x = i; } x;",
+        );
+        assert_eq!(result.as_int(), Some(4));
+    }
+
+    #[test]
+    fn test_should_eval_builtin_boolean_conversion() {
+        assert_eq!(eval_ok("Boolean(1);"), JsValue::TRUE);
+        assert_eq!(eval_ok("Boolean(0);"), JsValue::FALSE);
+        assert_eq!(eval_ok("Boolean(\"\");"), JsValue::FALSE);
+    }
+
+    #[test]
+    fn test_should_eval_builtin_number_conversion() {
+        assert_eq!(eval_ok("Number(true);").as_int(), Some(1));
+        assert_eq!(eval_ok("Number(false);").as_int(), Some(0));
+    }
+
+    #[test]
+    fn test_should_eval_builtin_isnan() {
+        assert_eq!(eval_ok("isNaN(NaN);"), JsValue::TRUE);
+        assert_eq!(eval_ok("isNaN(42);"), JsValue::FALSE);
+    }
+
+    #[test]
+    fn test_should_eval_builtin_isfinite() {
+        assert_eq!(eval_ok("isFinite(42);"), JsValue::TRUE);
+        assert_eq!(eval_ok("isFinite(Infinity);"), JsValue::FALSE);
+    }
+
+    #[test]
+    fn test_should_eval_typeof_function() {
+        assert_eq!(eval_str("typeof isNaN;"), "function");
+    }
+
+    #[test]
+    fn test_should_eval_error_constructor() {
+        let result = eval_ok("var e = new Error(\"test\"); e;");
+        assert!(result.is_object());
+    }
+
+    #[test]
+    fn test_should_eval_new_object() {
+        let result = eval_ok("var o = new Object(); o;");
+        assert!(result.is_object());
+    }
+
+    #[test]
+    fn test_should_eval_this_in_constructor() {
+        let result = eval_ok("function Foo() { this.x = 42; } var f = new Foo(); f.x;");
+        assert_eq!(result.as_int(), Some(42));
     }
 }
