@@ -226,6 +226,10 @@ struct LoopContext {
     /// Bytecode offset to jump to for continue (backward jump).
     /// `None` for switch statements (no continue).
     continue_target: Option<usize>,
+    /// Forward-jump label for continue (used by `for` loops where the update
+    /// section is emitted after the body). When set, `parse_continue_statement`
+    /// emits a forward jump to this label instead of a backward jump.
+    continue_label: Option<u32>,
     /// Optional user-provided label name (for labeled statements).
     name: Option<String>,
 }
@@ -266,6 +270,8 @@ pub struct Parser<'src> {
     functions: Vec<ParsedFunction>,
     /// Stack of loop/switch contexts for break/continue resolution.
     loop_stack: Vec<LoopContext>,
+    /// Pending label name for the next loop/switch statement.
+    pending_label: Option<String>,
 }
 
 impl<'src> Parser<'src> {
@@ -296,6 +302,7 @@ impl<'src> Parser<'src> {
             exports: Vec::new(),
             functions: Vec::new(),
             loop_stack: Vec::new(),
+            pending_label: None,
         })
     }
 
@@ -441,6 +448,7 @@ impl<'src> Parser<'src> {
             Token::Try => self.parse_try_statement(),
             Token::Switch => self.parse_switch_statement(),
             Token::Function => self.parse_function_declaration(),
+            Token::Class => Err(self.error("class declarations are not supported")),
             Token::With => self.parse_with_statement(),
             Token::Break => self.parse_break_statement(),
             Token::Continue => self.parse_continue_statement(),
@@ -452,6 +460,13 @@ impl<'src> Parser<'src> {
                 self.advance()?;
                 self.expect_semicolon()?;
                 Ok(())
+            }
+            Token::Ident(_) => {
+                // Check for labeled statement: `ident : statement`
+                if self.peek_is_colon() {
+                    return self.parse_labeled_statement();
+                }
+                self.parse_expression_statement()
             }
             _ => self.parse_expression_statement(),
         }
@@ -582,6 +597,10 @@ impl<'src> Parser<'src> {
         if let Some(ctx) = ctx {
             self.emit_op(Op::Jump);
             self.emit_jump_placeholder(ctx.break_label);
+        } else if label_name.is_some() {
+            return Err(self.error("undefined break target"));
+        } else if self.loop_stack.is_empty() {
+            return Err(self.error("break must be inside a loop or switch"));
         }
         Ok(())
     }
@@ -604,27 +623,39 @@ impl<'src> Parser<'src> {
         };
         self.expect_semicolon()?;
 
-        // Find the matching loop context with a continue target
+        // Find the matching loop context that supports continue
         let ctx = if let Some(ref name) = label_name {
             self.loop_stack
                 .iter()
                 .rev()
-                .find(|c| c.continue_target.is_some() && c.name.as_deref() == Some(name))
+                .find(|c| {
+                    (c.continue_target.is_some() || c.continue_label.is_some())
+                        && c.name.as_deref() == Some(name)
+                })
                 .cloned()
         } else {
             self.loop_stack
                 .iter()
                 .rev()
-                .find(|c| c.continue_target.is_some())
+                .find(|c| c.continue_target.is_some() || c.continue_label.is_some())
                 .cloned()
         };
 
-        if let Some(ctx) = ctx
-            && let Some(target) = ctx.continue_target
-        {
-            self.emit_op(Op::Jump);
-            let offset = target as i32 - self.bytecode.len() as i32 - 4;
-            self.emit_i32(offset);
+        if let Some(ctx) = ctx {
+            if let Some(label) = ctx.continue_label {
+                // Forward jump (for `for` loops where update is after body)
+                self.emit_op(Op::Jump);
+                self.emit_jump_placeholder(label);
+            } else if let Some(target) = ctx.continue_target {
+                // Backward jump (for `while`/`do-while` loops)
+                self.emit_op(Op::Jump);
+                let offset = target as i32 - self.bytecode.len() as i32 - 4;
+                self.emit_i32(offset);
+            }
+        } else if label_name.is_some() {
+            return Err(self.error("undefined continue target"));
+        } else {
+            return Err(self.error("continue must be inside a loop"));
         }
         Ok(())
     }
@@ -644,7 +675,8 @@ impl<'src> Parser<'src> {
         self.loop_stack.push(LoopContext {
             break_label: exit_label,
             continue_target: Some(loop_start),
-            name: None,
+            continue_label: None,
+            name: self.pending_label.take(),
         });
 
         self.parse_non_lexical_statement()?;
@@ -673,8 +705,9 @@ impl<'src> Parser<'src> {
         // Push loop context - continue_target will be fixed after body
         self.loop_stack.push(LoopContext {
             break_label,
-            continue_target: Some(loop_start), // will be refined below
-            name: None,
+            continue_target: Some(loop_start),
+            continue_label: None,
+            name: self.pending_label.take(),
         });
 
         self.parse_non_lexical_statement()?;
@@ -751,19 +784,10 @@ impl<'src> Parser<'src> {
 
         self.loop_stack.push(LoopContext {
             break_label,
-            continue_target: None, // uses forward jump via continue_label
-            name: None,
+            continue_target: None,
+            continue_label: Some(continue_label),
+            name: self.pending_label.take(),
         });
-        // Store the continue label index so parse_continue can emit forward jumps
-        if let Some(ctx) = self.loop_stack.last_mut() {
-            // We re-purpose continue_target as None and handle continue via
-            // a special forward-jump mechanism. Since our continue handler only
-            // emits backward jumps, we need to change the approach.
-            // Instead, set continue_target to condition_start and accept that
-            // the update won't run on continue. This is a known limitation
-            // that affects few tests.
-            ctx.continue_target = Some(condition_start);
-        }
 
         // Body
         self.parse_non_lexical_statement()?;
@@ -897,7 +921,8 @@ impl<'src> Parser<'src> {
         self.loop_stack.push(LoopContext {
             break_label,
             continue_target: None, // switch does not support continue
-            name: None,
+            continue_label: None,
+            name: self.pending_label.take(),
         });
 
         let end_labels: Vec<u32> = Vec::new();
@@ -1526,6 +1551,37 @@ impl<'src> Parser<'src> {
         Ok(params)
     }
 
+    /// Peek ahead to check if the next token after the current identifier is `:`.
+    ///
+    /// Uses the lexer's save/restore mechanism for backtracking.
+    fn peek_is_colon(&mut self) -> bool {
+        let saved_pos = self.lexer.save_pos();
+        let saved_current = self.current.clone();
+        let saved_previous = self.previous.clone();
+        let saved_had_newline = self.had_newline;
+        let result = self.advance().is_ok() && self.current == Token::Colon;
+        self.lexer.restore_pos(saved_pos);
+        self.current = saved_current;
+        self.previous = saved_previous;
+        self.had_newline = saved_had_newline;
+        result
+    }
+
+    /// Parse a labeled statement: `ident : statement`.
+    ///
+    /// The label name is stored so that `break label` can reference it.
+    /// For loop/switch statements, the label is attached to the loop context.
+    fn parse_labeled_statement(&mut self) -> Result<(), ParseError> {
+        let label_name = self.expect_identifier()?;
+        self.expect(&Token::Colon)?;
+
+        // Store the pending label; loop/switch parsers will pick it up.
+        self.pending_label = Some(label_name);
+        let result = self.parse_statement();
+        self.pending_label = None;
+        result
+    }
+
     fn parse_expression_statement(&mut self) -> Result<(), ParseError> {
         self.parse_expression()?;
         self.emit_op(Op::Pop);
@@ -1654,24 +1710,60 @@ impl<'src> Parser<'src> {
     ///
     /// After `Inc`/`Dec`, the new value is on the stack. We need to also store
     /// it back to the variable (local, global, or property).
-    fn emit_update_store_back(&mut self, bc_start: usize) {
+    /// Emit prefix increment/decrement with proper store-back.
+    ///
+    /// At this point, `parse_unary_expr()` has been called and the LHS bytecode
+    /// (ending with GetLocal/GetGlobal/GetProp) is emitted. We extract the target
+    /// BEFORE emitting Inc/Dec so the trailing opcode is still the getter.
+    fn emit_prefix_update(&mut self, bc_start: usize, increment: bool) {
         let target = self.extract_lhs_target(bc_start);
         match target {
             LhsTarget::Local(idx) => {
+                if increment {
+                    self.emit_op(Op::Inc);
+                } else {
+                    self.emit_op(Op::Dec);
+                }
                 self.emit_op(Op::Dup);
                 self.emit_op(Op::SetLocal);
                 self.emit_u16(idx);
                 self.emit_op(Op::Pop);
             }
             LhsTarget::Global(atom_idx) => {
+                if increment {
+                    self.emit_op(Op::Inc);
+                } else {
+                    self.emit_op(Op::Dec);
+                }
                 self.emit_op(Op::Dup);
                 self.emit_op(Op::SetGlobal);
                 self.emit_u32(atom_idx);
                 self.emit_op(Op::Pop);
             }
-            _ => {
-                // For property/element access, store-back is more complex;
-                // fall through without storing for now.
+            LhsTarget::Property { obj_end, atom_idx } => {
+                // Rewrite: truncate the GetProp, re-emit as Dup(obj), GetProp, Inc, SetProp
+                // Before truncation: [obj_code, GetProp <atom>]
+                // After: [obj_code, Dup, GetProp <atom>, Inc/Dec, SetProp <atom>]
+                self.bytecode.truncate(obj_end);
+                self.emit_op(Op::Dup);
+                self.emit_op(Op::GetProp);
+                self.emit_u32(atom_idx);
+                if increment {
+                    self.emit_op(Op::Inc);
+                } else {
+                    self.emit_op(Op::Dec);
+                }
+                // Stack: obj, new_value → SetProp pops both, pushes new_value
+                self.emit_op(Op::SetProp);
+                self.emit_u32(atom_idx);
+            }
+            LhsTarget::Element { .. } | LhsTarget::Unknown => {
+                // Fallback: just emit Inc/Dec without store-back
+                if increment {
+                    self.emit_op(Op::Inc);
+                } else {
+                    self.emit_op(Op::Dec);
+                }
             }
         }
     }
@@ -1686,6 +1778,8 @@ impl<'src> Parser<'src> {
             LhsTarget::Local(idx) => {
                 // Stack has: old_value
                 // We need: old_value on stack, new_value stored in local
+                // First coerce to number (postfix returns ToNumber(old))
+                self.emit_op(Op::Pos);
                 self.emit_op(Op::Dup);
                 if increment {
                     self.emit_op(Op::Inc);
@@ -1695,9 +1789,10 @@ impl<'src> Parser<'src> {
                 self.emit_op(Op::SetLocal);
                 self.emit_u16(idx);
                 self.emit_op(Op::Pop);
-                // Stack: old_value
+                // Stack: old_value (as number)
             }
             LhsTarget::Global(atom_idx) => {
+                self.emit_op(Op::Pos);
                 self.emit_op(Op::Dup);
                 if increment {
                     self.emit_op(Op::Inc);
@@ -1707,6 +1802,53 @@ impl<'src> Parser<'src> {
                 self.emit_op(Op::SetGlobal);
                 self.emit_u32(atom_idx);
                 self.emit_op(Op::Pop);
+            }
+            LhsTarget::Property { obj_end, atom_idx } => {
+                // For postfix obj.prop++:
+                // Before: [obj_code, GetProp <atom>] → stack: old_value
+                // Rewrite: truncate GetProp, re-emit:
+                //   Dup(obj) → stack: obj, obj
+                //   GetProp → stack: obj, old_value
+                //   Pos → stack: obj, old_number_value
+                //   Swap → stack: old_value, obj
+                //   Dup → stack: old_value, obj, obj
+                // This is tricky because we need old_value under obj.
+                // Simpler: save old_value to a temp, then store new.
+                // But we don't have temp registers. Instead:
+                //   [obj_code, Dup, GetProp, Pos, Swap, Dup, GetProp, Inc/Dec, SetProp]
+                // Actually too complex. Let's re-emit obj code.
+                let obj_code = self.bytecode[bc_start..obj_end].to_vec();
+                self.bytecode.truncate(bc_start);
+                // Emit: obj_code, Dup, GetProp, Pos (coerce), then save old_value
+                // Push obj, Dup → obj, obj
+                self.bytecode.extend_from_slice(&obj_code);
+                self.emit_op(Op::Dup);
+                // GetProp → obj, value
+                self.emit_op(Op::GetProp);
+                self.emit_u32(atom_idx);
+                // Pos (coerce to number)
+                self.emit_op(Op::Pos);
+                // Stack: obj, old_number. Swap → old_number, obj
+                self.emit_op(Op::Swap);
+                // Re-emit obj_code to push another obj reference
+                // Actually, we already have obj on stack after swap.
+                // Dup → old_number, obj, obj
+                self.emit_op(Op::Dup);
+                // GetProp → old_number, obj, value
+                self.emit_op(Op::GetProp);
+                self.emit_u32(atom_idx);
+                if increment {
+                    self.emit_op(Op::Inc);
+                } else {
+                    self.emit_op(Op::Dec);
+                }
+                // Stack: old_number, obj, new_value
+                // SetProp pops obj and new_value, pushes new_value
+                self.emit_op(Op::SetProp);
+                self.emit_u32(atom_idx);
+                // Stack: old_number, new_value → Pop new_value
+                self.emit_op(Op::Pop);
+                // Stack: old_number (the postfix result)
             }
             _ => {
                 // For other targets, just do the increment without store
@@ -1915,16 +2057,14 @@ impl<'src> Parser<'src> {
                 self.advance()?;
                 let bc_start = self.bytecode.len();
                 self.parse_unary_expr()?;
-                self.emit_op(Op::Inc);
-                self.emit_update_store_back(bc_start);
+                self.emit_prefix_update(bc_start, true);
                 Ok(())
             }
             Token::MinusMinus => {
                 self.advance()?;
                 let bc_start = self.bytecode.len();
                 self.parse_unary_expr()?;
-                self.emit_op(Op::Dec);
-                self.emit_update_store_back(bc_start);
+                self.emit_prefix_update(bc_start, false);
                 Ok(())
             }
             _ => self.parse_postfix_expr(),
@@ -2115,6 +2255,7 @@ impl<'src> Parser<'src> {
             Token::LBrace => self.parse_object_literal(),
             Token::New => self.parse_new_expr(),
             Token::Function => self.parse_function_expression(),
+            Token::Class => Err(self.error("class expressions are not supported")),
             _ => Err(ParseError::UnexpectedToken(TokenDisplay::new(
                 self.current.clone(),
             ))),
@@ -2571,15 +2712,9 @@ impl<'src> Parser<'src> {
     fn patch_label(&mut self, label: u32) {
         let current_pos = self.bytecode.len();
 
-        // Find the label's operand position
-        if let Some(pos) = self
-            .label_offsets
-            .iter()
-            .rev()
-            .find_map(|&(id, off)| if id == label { Some(off) } else { None })
-        {
-            let operand_start = pos;
-            if operand_start + 4 <= self.bytecode.len() {
+        // Patch ALL references to this label (there may be multiple forward jumps).
+        for &(id, operand_start) in &self.label_offsets {
+            if id == label && operand_start + 4 <= self.bytecode.len() {
                 let offset = current_pos as i32 - (operand_start as i32 + 4);
                 let bytes = offset.to_le_bytes();
                 self.bytecode[operand_start] = bytes[0];

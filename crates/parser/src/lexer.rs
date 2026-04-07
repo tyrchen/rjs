@@ -299,15 +299,20 @@ impl<'src> Lexer<'src> {
 
         // Fractional part
         if self.pos < self.source.len() && self.source[self.pos] == b'.' {
-            // Check that the next char is a digit (to avoid confusing `1.toString`)
-            if self.pos + 1 < self.source.len() && self.source[self.pos + 1].is_ascii_digit() {
+            let next_after_dot = self.source.get(self.pos + 1).copied();
+            if next_after_dot.is_some_and(|c| c.is_ascii_digit()) {
+                // `1.5` - include dot and fractional digits
                 self.pos += 1;
                 self.col += 1;
                 self.scan_decimal_digits();
-            } else if self.pos + 1 >= self.source.len()
-                || !self.source[self.pos + 1].is_ascii_alphanumeric()
+            } else if next_after_dot.is_some_and(|c| c == b'e' || c == b'E') {
+                // `1.e1` - include dot (no fractional digits), exponent follows
+                self.pos += 1;
+                self.col += 1;
+            } else if next_after_dot.is_none()
+                || !next_after_dot.unwrap_or(0).is_ascii_alphanumeric()
             {
-                // `1.` at end or before non-alphanumeric
+                // `1.` at end or before non-alphanumeric (e.g., whitespace, operator)
                 self.pos += 1;
                 self.col += 1;
             }

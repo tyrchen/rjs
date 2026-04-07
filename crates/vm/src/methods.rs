@@ -69,6 +69,8 @@ pub enum MethodId {
     NumberIsNaN = 90,
     NumberIsFinite = 91,
     NumberIsInteger = 92,
+    // String static methods
+    StringFromCharCode = 100,
 }
 
 /// Create a `JsValue` representing a bound built-in method.
@@ -141,6 +143,7 @@ fn method_id_from_u16(id: u16) -> Option<MethodId> {
         90 => Some(MethodId::NumberIsNaN),
         91 => Some(MethodId::NumberIsFinite),
         92 => Some(MethodId::NumberIsInteger),
+        100 => Some(MethodId::StringFromCharCode),
         _ => None,
     }
 }
@@ -270,6 +273,14 @@ pub fn resolve_number_static(name: &str) -> Option<JsValue> {
         "NEGATIVE_INFINITY" => Some(JsValue::new_float64(f64::NEG_INFINITY)),
         "NaN" => Some(JsValue::new_float64(f64::NAN)),
         "EPSILON" => Some(JsValue::new_float64(f64::EPSILON)),
+        _ => None,
+    }
+}
+
+/// Resolve a property access on the `String` builtin namespace.
+pub fn resolve_string_static(name: &str) -> Option<JsValue> {
+    match name {
+        "fromCharCode" => Some(make_method_value(MethodId::StringFromCharCode)),
         _ => None,
     }
 }

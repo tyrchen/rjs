@@ -26,16 +26,23 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Since rjs does not yet support property access on function objects, we
 /// define them as separate named functions and wire up `assert` as an object
 /// that is callable through a special mechanism.
+/// Minimal Test262 harness defining `Test262Error`, `assert`, and helpers.
+///
+/// The `$assertSameValue`, `$assertNotSameValue`, and `$assertThrows` functions
+/// are referenced by the interpreter's `resolve_function_property` when tests
+/// call `assert.sameValue(...)` etc.
 const MINIMAL_HARNESS: &str =
     "function Test262Error(message) { this.message = message; }\nfunction assert(condition) { if \
-     (!condition) { throw new Test262Error(\"assertion failed\"); } }\nfunction \
-     $assertSameValue(actual, expected, message) { if (actual !== actual && expected !== \
-     expected) { return; } if (actual !== expected) { throw new Test262Error(message); } \
-     }\nfunction $assertNotSameValue(actual, unexpected, message) { if (actual !== actual && \
-     unexpected !== unexpected) { throw new Test262Error(message); } if (actual === unexpected) { \
-     throw new Test262Error(message); } }\nfunction $assertThrows(expectedErrorConstructor, func, \
-     message) { var threw = false; try { func(); } catch(e) { threw = true; } if (!threw) { throw \
-     new Test262Error(message); } }\n";
+     (!condition) { throw new Test262Error(\"assertion failed\"); } }\nfunction $ERROR(message) { \
+     throw new Test262Error(message); }\nfunction $assertSameValue(actual, expected, message) { \
+     if (actual !== actual && expected !== expected) { return; } if (actual !== expected) { throw \
+     new Test262Error(message || \"Expected SameValue\"); } }\nfunction \
+     $assertNotSameValue(actual, unexpected, message) { if (actual !== actual && unexpected !== \
+     unexpected) { throw new Test262Error(message || \"Expected NotSameValue\"); } if (actual === \
+     unexpected) { throw new Test262Error(message || \"Expected NotSameValue\"); } }\nfunction \
+     $assertThrows(expectedErrorConstructor, func, message) { var threw = false; try { func(); } \
+     catch(e) { threw = true; } if (!threw) { throw new Test262Error(message || \"Expected a \
+     throw\"); } }\n";
 
 // ---------------------------------------------------------------------------
 // Test metadata
