@@ -263,6 +263,7 @@ fn dispatch_op(
         Some(Op::JumpIfTrue) => exec_jump_if(state, true)?,
         Some(Op::Call) => exec_call(state, ctx, runtime)?,
         Some(Op::CallNew) => exec_call_new(state, ctx, runtime)?,
+        Some(Op::CallSpread) => exec_call_spread(state, ctx, runtime)?,
         Some(Op::Return) => {
             let val = exec_return(state)?;
             return Ok(DispatchResult::Return(val));
@@ -279,6 +280,8 @@ fn dispatch_op(
         Some(Op::Swap) => exec_swap(state)?,
         Some(Op::NewObject) => exec_new_object(state)?,
         Some(Op::NewArray) => exec_new_array(state)?,
+        Some(Op::ArrayAppend) => exec_array_append(state)?,
+        Some(Op::ArrayAppendSpread) => exec_array_append_spread(state)?,
         Some(Op::DefineProperty) => exec_define_property(state)?,
         Some(Op::PushCatch) => exec_push_catch(state)?,
         Some(Op::PopCatch) => exec_pop_catch(state)?,
@@ -372,12 +375,15 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         71 => Some(Op::CallNew),
         72 => Some(Op::Return),
         73 => Some(Op::Throw),
+        74 => Some(Op::CallSpread),
         80 => Some(Op::Pop),
         81 => Some(Op::Dup),
         82 => Some(Op::Swap),
         90 => Some(Op::NewObject),
         91 => Some(Op::NewArray),
         92 => Some(Op::DefineProperty),
+        94 => Some(Op::ArrayAppend),
+        99 => Some(Op::ArrayAppendSpread),
         93 => Some(Op::MakeClosure),
         95 => Some(Op::ImportMeta),
         96 => Some(Op::DynamicImport),
@@ -3163,6 +3169,105 @@ fn exec_call_new(
     } else {
         // Not a function constructor: throw TypeError
         return Err(JsError::Type("not a constructor".into()));
+    }
+    Ok(())
+}
+
+/// Spread call: stack has `... fn argsArr` (after the last spread/append).
+/// Pops the array, unpacks it as arguments, then calls the function.
+fn exec_call_spread(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let args_arr = stack_pop(&mut state.stack)?;
+    let args = if args_arr.is_object()
+        && let Some(ptr) = args_arr.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        collect_array_elements(obj)
+    } else {
+        Vec::new()
+    };
+
+    let func_val = stack_pop(&mut state.stack)?;
+
+    if let Some(method_id) = extract_method_id(func_val) {
+        let receiver = state.last_prop_receiver;
+        let result = dispatch_method(method_id, receiver, &args, state, ctx, runtime)?;
+        state.stack.push(result);
+        return Ok(());
+    }
+
+    if func_val.tag() == JsTag::FunctionBytecode as i32 {
+        let func_idx = func_val.as_ptr().map_or(0, |p| p as usize);
+        if func_idx >= BUILTIN_FN_MARKER {
+            let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            if builtin_id == BuiltinFn::Eval as usize {
+                let result = call_eval(&args, state.globals, ctx, runtime)?;
+                state.stack.push(result);
+                return Ok(());
+            }
+            let result = call_builtin(builtin_id, &args)?;
+            state.stack.push(result);
+            return Ok(());
+        }
+        let result = call_user_function(func_idx, &args, state, ctx, runtime)?;
+        state.stack.push(result);
+    } else {
+        state.stack.push(JsValue::UNDEFINED);
+    }
+    Ok(())
+}
+
+/// Append a single value to the array on the stack.
+/// Stack: ... arr val -> ... arr
+fn exec_array_append(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let val = stack_pop(&mut state.stack)?;
+    let arr_val = stack_peek(&state.stack)?;
+    if let Some(ptr) = arr_val.as_ptr()
+        && arr_val.is_object()
+    {
+        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        let len = get_array_length(obj);
+        obj.set_property_by_name(len.to_string(), val);
+        obj.set_property_by_name("length".to_owned(), JsValue::new_int(len + 1));
+    }
+    Ok(())
+}
+
+/// Spread iterable contents onto the array on the stack.
+/// Stack: ... arr iter -> ... arr
+fn exec_array_append_spread(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let iter_val = stack_pop(&mut state.stack)?;
+    let arr_val = stack_peek(&state.stack)?;
+    let elements = if iter_val.is_object()
+        && let Some(ptr) = iter_val.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        collect_array_elements(obj)
+    } else if iter_val.is_string()
+        && let Some(s_ptr) = iter_val.as_ptr()
+    {
+        // Spread a string into individual code-unit characters.
+        let js_str: &JsString = unsafe { &*s_ptr.cast::<JsString>() };
+        let s = js_str.to_rust_string();
+        s.chars()
+            .map(|c| methods::make_string_value(&c.to_string()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if let Some(ptr) = arr_val.as_ptr()
+        && arr_val.is_object()
+    {
+        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        let mut len = get_array_length(obj);
+        for v in elements {
+            obj.set_property_by_name(len.to_string(), v);
+            len += 1;
+        }
+        obj.set_property_by_name("length".to_owned(), JsValue::new_int(len));
     }
     Ok(())
 }

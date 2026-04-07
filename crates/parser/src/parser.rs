@@ -34,10 +34,28 @@ enum LhsTarget {
     Unknown,
 }
 
+/// A saved snapshot for re-parsing a default expression inside the function
+/// body scope. We need both the lexer position (just past the first token of
+/// the default) AND that first token itself, since `Lexer::save_pos` only
+/// captures the byte offset, not the already-tokenised lookahead.
+#[derive(Debug, Clone)]
+struct DefaultExprRange {
+    /// Lexer position just past the first token of the default expression.
+    lex_after_first: crate::lexer::LexerPos,
+    /// The first token of the default expression.
+    first_token: Token,
+    /// Whether a newline preceded the first token.
+    had_newline: bool,
+}
+
 /// A function parameter specification.
 #[derive(Debug, Clone)]
 enum ParamSpec {
     Ident(String),
+    /// An identifier parameter with a default expression. The default is
+    /// captured as a lexer-position range so it can be re-parsed inside the
+    /// function-body scope (where it must reference the inner constant pool).
+    IdentDefault(String, DefaultExprRange),
     Pattern(BindingPattern),
 }
 
@@ -196,6 +214,9 @@ pub enum Op {
     Return = 72,
     /// Throw an exception.
     Throw = 73,
+    /// Call a function whose argument list is supplied as a single array on
+    /// the stack (used by spread calls): `CallSpread`. Stack: ... fn argsArr.
+    CallSpread = 74,
     /// Pop the top of the stack.
     Pop = 80,
     /// Duplicate the top of the stack.
@@ -206,6 +227,10 @@ pub enum Op {
     NewObject = 90,
     /// Create an array with N elements: `NewArray <u16 count>`.
     NewArray = 91,
+    /// Append a single element to an array on the stack. Stack: ... arr val -> ... arr.
+    ArrayAppend = 94,
+    /// Spread an iterable (array) onto an array on the stack. Stack: ... arr iter -> ... arr.
+    ArrayAppendSpread = 99,
     /// Define a property on an object (key, value on stack).
     DefineProperty = 92,
     /// Create a closure from a nested function: `MakeClosure <u32 index>`.
@@ -556,7 +581,7 @@ impl<'src> Parser<'src> {
     fn parse_let_const_statement(&mut self) -> Result<(), ParseError> {
         let is_const = self.current == Token::Const;
         self.advance()?; // skip 'let' or 'const'
-        self.parse_var_declarations_inner(is_const)?;
+        self.parse_var_declarations_inner_kind(is_const, false)?;
         self.expect_semicolon()?;
         Ok(())
     }
@@ -572,10 +597,18 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_var_declarations(&mut self) -> Result<(), ParseError> {
-        self.parse_var_declarations_inner(false)
+        self.parse_var_declarations_inner_kind(false, true)
     }
 
     fn parse_var_declarations_inner(&mut self, require_init: bool) -> Result<(), ParseError> {
+        self.parse_var_declarations_inner_kind(require_init, false)
+    }
+
+    fn parse_var_declarations_inner_kind(
+        &mut self,
+        require_init: bool,
+        is_var: bool,
+    ) -> Result<(), ParseError> {
         loop {
             // Destructuring binding: var [a, b] = rhs or var {x, y} = rhs
             if self.check(&Token::LBracket) || self.check(&Token::LBrace) {
@@ -608,19 +641,41 @@ impl<'src> Parser<'src> {
 
             let name = self.expect_identifier()?;
             self.check_strict_binding_name(&name)?;
-            let local_idx = self.declare_local(&name);
+            // At script level (function_depth == 0), `var` declarations bind
+            // to the global object so that nested functions can read and
+            // mutate them via global lookups.
+            // Only `var` declarations at script level become global bindings.
+            // `let` and `const` always allocate a fresh local slot.
+            let use_global = is_var && self.function_depth == 0;
+            let local_idx = if use_global {
+                0
+            } else {
+                self.declare_local(&name)
+            };
 
             if self.eat(&Token::Eq)? {
                 self.parse_assignment_expr()?;
-                self.emit_op(Op::SetLocal);
-                self.emit_u16(local_idx);
+                if use_global {
+                    let atom = self.add_string_constant(&name);
+                    self.emit_op(Op::SetGlobal);
+                    self.emit_u32(atom);
+                } else {
+                    self.emit_op(Op::SetLocal);
+                    self.emit_u16(local_idx);
+                }
                 self.emit_op(Op::Pop);
             } else if require_init {
                 return Err(self.error("missing initializer in const declaration"));
             } else {
                 self.emit_op(Op::LoadUndefined);
-                self.emit_op(Op::SetLocal);
-                self.emit_u16(local_idx);
+                if use_global {
+                    let atom = self.add_string_constant(&name);
+                    self.emit_op(Op::SetGlobal);
+                    self.emit_u32(atom);
+                } else {
+                    self.emit_op(Op::SetLocal);
+                    self.emit_u16(local_idx);
+                }
                 self.emit_op(Op::Pop);
             }
 
@@ -1687,9 +1742,14 @@ impl<'src> Parser<'src> {
         // export function f() { ... }
         if self.check(&Token::Function) {
             let saved_count = self.locals.len();
+            let saved_funcs = self.functions.len();
             self.parse_function_declaration()?;
             if let Some(local) = self.locals.get(saved_count) {
                 self.exports.push((local.name.clone(), local.name.clone()));
+            } else if let Some(func) = self.functions.get(saved_funcs)
+                && !func.name.is_empty()
+            {
+                self.exports.push((func.name.clone(), func.name.clone()));
             }
             return Ok(());
         }
@@ -1697,9 +1757,14 @@ impl<'src> Parser<'src> {
         // export async function f() { ... }
         if self.check(&Token::Async) {
             let saved_count = self.locals.len();
+            let saved_funcs = self.functions.len();
             self.parse_function_declaration()?;
             if let Some(local) = self.locals.get(saved_count) {
                 self.exports.push((local.name.clone(), local.name.clone()));
+            } else if let Some(func) = self.functions.get(saved_funcs)
+                && !func.name.is_empty()
+            {
+                self.exports.push((func.name.clone(), func.name.clone()));
             }
             return Ok(());
         }
@@ -1779,13 +1844,25 @@ impl<'src> Parser<'src> {
         self.functions.push(func);
 
         if !name.is_empty() {
-            let local_idx = self.declare_local(&name);
-            self.emit_op(Op::MakeClosure);
-            #[allow(clippy::cast_possible_truncation)]
-            self.emit_u32(func_idx as u32);
-            self.emit_op(Op::SetLocal);
-            self.emit_u16(local_idx);
-            self.emit_op(Op::Pop);
+            if self.function_depth == 0 {
+                // Top-level function declaration: install on the globals
+                // so that nested functions and methods can find it.
+                let atom = self.add_string_constant(&name);
+                self.emit_op(Op::MakeClosure);
+                #[allow(clippy::cast_possible_truncation)]
+                self.emit_u32(func_idx as u32);
+                self.emit_op(Op::SetGlobal);
+                self.emit_u32(atom);
+                self.emit_op(Op::Pop);
+            } else {
+                let local_idx = self.declare_local(&name);
+                self.emit_op(Op::MakeClosure);
+                #[allow(clippy::cast_possible_truncation)]
+                self.emit_u32(func_idx as u32);
+                self.emit_op(Op::SetLocal);
+                self.emit_u16(local_idx);
+                self.emit_op(Op::Pop);
+            }
         } else {
             self.emit_op(Op::MakeClosure);
             #[allow(clippy::cast_possible_truncation)]
@@ -1923,10 +2000,16 @@ impl<'src> Parser<'src> {
         // Declare parameters as locals in the new scope. For destructuring
         // patterns, allocate an anonymous slot for the argument.
         let mut destructure_ops: Vec<(u16, BindingPattern)> = Vec::new();
+        // (param_local_idx, default_range) for parameters with defaults.
+        let mut default_ops: Vec<(u16, DefaultExprRange)> = Vec::new();
         for param in &params {
             match param {
                 ParamSpec::Ident(name) => {
                     self.declare_local(name);
+                }
+                ParamSpec::IdentDefault(name, range) => {
+                    let slot = self.declare_local(name);
+                    default_ops.push((slot, range.clone()));
                 }
                 ParamSpec::Pattern(pat) => {
                     let slot = self.declare_anonymous_local();
@@ -1957,7 +2040,11 @@ impl<'src> Parser<'src> {
         if self.strict_mode {
             let mut names: Vec<&str> = Vec::new();
             for p in &params {
-                if let ParamSpec::Ident(n) = p {
+                let n_opt = match p {
+                    ParamSpec::Ident(n) | ParamSpec::IdentDefault(n, _) => Some(n),
+                    ParamSpec::Pattern(_) => None,
+                };
+                if let Some(n) = n_opt {
                     if n == "eval" || n == "arguments" {
                         return Err(self.error(&format!(
                             "parameter name '{n}' is not allowed in strict mode"
@@ -1978,6 +2065,49 @@ impl<'src> Parser<'src> {
                     "function name '{name}' is not allowed in strict mode"
                 )));
             }
+        }
+
+        // Emit default-value initializers. For each parameter `p` with
+        // default expression `d`, emit:  if (p === undefined) p = d;
+        // The default expression is re-parsed inside the inner scope so it
+        // emits into the inner constant pool and may reference parameters.
+        if !default_ops.is_empty() {
+            // Save current parser state (positioned at start of body).
+            let saved_lex = self.lexer.save_pos();
+            let saved_current = self.current.clone();
+            let saved_previous = self.previous.clone();
+            let saved_had_newline = self.had_newline;
+
+            for (slot, range) in &default_ops {
+                // GetLocal slot ; LoadUndefined ; StrictEq ; JumpIfFalse skip
+                self.emit_op(Op::GetLocal);
+                self.emit_u16(*slot);
+                self.emit_op(Op::LoadUndefined);
+                self.emit_op(Op::StrictEq);
+                let skip = self.emit_label();
+                self.emit_op(Op::JumpIfFalse);
+                self.emit_jump_placeholder(skip);
+
+                // Re-parse the default expression inside the inner scope.
+                // Restore the lexer to just past the first token, prime
+                // `self.current` with the saved first token, then parse.
+                self.lexer.restore_pos(range.lex_after_first.clone());
+                self.current = range.first_token.clone();
+                self.had_newline = range.had_newline;
+                self.parse_assignment_expr()?;
+
+                // SetLocal slot ; Pop
+                self.emit_op(Op::SetLocal);
+                self.emit_u16(*slot);
+                self.emit_op(Op::Pop);
+                self.patch_label(skip);
+            }
+
+            // Restore parser state to where the body begins.
+            self.lexer.restore_pos(saved_lex);
+            self.current = saved_current;
+            self.previous = saved_previous;
+            self.had_newline = saved_had_newline;
         }
 
         // Emit destructuring code for pattern parameters.
@@ -2038,20 +2168,51 @@ impl<'src> Parser<'src> {
                 if self.check(&Token::LBracket) {
                     let pat = self.parse_array_pattern()?;
                     params.push(ParamSpec::Pattern(pat));
+                    if self.eat(&Token::Eq)? {
+                        let start = self.bytecode.len();
+                        self.parse_assignment_expr()?;
+                        self.bytecode.truncate(start);
+                    }
                 } else if self.check(&Token::LBrace) {
                     let pat = self.parse_object_pattern()?;
                     params.push(ParamSpec::Pattern(pat));
+                    if self.eat(&Token::Eq)? {
+                        let start = self.bytecode.len();
+                        self.parse_assignment_expr()?;
+                        self.bytecode.truncate(start);
+                    }
                 } else {
                     let name = self.expect_identifier()?;
-                    params.push(ParamSpec::Ident(name));
-                }
-
-                // Skip default value if present (not yet supported for bindings).
-                if self.eat(&Token::Eq)? {
-                    let start = self.bytecode.len();
-                    self.parse_assignment_expr()?;
-                    // Discard the default expression bytecode for now.
-                    self.bytecode.truncate(start);
+                    if self.eat(&Token::Eq)? {
+                        // Capture lexer position at the start of the default
+                        // expression. We parse-and-discard here, then store
+                        // the (start, end) range so the default can be
+                        // re-parsed inside the inner function scope.
+                        // After eating `=`, `self.current` holds the first
+                        // token of the default expression, and the lexer is
+                        // positioned just past that token. Capture both so
+                        // we can re-parse the default inside the inner
+                        // function scope.
+                        let first_token = self.current.clone();
+                        let had_newline = self.had_newline;
+                        let lex_after_first = self.lexer.save_pos();
+                        let bc_start = self.bytecode.len();
+                        self.parse_assignment_expr()?;
+                        // Discard the outer-scope bytecode emitted for the
+                        // default; it will be re-emitted inside the inner
+                        // function scope so that constant indices match.
+                        self.bytecode.truncate(bc_start);
+                        params.push(ParamSpec::IdentDefault(
+                            name,
+                            DefaultExprRange {
+                                lex_after_first,
+                                first_token,
+                                had_newline,
+                            },
+                        ));
+                    } else {
+                        params.push(ParamSpec::Ident(name));
+                    }
                 }
 
                 if !self.eat(&Token::Comma)? {
@@ -2606,10 +2767,17 @@ impl<'src> Parser<'src> {
             match &self.current {
                 Token::LParen => {
                     self.advance()?;
-                    let argc = self.parse_arguments()?;
+                    let argc = self.parse_arguments_maybe_spread()?;
                     self.expect(&Token::RParen)?;
-                    self.emit_op(Op::Call);
-                    self.emit_u16(argc);
+                    match argc {
+                        Some(n) => {
+                            self.emit_op(Op::Call);
+                            self.emit_u16(n);
+                        }
+                        None => {
+                            self.emit_op(Op::CallSpread);
+                        }
+                    }
                 }
                 Token::Dot => {
                     self.advance()?;
@@ -2629,10 +2797,17 @@ impl<'src> Parser<'src> {
                     if self.check(&Token::LParen) {
                         // optional call: ?.()
                         self.advance()?;
-                        let argc = self.parse_arguments()?;
+                        let argc = self.parse_arguments_maybe_spread()?;
                         self.expect(&Token::RParen)?;
-                        self.emit_op(Op::Call);
-                        self.emit_u16(argc);
+                        match argc {
+                            Some(n) => {
+                                self.emit_op(Op::Call);
+                                self.emit_u16(n);
+                            }
+                            None => {
+                                self.emit_op(Op::CallSpread);
+                            }
+                        }
                     } else if self.check(&Token::LBracket) {
                         // optional computed access: ?.[expr]
                         self.advance()?;
@@ -2653,22 +2828,66 @@ impl<'src> Parser<'src> {
         Ok(())
     }
 
-    fn parse_arguments(&mut self) -> Result<u16, ParseError> {
+    /// Parse a call argument list. Returns `Ok(Some(argc))` for an ordinary
+    /// call (no spread), or `Ok(None)` if a spread element was encountered, in
+    /// which case the bytecode now leaves a single arguments-array on the
+    /// stack and the caller must emit `Op::CallSpread` instead of `Op::Call`.
+    fn parse_arguments_maybe_spread(&mut self) -> Result<Option<u16>, ParseError> {
+        // First, peek through the arguments to see if any spread is present.
+        // Strategy: parse arguments lazily and switch modes upon seeing `...`.
+        // We start in "normal" mode, accumulating bytecode for individual args.
+        // If we see a spread, we switch to "array build" mode: we wrap the
+        // already-parsed args into a NewArray, then for each subsequent
+        // ordinary arg emit ArrayAppend, and for each spread emit
+        // ArrayAppendSpread.
         let mut count: u16 = 0;
+        let mut spread_mode = false;
         if !self.check(&Token::RParen) {
-            self.parse_assignment_expr()?;
-            count = 1;
-            while self.eat(&Token::Comma)? {
+            loop {
+                if self.check(&Token::DotDotDot) {
+                    self.advance()?;
+                    if !spread_mode {
+                        // Wrap any already-pushed args into an array first.
+                        self.emit_op(Op::NewArray);
+                        self.emit_u16(count);
+                        spread_mode = true;
+                    }
+                    self.parse_assignment_expr()?;
+                    self.emit_op(Op::ArrayAppendSpread);
+                } else {
+                    self.parse_assignment_expr()?;
+                    if spread_mode {
+                        self.emit_op(Op::ArrayAppend);
+                    } else {
+                        count = count
+                            .checked_add(1)
+                            .ok_or_else(|| self.error("too many arguments"))?;
+                    }
+                }
+                if !self.eat(&Token::Comma)? {
+                    break;
+                }
                 if self.check(&Token::RParen) {
                     break; // trailing comma
                 }
-                self.parse_assignment_expr()?;
-                count = count
-                    .checked_add(1)
-                    .ok_or_else(|| self.error("too many arguments"))?;
             }
         }
-        Ok(count)
+        if spread_mode {
+            Ok(None)
+        } else {
+            Ok(Some(count))
+        }
+    }
+
+    fn parse_arguments(&mut self) -> Result<u16, ParseError> {
+        // Backward-compatible variant for `new X(...)`: spread is allowed
+        // but generates a CallSpread-equivalent path that the caller must
+        // adapt to. For now, `new` does not support spread; emit a parse
+        // error if spread is encountered here.
+        match self.parse_arguments_maybe_spread()? {
+            Some(n) => Ok(n),
+            None => Err(self.error("spread arguments are not supported in `new` expressions")),
+        }
     }
 
     fn expect_identifier_or_keyword(&mut self) -> Result<String, ParseError> {
@@ -3031,34 +3250,56 @@ impl<'src> Parser<'src> {
     fn parse_array_literal(&mut self) -> Result<(), ParseError> {
         self.advance()?; // skip [
         let mut count: u16 = 0;
+        let mut spread_mode = false;
 
         if !self.check(&Token::RBracket) {
-            // Handle elision (holes)
-            if self.check(&Token::Comma) {
-                self.emit_op(Op::LoadUndefined);
-            } else {
-                self.parse_assignment_expr()?;
-            }
-            count = 1;
-
-            while self.eat(&Token::Comma)? {
+            loop {
+                // Trailing comma / end
                 if self.check(&Token::RBracket) {
-                    break; // trailing comma
+                    break;
                 }
+                // Elision (hole) before any element
                 if self.check(&Token::Comma) {
-                    self.emit_op(Op::LoadUndefined);
+                    if spread_mode {
+                        self.emit_op(Op::LoadUndefined);
+                        self.emit_op(Op::ArrayAppend);
+                    } else {
+                        self.emit_op(Op::LoadUndefined);
+                        count = count
+                            .checked_add(1)
+                            .ok_or_else(|| self.error("too many array elements"))?;
+                    }
+                } else if self.check(&Token::DotDotDot) {
+                    self.advance()?;
+                    if !spread_mode {
+                        self.emit_op(Op::NewArray);
+                        self.emit_u16(count);
+                        spread_mode = true;
+                    }
+                    self.parse_assignment_expr()?;
+                    self.emit_op(Op::ArrayAppendSpread);
                 } else {
                     self.parse_assignment_expr()?;
+                    if spread_mode {
+                        self.emit_op(Op::ArrayAppend);
+                    } else {
+                        count = count
+                            .checked_add(1)
+                            .ok_or_else(|| self.error("too many array elements"))?;
+                    }
                 }
-                count = count
-                    .checked_add(1)
-                    .ok_or_else(|| self.error("too many array elements"))?;
+
+                if !self.eat(&Token::Comma)? {
+                    break;
+                }
             }
         }
 
         self.expect(&Token::RBracket)?;
-        self.emit_op(Op::NewArray);
-        self.emit_u16(count);
+        if !spread_mode {
+            self.emit_op(Op::NewArray);
+            self.emit_u16(count);
+        }
         Ok(())
     }
 
@@ -3193,9 +3434,22 @@ impl<'src> Parser<'src> {
         self.previous = saved_previous;
         self.had_newline = saved_had_newline;
 
-        // Declare the hoisted vars as locals
-        for name in names {
-            self.declare_local(&name);
+        // At function scope, hoisted vars become locals. At script (top)
+        // scope, they live on the globals object instead, so we initialize
+        // them to undefined immediately so that pre-declaration reads do
+        // not raise a ReferenceError.
+        if self.function_depth == 0 {
+            for name in names {
+                let atom = self.add_string_constant(&name);
+                self.emit_op(Op::LoadUndefined);
+                self.emit_op(Op::SetGlobal);
+                self.emit_u32(atom);
+                self.emit_op(Op::Pop);
+            }
+        } else {
+            for name in names {
+                self.declare_local(&name);
+            }
         }
     }
 
@@ -3706,9 +3960,9 @@ mod tests {
 
     #[test]
     fn test_should_parse_var_declaration() {
+        // Top-level `var` binds to the globals, not a local slot.
         let result = parse_ok("var x = 42;");
-        assert!(result.var_count >= 1);
-        assert!(result.bytecode.contains(&(Op::SetLocal as u8)));
+        assert!(result.bytecode.contains(&(Op::SetGlobal as u8)));
     }
 
     #[test]
@@ -3725,8 +3979,9 @@ mod tests {
 
     #[test]
     fn test_should_parse_multiple_declarations() {
+        // Top-level `var` declarations bind to globals.
         let result = parse_ok("var a = 1, b = 2;");
-        assert!(result.var_count >= 2);
+        assert!(result.bytecode.contains(&(Op::SetGlobal as u8)));
     }
 
     #[test]
