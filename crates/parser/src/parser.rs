@@ -253,6 +253,11 @@ pub enum Op {
     EnterFinally = 103,
     /// Leave a `finally` block.
     LeaveFinally = 104,
+    /// Get an iterator from the value on top of the stack.
+    /// Pops the iterable, pushes a built-in iterator object.
+    GetIterator = 105,
+    /// Pop an iterator and push a result object `{value, done}` from `next()`.
+    IteratorNext = 106,
     /// Halt execution (end of script).
     Halt = 255,
 }
@@ -1170,13 +1175,63 @@ impl<'src> Parser<'src> {
         self.emit_index_loop(keys_slot, loop_idx, true)
     }
 
-    /// Emit for-of body. Iterated value is on the stack; we iterate by index.
+    /// Emit for-of body using the iterator protocol. Iterated value is on the
+    /// stack on entry. Generates: `iter = GetIterator(value); loop { res =
+    /// iter.next(); if res.done break; loop_var = res.value; body; }`.
     fn emit_for_of_body(&mut self, loop_idx: u16) -> Result<(), ParseError> {
-        let arr_slot = self.declare_anonymous_local();
+        // Convert iterable to iterator and store in temp slot.
+        self.emit_op(Op::GetIterator);
+        let iter_slot = self.declare_anonymous_local();
         self.emit_op(Op::SetLocal);
-        self.emit_u16(arr_slot);
+        self.emit_u16(iter_slot);
         self.emit_op(Op::Pop);
-        self.emit_index_loop(arr_slot, loop_idx, false)
+
+        let loop_start = self.bytecode.len();
+        // result = iter.next()
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(iter_slot);
+        self.emit_op(Op::IteratorNext);
+        // Dup so we can read .done
+        self.emit_op(Op::Dup);
+        let done_const = self.add_string_constant("done");
+        self.emit_op(Op::GetProp);
+        self.emit_u32(done_const);
+        let break_label = self.emit_label();
+        self.emit_op(Op::JumpIfTrue);
+        self.emit_jump_placeholder(break_label);
+        // Read .value into loop variable
+        let value_const = self.add_string_constant("value");
+        self.emit_op(Op::GetProp);
+        self.emit_u32(value_const);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(loop_idx);
+        self.emit_op(Op::Pop);
+
+        let continue_label = self.emit_label();
+        self.loop_stack.push(LoopContext {
+            break_label,
+            continue_target: None,
+            continue_label: Some(continue_label),
+            name: self.pending_label.take(),
+        });
+
+        self.parse_non_lexical_statement()?;
+
+        self.loop_stack.pop();
+        self.patch_label(continue_label);
+
+        // Jump back to loop_start
+        self.emit_op(Op::Jump);
+        #[allow(clippy::cast_possible_truncation)]
+        let offset = loop_start as i32 - self.bytecode.len() as i32 - 4;
+        self.emit_i32(offset);
+
+        self.patch_label(break_label);
+        // The result-from-failed-test is still on the stack at the break point;
+        // pop it (since we duped before reading .done, the duplicate was
+        // consumed by JumpIfTrue, leaving the original).
+        self.emit_op(Op::Pop);
+        Ok(())
     }
 
     /// Emit a `for (i = 0; i < source.length; i++) { loop_var = source[i]; body }`.
@@ -2909,9 +2964,14 @@ impl<'src> Parser<'src> {
     }
 
     fn expect_identifier_or_keyword(&mut self) -> Result<String, ParseError> {
-        // Allow keywords as property names
+        // Allow keywords and contextual keywords as property names
         let name = match &self.current {
             Token::Ident(s) => s.clone(),
+            Token::Get => "get".to_owned(),
+            Token::Set => "set".to_owned(),
+            Token::Of => "of".to_owned(),
+            Token::From => "from".to_owned(),
+            Token::As => "as".to_owned(),
             tok if tok.is_keyword() => format!("{tok:?}").to_lowercase(),
             _ => return Err(self.error_expected("identifier")),
         };

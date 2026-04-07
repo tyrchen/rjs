@@ -82,6 +82,26 @@ pub enum MethodId {
     PromiseThen = 120,
     PromiseCatch = 121,
     PromiseFinally = 122,
+    // Iterator
+    IteratorNext = 130,
+    // Map instance methods
+    MapGet = 140,
+    MapSet = 141,
+    MapHas = 142,
+    MapDelete = 143,
+    MapClear = 144,
+    MapKeys = 145,
+    MapValues = 146,
+    MapEntries = 147,
+    MapForEach = 148,
+    // Set instance methods
+    SetAdd = 160,
+    SetHas = 161,
+    SetDelete = 162,
+    SetClear = 163,
+    SetValues = 164,
+    SetEntries = 165,
+    SetForEach = 166,
 }
 
 /// Create a `JsValue` representing a bound built-in method.
@@ -164,6 +184,23 @@ fn method_id_from_u16(id: u16) -> Option<MethodId> {
         120 => Some(MethodId::PromiseThen),
         121 => Some(MethodId::PromiseCatch),
         122 => Some(MethodId::PromiseFinally),
+        130 => Some(MethodId::IteratorNext),
+        140 => Some(MethodId::MapGet),
+        141 => Some(MethodId::MapSet),
+        142 => Some(MethodId::MapHas),
+        143 => Some(MethodId::MapDelete),
+        144 => Some(MethodId::MapClear),
+        145 => Some(MethodId::MapKeys),
+        146 => Some(MethodId::MapValues),
+        147 => Some(MethodId::MapEntries),
+        148 => Some(MethodId::MapForEach),
+        160 => Some(MethodId::SetAdd),
+        161 => Some(MethodId::SetHas),
+        162 => Some(MethodId::SetDelete),
+        163 => Some(MethodId::SetClear),
+        164 => Some(MethodId::SetValues),
+        165 => Some(MethodId::SetEntries),
+        166 => Some(MethodId::SetForEach),
         _ => None,
     }
 }
@@ -227,6 +264,41 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
         && let Some(v) = resolve_promise_instance_method(name)
     {
         return Some(v);
+    }
+
+    // Map instance methods
+    if obj.has_own_property_by_name("$$map_data") {
+        match name {
+            "get" => return Some(make_method_value(MethodId::MapGet)),
+            "set" => return Some(make_method_value(MethodId::MapSet)),
+            "has" => return Some(make_method_value(MethodId::MapHas)),
+            "delete" => return Some(make_method_value(MethodId::MapDelete)),
+            "clear" => return Some(make_method_value(MethodId::MapClear)),
+            "keys" => return Some(make_method_value(MethodId::MapKeys)),
+            "values" => return Some(make_method_value(MethodId::MapValues)),
+            "entries" => return Some(make_method_value(MethodId::MapEntries)),
+            "forEach" => return Some(make_method_value(MethodId::MapForEach)),
+            _ => {}
+        }
+    }
+
+    // Set instance methods
+    if obj.has_own_property_by_name("$$set_data") {
+        match name {
+            "add" => return Some(make_method_value(MethodId::SetAdd)),
+            "has" => return Some(make_method_value(MethodId::SetHas)),
+            "delete" => return Some(make_method_value(MethodId::SetDelete)),
+            "clear" => return Some(make_method_value(MethodId::SetClear)),
+            "values" | "keys" => return Some(make_method_value(MethodId::SetValues)),
+            "entries" => return Some(make_method_value(MethodId::SetEntries)),
+            "forEach" => return Some(make_method_value(MethodId::SetForEach)),
+            _ => {}
+        }
+    }
+
+    // Iterator instance method (detected via `$$iter_kind` marker)
+    if obj.has_own_property_by_name("$$iter_kind") && name == "next" {
+        return Some(make_method_value(MethodId::IteratorNext));
     }
 
     // Common methods on all objects

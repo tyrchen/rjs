@@ -82,6 +82,9 @@ enum BuiltinFn {
     BigInt = 32,
     // Promise constructor / namespace (stubbed; throws at runtime)
     Promise = 33,
+    // Map / Set constructors
+    Map = 34,
+    Set = 35,
 }
 
 /// Stub `Promise` constructor: throws TypeError because Promises are not yet
@@ -324,6 +327,8 @@ fn dispatch_op(
         Some(Op::LeaveWith) => {
             state.with_stack.pop();
         }
+        Some(Op::GetIterator) => exec_get_iterator(state, ctx, runtime)?,
+        Some(Op::IteratorNext) => exec_iterator_next(state, ctx, runtime)?,
         None => {
             return Err(JsError::Internal(format!(
                 "unknown opcode: {op_byte} at pc {}",
@@ -412,6 +417,8 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         102 => Some(Op::GetException),
         103 => Some(Op::EnterFinally),
         104 => Some(Op::LeaveFinally),
+        105 => Some(Op::GetIterator),
+        106 => Some(Op::IteratorNext),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -780,6 +787,8 @@ fn resolve_builtin_global(name: &str) -> Option<JsValue> {
         "Test262Error" => Some(make_builtin_fn_value(BuiltinFn::Test262Error)),
         "Symbol" => Some(make_builtin_fn_value(BuiltinFn::Symbol)),
         "BigInt" => Some(make_builtin_fn_value(BuiltinFn::BigInt)),
+        "Map" => Some(make_builtin_fn_value(BuiltinFn::Map)),
+        "Set" => Some(make_builtin_fn_value(BuiltinFn::Set)),
         _ => None,
     }
 }
@@ -2350,6 +2359,23 @@ fn dispatch_method(
         MethodId::PromiseThen => dispatch_promise_then(receiver, args, state, ctx, runtime),
         MethodId::PromiseCatch => dispatch_promise_catch(receiver, args, state, ctx, runtime),
         MethodId::PromiseFinally => dispatch_promise_finally(receiver, args, state, ctx, runtime),
+        MethodId::IteratorNext => dispatch_iterator_next(receiver),
+        MethodId::MapGet => Ok(dispatch_map_get(receiver, args)),
+        MethodId::MapSet => Ok(dispatch_map_set(receiver, args)),
+        MethodId::MapHas => Ok(dispatch_map_has(receiver, args)),
+        MethodId::MapDelete => Ok(dispatch_map_delete(receiver, args)),
+        MethodId::MapClear => Ok(dispatch_map_clear(receiver)),
+        MethodId::MapKeys => Ok(make_collection_iterator(receiver, ITER_KIND_MAP_KEYS)),
+        MethodId::MapValues => Ok(make_collection_iterator(receiver, ITER_KIND_MAP_VALUES)),
+        MethodId::MapEntries => Ok(make_collection_iterator(receiver, ITER_KIND_MAP_ENTRIES)),
+        MethodId::MapForEach => dispatch_map_foreach(receiver, args, state, ctx, runtime),
+        MethodId::SetAdd => Ok(dispatch_set_add(receiver, args)),
+        MethodId::SetHas => Ok(dispatch_set_has(receiver, args)),
+        MethodId::SetDelete => Ok(dispatch_set_delete(receiver, args)),
+        MethodId::SetClear => Ok(dispatch_set_clear(receiver)),
+        MethodId::SetValues => Ok(make_collection_iterator(receiver, ITER_KIND_SET_VALUES)),
+        MethodId::SetEntries => Ok(make_collection_iterator(receiver, ITER_KIND_SET_ENTRIES)),
+        MethodId::SetForEach => dispatch_set_foreach(receiver, args, state, ctx, runtime),
     }
 }
 
@@ -3267,6 +3293,8 @@ fn new_builtin(id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
         id if id == BuiltinFn::BigInt as usize => {
             Err(JsError::Type("BigInt is not a constructor".into()))
         }
+        id if id == BuiltinFn::Map as usize => Ok(make_empty_map()),
+        id if id == BuiltinFn::Set as usize => Ok(make_empty_set()),
         _ => Err(JsError::Type("not a constructor".into())),
     }
 }
@@ -3496,6 +3524,16 @@ fn exec_call_new(
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             if builtin_id == BuiltinFn::Promise as usize {
                 let result = construct_promise(&args, state, ctx, runtime)?;
+                state.stack.push(result);
+                return Ok(());
+            }
+            if builtin_id == BuiltinFn::Map as usize {
+                let result = construct_map(&args, state, ctx, runtime)?;
+                state.stack.push(result);
+                return Ok(());
+            }
+            if builtin_id == BuiltinFn::Set as usize {
+                let result = construct_set(&args, state, ctx, runtime)?;
                 state.stack.push(result);
                 return Ok(());
             }
@@ -3991,6 +4029,613 @@ fn create_array_from_values(values: &[JsValue]) -> JsValue {
     }
     let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
     JsValue::new_ptr(JsTag::Object, ptr)
+}
+
+// -- Iterator protocol, Map, and Set --
+
+const ITER_KIND_ARRAY: i32 = 0;
+const ITER_KIND_STRING: i32 = 1;
+const ITER_KIND_MAP_KEYS: i32 = 2;
+const ITER_KIND_MAP_VALUES: i32 = 3;
+const ITER_KIND_MAP_ENTRIES: i32 = 4;
+const ITER_KIND_SET_VALUES: i32 = 5;
+const ITER_KIND_SET_ENTRIES: i32 = 6;
+
+/// Build an iterator object wrapping a target value at a given index/kind.
+fn make_iterator_object(kind: i32, target: JsValue) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    obj.set_property_by_name("$$iter_kind".to_owned(), JsValue::new_int(kind));
+    obj.set_property_by_name("$$iter_target".to_owned(), target);
+    obj.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(0));
+    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+    JsValue::new_ptr(JsTag::Object, ptr)
+}
+
+/// Make an iterator-result `{value, done}` object.
+fn make_iter_result(value: JsValue, done: bool) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    obj.set_property_by_name("value".to_owned(), value);
+    obj.set_property_by_name("done".to_owned(), JsValue::new_bool(done));
+    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+    JsValue::new_ptr(JsTag::Object, ptr)
+}
+
+/// Helper: get a mutable JsObject reference from a JsValue.
+fn obj_mut(val: JsValue) -> Option<&'static mut JsObject> {
+    if !val.is_object() {
+        return None;
+    }
+    let ptr = val.as_ptr()?;
+    Some(unsafe { &mut *ptr.cast::<JsObject>() })
+}
+
+/// Helper: get a shared JsObject reference from a JsValue.
+fn obj_ref(val: JsValue) -> Option<&'static JsObject> {
+    if !val.is_object() {
+        return None;
+    }
+    let ptr = val.as_ptr()?;
+    Some(unsafe { &*ptr.cast::<JsObject>() })
+}
+
+fn exec_get_iterator(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let val = stack_pop(&mut state.stack)?;
+    let iter = get_iterator(val, state, ctx, runtime)?;
+    state.stack.push(iter);
+    Ok(())
+}
+
+fn exec_iterator_next(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let iter = stack_pop(&mut state.stack)?;
+    let result = iterator_next(iter, state, ctx, runtime)?;
+    state.stack.push(result);
+    Ok(())
+}
+
+/// Get an iterator from a value.
+fn get_iterator(
+    val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Arrays: built-in array iterator
+    if val.is_object()
+        && let Some(obj) = obj_ref(val)
+    {
+        if obj.class_id() == rjs_core::CLASS_ARRAY {
+            return Ok(make_iterator_object(ITER_KIND_ARRAY, val));
+        }
+        // Map / Set default iteration
+        if obj.has_own_property_by_name("$$map_data") {
+            return Ok(make_iterator_object(ITER_KIND_MAP_ENTRIES, val));
+        }
+        if obj.has_own_property_by_name("$$set_data") {
+            return Ok(make_iterator_object(ITER_KIND_SET_VALUES, val));
+        }
+        // User Symbol.iterator method
+        let key = format!("@@symbol_{SYM_ITERATOR}");
+        if let Some(method) = obj.get_property_by_name(&key) {
+            let result = invoke_callable(method, val, &[], state, ctx, runtime)?;
+            return Ok(result);
+        }
+    }
+    if val.is_string() {
+        return Ok(make_iterator_object(ITER_KIND_STRING, val));
+    }
+    Err(JsError::Type("value is not iterable".into()))
+}
+
+/// Advance an iterator and return the result `{value, done}` object.
+fn iterator_next(
+    iter: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    if let Some(obj) = obj_ref(iter)
+        && let Some(kind_v) = obj.get_own_property_by_name("$$iter_kind")
+        && let Some(kind) = kind_v.as_int()
+    {
+        return Ok(builtin_iter_next(iter, kind));
+    }
+    // Generic: call .next()
+    if let Some(obj) = obj_ref(iter) {
+        let next_fn = obj
+            .get_property_by_name("next")
+            .ok_or_else(|| JsError::Type("iterator has no next method".into()))?;
+        return invoke_callable(next_fn, iter, &[], state, ctx, runtime);
+    }
+    Err(JsError::Type("iterator is not an object".into()))
+}
+
+/// Built-in iterator next: handles arrays, strings, maps, sets.
+fn builtin_iter_next(iter: JsValue, kind: i32) -> JsValue {
+    let obj = match obj_mut(iter) {
+        Some(o) => o,
+        None => return make_iter_result(JsValue::UNDEFINED, true),
+    };
+    let target = obj
+        .get_own_property_by_name("$$iter_target")
+        .unwrap_or(JsValue::UNDEFINED);
+    let index = obj
+        .get_own_property_by_name("$$iter_index")
+        .and_then(|v| v.as_int())
+        .unwrap_or(0);
+    match kind {
+        ITER_KIND_ARRAY => {
+            let target_obj = match obj_ref(target) {
+                Some(o) => o,
+                None => return make_iter_result(JsValue::UNDEFINED, true),
+            };
+            let len = get_array_length(target_obj);
+            if index >= len {
+                return make_iter_result(JsValue::UNDEFINED, true);
+            }
+            let v = target_obj
+                .get_own_property_by_name(&index.to_string())
+                .unwrap_or(JsValue::UNDEFINED);
+            obj.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(index + 1));
+            make_iter_result(v, false)
+        }
+        ITER_KIND_STRING => {
+            let s = if target.is_string() {
+                methods::js_value_to_rust_string(target)
+            } else {
+                String::new()
+            };
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let chars: Vec<char> = s.chars().collect();
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let len = chars.len() as i32;
+            if index >= len {
+                return make_iter_result(JsValue::UNDEFINED, true);
+            }
+            let ch = chars[index as usize].to_string();
+            let v = methods::make_string_value(&ch);
+            obj.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(index + 1));
+            make_iter_result(v, false)
+        }
+        ITER_KIND_MAP_KEYS | ITER_KIND_MAP_VALUES | ITER_KIND_MAP_ENTRIES => {
+            let entries = match obj_ref(target) {
+                Some(o) => o
+                    .get_own_property_by_name("$$map_data")
+                    .unwrap_or(JsValue::UNDEFINED),
+                None => return make_iter_result(JsValue::UNDEFINED, true),
+            };
+            let entries_obj = match obj_ref(entries) {
+                Some(o) => o,
+                None => return make_iter_result(JsValue::UNDEFINED, true),
+            };
+            // entries layout: pairs at indices 2*i, 2*i+1 (key, value), `length` is total slot
+            // count
+            let len = get_array_length(entries_obj);
+            let pair_idx = index;
+            if pair_idx * 2 >= len {
+                return make_iter_result(JsValue::UNDEFINED, true);
+            }
+            let k = entries_obj
+                .get_own_property_by_name(&(pair_idx * 2).to_string())
+                .unwrap_or(JsValue::UNDEFINED);
+            let v = entries_obj
+                .get_own_property_by_name(&(pair_idx * 2 + 1).to_string())
+                .unwrap_or(JsValue::UNDEFINED);
+            obj.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(index + 1));
+            let result_val = match kind {
+                ITER_KIND_MAP_KEYS => k,
+                ITER_KIND_MAP_VALUES => v,
+                _ => create_array_from_values(&[k, v]),
+            };
+            make_iter_result(result_val, false)
+        }
+        ITER_KIND_SET_VALUES | ITER_KIND_SET_ENTRIES => {
+            let entries = match obj_ref(target) {
+                Some(o) => o
+                    .get_own_property_by_name("$$set_data")
+                    .unwrap_or(JsValue::UNDEFINED),
+                None => return make_iter_result(JsValue::UNDEFINED, true),
+            };
+            let entries_obj = match obj_ref(entries) {
+                Some(o) => o,
+                None => return make_iter_result(JsValue::UNDEFINED, true),
+            };
+            let len = get_array_length(entries_obj);
+            if index >= len {
+                return make_iter_result(JsValue::UNDEFINED, true);
+            }
+            let v = entries_obj
+                .get_own_property_by_name(&index.to_string())
+                .unwrap_or(JsValue::UNDEFINED);
+            obj.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(index + 1));
+            let result_val = if kind == ITER_KIND_SET_ENTRIES {
+                create_array_from_values(&[v, v])
+            } else {
+                v
+            };
+            make_iter_result(result_val, false)
+        }
+        _ => make_iter_result(JsValue::UNDEFINED, true),
+    }
+}
+
+fn dispatch_iterator_next(receiver: JsValue) -> Result<JsValue, JsError> {
+    if let Some(obj) = obj_ref(receiver)
+        && let Some(kind_v) = obj.get_own_property_by_name("$$iter_kind")
+        && let Some(kind) = kind_v.as_int()
+    {
+        return Ok(builtin_iter_next(receiver, kind));
+    }
+    Ok(make_iter_result(JsValue::UNDEFINED, true))
+}
+
+fn make_collection_iterator(receiver: JsValue, kind: i32) -> JsValue {
+    make_iterator_object(kind, receiver)
+}
+
+// -- Map --
+
+/// Create an empty map object with internal entries array.
+fn make_empty_map() -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    let entries = create_array_from_values(&[]);
+    obj.set_property_by_name("$$map_data".to_owned(), entries);
+    obj.set_property_by_name("size".to_owned(), JsValue::new_int(0));
+    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+    JsValue::new_ptr(JsTag::Object, ptr)
+}
+
+fn make_empty_set() -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    let entries = create_array_from_values(&[]);
+    obj.set_property_by_name("$$set_data".to_owned(), entries);
+    obj.set_property_by_name("size".to_owned(), JsValue::new_int(0));
+    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+    JsValue::new_ptr(JsTag::Object, ptr)
+}
+
+/// Construct a Map, optionally seeding from an iterable of [key, value] pairs.
+fn construct_map(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let map = make_empty_map();
+    let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if arg0.is_null_or_undefined() {
+        return Ok(map);
+    }
+    let iter = get_iterator(arg0, state, ctx, runtime)?;
+    loop {
+        let result = iterator_next(iter, state, ctx, runtime)?;
+        let result_obj = match obj_ref(result) {
+            Some(o) => o,
+            None => break,
+        };
+        let done = result_obj
+            .get_own_property_by_name("done")
+            .map(is_truthy)
+            .unwrap_or(true);
+        if done {
+            break;
+        }
+        let entry = result_obj
+            .get_own_property_by_name("value")
+            .unwrap_or(JsValue::UNDEFINED);
+        let entry_obj = match obj_ref(entry) {
+            Some(o) => o,
+            None => continue,
+        };
+        let key = entry_obj
+            .get_own_property_by_name("0")
+            .unwrap_or(JsValue::UNDEFINED);
+        let value = entry_obj
+            .get_own_property_by_name("1")
+            .unwrap_or(JsValue::UNDEFINED);
+        dispatch_map_set(map, &[key, value]);
+    }
+    Ok(map)
+}
+
+fn construct_set(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let set = make_empty_set();
+    let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if arg0.is_null_or_undefined() {
+        return Ok(set);
+    }
+    let iter = get_iterator(arg0, state, ctx, runtime)?;
+    loop {
+        let result = iterator_next(iter, state, ctx, runtime)?;
+        let result_obj = match obj_ref(result) {
+            Some(o) => o,
+            None => break,
+        };
+        let done = result_obj
+            .get_own_property_by_name("done")
+            .map(is_truthy)
+            .unwrap_or(true);
+        if done {
+            break;
+        }
+        let value = result_obj
+            .get_own_property_by_name("value")
+            .unwrap_or(JsValue::UNDEFINED);
+        dispatch_set_add(set, &[value]);
+    }
+    Ok(set)
+}
+
+/// SameValueZero comparison: like strict equal but NaN equals NaN.
+fn same_value_zero(a: JsValue, b: JsValue) -> bool {
+    if a.is_number() && b.is_number() {
+        let fa = a.to_f64().unwrap_or(f64::NAN);
+        let fb = b.to_f64().unwrap_or(f64::NAN);
+        if fa.is_nan() && fb.is_nan() {
+            return true;
+        }
+        return fa == fb;
+    }
+    strict_equal(a, b)
+}
+
+fn map_entries(map: JsValue) -> Option<&'static mut JsObject> {
+    let map_obj = obj_ref(map)?;
+    let entries = map_obj.get_own_property_by_name("$$map_data")?;
+    obj_mut(entries)
+}
+
+fn set_entries(set: JsValue) -> Option<&'static mut JsObject> {
+    let set_obj = obj_ref(set)?;
+    let entries = set_obj.get_own_property_by_name("$$set_data")?;
+    obj_mut(entries)
+}
+
+fn map_find_key(entries: &JsObject, key: JsValue) -> Option<i32> {
+    let len = get_array_length(entries);
+    let mut i = 0;
+    while i < len {
+        let k = entries
+            .get_own_property_by_name(&i.to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        if same_value_zero(k, key) {
+            return Some(i);
+        }
+        i += 2;
+    }
+    None
+}
+
+fn dispatch_map_get(receiver: JsValue, args: &[JsValue]) -> JsValue {
+    let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let entries = match map_entries(receiver) {
+        Some(e) => e,
+        None => return JsValue::UNDEFINED,
+    };
+    if let Some(idx) = map_find_key(entries, key) {
+        return entries
+            .get_own_property_by_name(&(idx + 1).to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+    }
+    JsValue::UNDEFINED
+}
+
+fn dispatch_map_set(receiver: JsValue, args: &[JsValue]) -> JsValue {
+    let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let value = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let entries = match map_entries(receiver) {
+        Some(e) => e,
+        None => return receiver,
+    };
+    if let Some(idx) = map_find_key(entries, key) {
+        entries.set_property_by_name((idx + 1).to_string(), value);
+        return receiver;
+    }
+    let len = get_array_length(entries);
+    entries.set_property_by_name(len.to_string(), key);
+    entries.set_property_by_name((len + 1).to_string(), value);
+    entries.set_property_by_name("length".to_owned(), JsValue::new_int(len + 2));
+    if let Some(map_obj) = obj_mut(receiver) {
+        map_obj.set_property_by_name("size".to_owned(), JsValue::new_int((len + 2) / 2));
+    }
+    receiver
+}
+
+fn dispatch_map_has(receiver: JsValue, args: &[JsValue]) -> JsValue {
+    let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let entries = match map_entries(receiver) {
+        Some(e) => e,
+        None => return JsValue::FALSE,
+    };
+    JsValue::new_bool(map_find_key(entries, key).is_some())
+}
+
+fn dispatch_map_delete(receiver: JsValue, args: &[JsValue]) -> JsValue {
+    let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let entries = match map_entries(receiver) {
+        Some(e) => e,
+        None => return JsValue::FALSE,
+    };
+    let Some(idx) = map_find_key(entries, key) else {
+        return JsValue::FALSE;
+    };
+    let len = get_array_length(entries);
+    // Shift remaining entries left by 2.
+    let mut i = idx;
+    while i + 2 < len {
+        let next_k = entries
+            .get_own_property_by_name(&(i + 2).to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        let next_v = entries
+            .get_own_property_by_name(&(i + 3).to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        entries.set_property_by_name(i.to_string(), next_k);
+        entries.set_property_by_name((i + 1).to_string(), next_v);
+        i += 2;
+    }
+    entries.set_property_by_name("length".to_owned(), JsValue::new_int(len - 2));
+    if let Some(map_obj) = obj_mut(receiver) {
+        map_obj.set_property_by_name("size".to_owned(), JsValue::new_int((len - 2) / 2));
+    }
+    JsValue::TRUE
+}
+
+fn dispatch_map_clear(receiver: JsValue) -> JsValue {
+    if let Some(entries) = map_entries(receiver) {
+        entries.set_property_by_name("length".to_owned(), JsValue::new_int(0));
+    }
+    if let Some(map_obj) = obj_mut(receiver) {
+        map_obj.set_property_by_name("size".to_owned(), JsValue::new_int(0));
+    }
+    JsValue::UNDEFINED
+}
+
+fn dispatch_map_foreach(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let entries_val = obj_ref(receiver)
+        .and_then(|o| o.get_own_property_by_name("$$map_data"))
+        .unwrap_or(JsValue::UNDEFINED);
+    let entries = match obj_ref(entries_val) {
+        Some(e) => e,
+        None => return Ok(JsValue::UNDEFINED),
+    };
+    let len = get_array_length(entries);
+    let mut i = 0;
+    while i < len {
+        let k = entries
+            .get_own_property_by_name(&i.to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        let v = entries
+            .get_own_property_by_name(&(i + 1).to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        call_js_function(callback, &[v, k, receiver], state, ctx, runtime)?;
+        i += 2;
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+// -- Set --
+
+fn set_find(entries: &JsObject, value: JsValue) -> Option<i32> {
+    let len = get_array_length(entries);
+    for i in 0..len {
+        let v = entries
+            .get_own_property_by_name(&i.to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        if same_value_zero(v, value) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn dispatch_set_add(receiver: JsValue, args: &[JsValue]) -> JsValue {
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let entries = match set_entries(receiver) {
+        Some(e) => e,
+        None => return receiver,
+    };
+    if set_find(entries, value).is_some() {
+        return receiver;
+    }
+    let len = get_array_length(entries);
+    entries.set_property_by_name(len.to_string(), value);
+    entries.set_property_by_name("length".to_owned(), JsValue::new_int(len + 1));
+    if let Some(set_obj) = obj_mut(receiver) {
+        set_obj.set_property_by_name("size".to_owned(), JsValue::new_int(len + 1));
+    }
+    receiver
+}
+
+fn dispatch_set_has(receiver: JsValue, args: &[JsValue]) -> JsValue {
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let entries = match set_entries(receiver) {
+        Some(e) => e,
+        None => return JsValue::FALSE,
+    };
+    JsValue::new_bool(set_find(entries, value).is_some())
+}
+
+fn dispatch_set_delete(receiver: JsValue, args: &[JsValue]) -> JsValue {
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let entries = match set_entries(receiver) {
+        Some(e) => e,
+        None => return JsValue::FALSE,
+    };
+    let Some(idx) = set_find(entries, value) else {
+        return JsValue::FALSE;
+    };
+    let len = get_array_length(entries);
+    let mut i = idx;
+    while i + 1 < len {
+        let next = entries
+            .get_own_property_by_name(&(i + 1).to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        entries.set_property_by_name(i.to_string(), next);
+        i += 1;
+    }
+    entries.set_property_by_name("length".to_owned(), JsValue::new_int(len - 1));
+    if let Some(set_obj) = obj_mut(receiver) {
+        set_obj.set_property_by_name("size".to_owned(), JsValue::new_int(len - 1));
+    }
+    JsValue::TRUE
+}
+
+fn dispatch_set_clear(receiver: JsValue) -> JsValue {
+    if let Some(entries) = set_entries(receiver) {
+        entries.set_property_by_name("length".to_owned(), JsValue::new_int(0));
+    }
+    if let Some(set_obj) = obj_mut(receiver) {
+        set_obj.set_property_by_name("size".to_owned(), JsValue::new_int(0));
+    }
+    JsValue::UNDEFINED
+}
+
+fn dispatch_set_foreach(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let entries_val = obj_ref(receiver)
+        .and_then(|o| o.get_own_property_by_name("$$set_data"))
+        .unwrap_or(JsValue::UNDEFINED);
+    let entries = match obj_ref(entries_val) {
+        Some(e) => e,
+        None => return Ok(JsValue::UNDEFINED),
+    };
+    let len = get_array_length(entries);
+    for i in 0..len {
+        let v = entries
+            .get_own_property_by_name(&i.to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        call_js_function(callback, &[v, v, receiver], state, ctx, runtime)?;
+    }
+    Ok(JsValue::UNDEFINED)
 }
 
 #[cfg(test)]
