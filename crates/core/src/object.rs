@@ -449,6 +449,9 @@ pub struct JsObject {
     /// Prototype chain link. Points to the prototype object, if any.
     /// Uses a raw pointer because the GC manages object lifetimes.
     proto: Option<*mut JsObject>,
+    /// Raw byte buffer for `ArrayBuffer` / `TypedArray` storage. `None` for
+    /// non-buffer objects.
+    buffer_bytes: Option<Vec<u8>>,
 }
 
 impl JsObject {
@@ -466,6 +469,7 @@ impl JsObject {
             data: ObjectData::None,
             simple_props: HashMap::new(),
             proto: None,
+            buffer_bytes: None,
         }
     }
 
@@ -481,7 +485,27 @@ impl JsObject {
             data,
             simple_props: HashMap::new(),
             proto: None,
+            buffer_bytes: None,
         }
+    }
+
+    /// Get a reference to the underlying byte buffer, if this object is an
+    /// `ArrayBuffer`.
+    #[inline]
+    pub fn buffer_data(&self) -> Option<&[u8]> {
+        self.buffer_bytes.as_deref()
+    }
+
+    /// Get a mutable reference to the underlying byte buffer, if any.
+    #[inline]
+    pub fn buffer_data_mut(&mut self) -> Option<&mut [u8]> {
+        self.buffer_bytes.as_deref_mut()
+    }
+
+    /// Install a byte buffer on this object, marking it as an ArrayBuffer.
+    #[inline]
+    pub fn set_buffer(&mut self, bytes: Vec<u8>) {
+        self.buffer_bytes = Some(bytes);
     }
 
     /// Get the class ID of this object.

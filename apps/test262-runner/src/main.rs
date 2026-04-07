@@ -185,9 +185,6 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "WeakRef",
     "Proxy",
     "Reflect",
-    "ArrayBuffer",
-    "DataView",
-    "TypedArray",
     "SharedArrayBuffer",
     "Atomics",
     "Array.prototype.values",
@@ -567,6 +564,10 @@ fn curated_test_dirs() -> Vec<&'static str> {
         "language/statements/for-in",
         "built-ins/Map",
         "built-ins/Set",
+        "built-ins/ArrayBuffer",
+        "built-ins/DataView",
+        "built-ins/TypedArray",
+        "built-ins/TypedArrayConstructors",
     ]
 }
 

@@ -85,6 +85,83 @@ enum BuiltinFn {
     // Map / Set constructors
     Map = 34,
     Set = 35,
+    // ArrayBuffer / DataView / TypedArray family
+    ArrayBuffer = 40,
+    DataView = 41,
+    Int8Array = 42,
+    Uint8Array = 43,
+    Uint8ClampedArray = 44,
+    Int16Array = 45,
+    Uint16Array = 46,
+    Int32Array = 47,
+    Uint32Array = 48,
+    Float32Array = 49,
+    Float64Array = 50,
+    BigInt64Array = 51,
+    BigUint64Array = 52,
+}
+
+/// TypedArray element kinds. The numeric value is encoded as a property on the
+/// typed array object so element access can dispatch on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum TypedArrayKind {
+    Int8 = 0,
+    Uint8 = 1,
+    Uint8Clamped = 2,
+    Int16 = 3,
+    Uint16 = 4,
+    Int32 = 5,
+    Uint32 = 6,
+    Float32 = 7,
+    Float64 = 8,
+    BigInt64 = 9,
+    BigUint64 = 10,
+}
+
+impl TypedArrayKind {
+    fn element_size(self) -> usize {
+        match self {
+            Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
+            Self::Int16 | Self::Uint16 => 2,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 4,
+            Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
+        }
+    }
+
+    fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Int8),
+            1 => Some(Self::Uint8),
+            2 => Some(Self::Uint8Clamped),
+            3 => Some(Self::Int16),
+            4 => Some(Self::Uint16),
+            5 => Some(Self::Int32),
+            6 => Some(Self::Uint32),
+            7 => Some(Self::Float32),
+            8 => Some(Self::Float64),
+            9 => Some(Self::BigInt64),
+            10 => Some(Self::BigUint64),
+            _ => None,
+        }
+    }
+
+    fn from_builtin(id: usize) -> Option<Self> {
+        match id {
+            id if id == BuiltinFn::Int8Array as usize => Some(Self::Int8),
+            id if id == BuiltinFn::Uint8Array as usize => Some(Self::Uint8),
+            id if id == BuiltinFn::Uint8ClampedArray as usize => Some(Self::Uint8Clamped),
+            id if id == BuiltinFn::Int16Array as usize => Some(Self::Int16),
+            id if id == BuiltinFn::Uint16Array as usize => Some(Self::Uint16),
+            id if id == BuiltinFn::Int32Array as usize => Some(Self::Int32),
+            id if id == BuiltinFn::Uint32Array as usize => Some(Self::Uint32),
+            id if id == BuiltinFn::Float32Array as usize => Some(Self::Float32),
+            id if id == BuiltinFn::Float64Array as usize => Some(Self::Float64),
+            id if id == BuiltinFn::BigInt64Array as usize => Some(Self::BigInt64),
+            id if id == BuiltinFn::BigUint64Array as usize => Some(Self::BigUint64),
+            _ => None,
+        }
+    }
 }
 
 /// Stub `Promise` constructor: throws TypeError because Promises are not yet
@@ -789,6 +866,19 @@ fn resolve_builtin_global(name: &str) -> Option<JsValue> {
         "BigInt" => Some(make_builtin_fn_value(BuiltinFn::BigInt)),
         "Map" => Some(make_builtin_fn_value(BuiltinFn::Map)),
         "Set" => Some(make_builtin_fn_value(BuiltinFn::Set)),
+        "ArrayBuffer" => Some(make_builtin_fn_value(BuiltinFn::ArrayBuffer)),
+        "DataView" => Some(make_builtin_fn_value(BuiltinFn::DataView)),
+        "Int8Array" => Some(make_builtin_fn_value(BuiltinFn::Int8Array)),
+        "Uint8Array" => Some(make_builtin_fn_value(BuiltinFn::Uint8Array)),
+        "Uint8ClampedArray" => Some(make_builtin_fn_value(BuiltinFn::Uint8ClampedArray)),
+        "Int16Array" => Some(make_builtin_fn_value(BuiltinFn::Int16Array)),
+        "Uint16Array" => Some(make_builtin_fn_value(BuiltinFn::Uint16Array)),
+        "Int32Array" => Some(make_builtin_fn_value(BuiltinFn::Int32Array)),
+        "Uint32Array" => Some(make_builtin_fn_value(BuiltinFn::Uint32Array)),
+        "Float32Array" => Some(make_builtin_fn_value(BuiltinFn::Float32Array)),
+        "Float64Array" => Some(make_builtin_fn_value(BuiltinFn::Float64Array)),
+        "BigInt64Array" => Some(make_builtin_fn_value(BuiltinFn::BigInt64Array)),
+        "BigUint64Array" => Some(make_builtin_fn_value(BuiltinFn::BigUint64Array)),
         _ => None,
     }
 }
@@ -919,6 +1009,20 @@ fn is_known_global(name: &str) -> bool {
             | "Reflect"
             | "WeakMap"
             | "WeakSet"
+            | "ArrayBuffer"
+            | "SharedArrayBuffer"
+            | "DataView"
+            | "Int8Array"
+            | "Uint8Array"
+            | "Uint8ClampedArray"
+            | "Int16Array"
+            | "Uint16Array"
+            | "Int32Array"
+            | "Uint32Array"
+            | "Float32Array"
+            | "Float64Array"
+            | "BigInt64Array"
+            | "BigUint64Array"
     )
 }
 
@@ -1110,11 +1214,31 @@ fn exec_get_elem(state: &mut VmState<'_>) -> Result<(), JsError> {
     let obj_val = stack_pop(&mut state.stack)?;
 
     if obj_val.is_object() {
-        let name = js_value_to_property_key(key);
         let obj_ptr = obj_val
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+        // Typed array indexed access
+        if obj.has_own_property_by_name("$$is_typed_array") {
+            let idx_opt = if let Some(i) = key.as_int() {
+                if i >= 0 { Some(i as usize) } else { None }
+            } else if key.is_float64() {
+                let f = to_number(key);
+                if f >= 0.0 && f.fract() == 0.0 {
+                    Some(f as usize)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(i) = idx_opt {
+                let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
+                state.stack.push(v);
+                return Ok(());
+            }
+        }
+        let name = js_value_to_property_key(key);
         if let Some(val) = obj.get_property_by_name(&name) {
             state.stack.push(val);
         } else {
@@ -1132,11 +1256,30 @@ fn exec_set_elem(state: &mut VmState<'_>) -> Result<(), JsError> {
     let obj_val = stack_pop(&mut state.stack)?;
 
     if obj_val.is_object() {
-        let name = js_value_to_property_key(key);
         let obj_ptr = obj_val
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+        if obj.has_own_property_by_name("$$is_typed_array") {
+            let idx_opt = if let Some(i) = key.as_int() {
+                if i >= 0 { Some(i as usize) } else { None }
+            } else if key.is_float64() {
+                let f = to_number(key);
+                if f >= 0.0 && f.fract() == 0.0 {
+                    Some(f as usize)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(i) = idx_opt {
+                write_typed_array_element(obj_val, i, val);
+                state.stack.push(val);
+                return Ok(());
+            }
+        }
+        let name = js_value_to_property_key(key);
         obj.set_property_by_name(name, val);
     }
     state.stack.push(val);
@@ -3295,7 +3438,412 @@ fn new_builtin(id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
         }
         id if id == BuiltinFn::Map as usize => Ok(make_empty_map()),
         id if id == BuiltinFn::Set as usize => Ok(make_empty_set()),
+        id if id == BuiltinFn::ArrayBuffer as usize => construct_array_buffer(args),
+        id if id == BuiltinFn::DataView as usize => construct_data_view(args),
+        id if TypedArrayKind::from_builtin(id).is_some() => {
+            let kind = TypedArrayKind::from_builtin(id)
+                .ok_or_else(|| JsError::Type("invalid typed array kind".into()))?;
+            construct_typed_array(kind, args)
+        }
         _ => Err(JsError::Type("not a constructor".into())),
+    }
+}
+
+/// Build a `JsValue` for a freshly leaked `JsObject`.
+fn leak_object(obj: JsObject) -> JsValue {
+    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+    JsValue::new_ptr(JsTag::Object, ptr)
+}
+
+fn construct_array_buffer(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let length = args
+        .first()
+        .copied()
+        .map(to_number)
+        .map_or(0.0, |v| if v.is_nan() { 0.0 } else { v });
+    if length < 0.0 || length > f64::from(i32::MAX) {
+        return Err(JsError::Range("Invalid ArrayBuffer length".into()));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let len = length as usize;
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    obj.set_buffer(vec![0u8; len]);
+    obj.set_property_by_name("$$is_array_buffer".to_owned(), JsValue::new_bool(true));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    obj.set_property_by_name("byteLength".to_owned(), JsValue::new_int(len as i32));
+    Ok(leak_object(obj))
+}
+
+fn construct_data_view(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let buffer = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let buffer_obj = obj_ref(buffer)
+        .ok_or_else(|| JsError::Type("DataView: first argument must be an ArrayBuffer".into()))?;
+    if !buffer_obj.has_own_property_by_name("$$is_array_buffer") {
+        return Err(JsError::Type(
+            "DataView: argument is not an ArrayBuffer".into(),
+        ));
+    }
+    let byte_length_total = buffer_obj.buffer_data().map_or(0, <[u8]>::len);
+    let byte_offset = args
+        .get(1)
+        .copied()
+        .map(to_number)
+        .map_or(0.0, |v| if v.is_nan() { 0.0 } else { v });
+    if byte_offset < 0.0 {
+        return Err(JsError::Range("DataView byte offset out of range".into()));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let byte_offset = byte_offset as usize;
+    if byte_offset > byte_length_total {
+        return Err(JsError::Range("DataView byte offset out of range".into()));
+    }
+    let byte_length = match args.get(2).copied() {
+        Some(v) if !v.is_undefined() => {
+            let n = to_number(v);
+            if n < 0.0 {
+                return Err(JsError::Range("DataView byte length out of range".into()));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let n = n as usize;
+            if byte_offset + n > byte_length_total {
+                return Err(JsError::Range("DataView byte length out of range".into()));
+            }
+            n
+        }
+        _ => byte_length_total - byte_offset,
+    };
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    obj.set_property_by_name("$$is_data_view".to_owned(), JsValue::new_bool(true));
+    obj.set_property_by_name("buffer".to_owned(), buffer);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    obj.set_property_by_name(
+        "byteOffset".to_owned(),
+        JsValue::new_int(byte_offset as i32),
+    );
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    obj.set_property_by_name(
+        "byteLength".to_owned(),
+        JsValue::new_int(byte_length as i32),
+    );
+    Ok(leak_object(obj))
+}
+
+fn construct_typed_array(kind: TypedArrayKind, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let elem_size = kind.element_size();
+
+    // new TypedArray() or new TypedArray(length)
+    if arg0.is_undefined() || arg0.is_int() || arg0.is_float64() {
+        let length = if arg0.is_undefined() {
+            0.0
+        } else {
+            to_number(arg0)
+        };
+        if length < 0.0 || length > f64::from(i32::MAX) {
+            return Err(JsError::Range("Invalid typed array length".into()));
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let element_count = length as usize;
+        let byte_length = element_count.saturating_mul(elem_size);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let buffer = construct_array_buffer(&[JsValue::new_int(byte_length as i32)])?;
+        return Ok(make_typed_array_view(buffer, 0, element_count, kind));
+    }
+
+    if arg0.is_object() {
+        let inner = obj_ref(arg0).ok_or_else(|| JsError::Type("invalid argument".into()))?;
+        // new TypedArray(buffer [, byteOffset [, length]])
+        if inner.has_own_property_by_name("$$is_array_buffer") {
+            let total = inner.buffer_data().map_or(0, <[u8]>::len);
+            let byte_offset = args
+                .get(1)
+                .copied()
+                .map(to_number)
+                .map_or(0.0, |v| if v.is_nan() { 0.0 } else { v });
+            if byte_offset < 0.0 {
+                return Err(JsError::Range("byteOffset out of range".into()));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let byte_offset = byte_offset as usize;
+            if byte_offset > total || !byte_offset.is_multiple_of(elem_size) {
+                return Err(JsError::Range("byteOffset out of range".into()));
+            }
+            let element_count = match args.get(2).copied() {
+                Some(v) if !v.is_undefined() => {
+                    let n = to_number(v);
+                    if n < 0.0 {
+                        return Err(JsError::Range("length out of range".into()));
+                    }
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let n = n as usize;
+                    if byte_offset + n * elem_size > total {
+                        return Err(JsError::Range("length out of range".into()));
+                    }
+                    n
+                }
+                _ => {
+                    let remaining = total - byte_offset;
+                    if !remaining.is_multiple_of(elem_size) {
+                        return Err(JsError::Range("buffer length not aligned".into()));
+                    }
+                    remaining / elem_size
+                }
+            };
+            return Ok(make_typed_array_view(
+                arg0,
+                byte_offset,
+                element_count,
+                kind,
+            ));
+        }
+        // new TypedArray(arrayLike) - copy from array-like (uses length + indexed props)
+        let length = inner
+            .get_property_by_name("length")
+            .map(to_number)
+            .unwrap_or(0.0);
+        if length < 0.0 || length > f64::from(i32::MAX) {
+            return Err(JsError::Range("Invalid array-like length".into()));
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let element_count = length as usize;
+        let byte_length = element_count.saturating_mul(elem_size);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let buffer = construct_array_buffer(&[JsValue::new_int(byte_length as i32)])?;
+        let view = make_typed_array_view(buffer, 0, element_count, kind);
+        for i in 0..element_count {
+            let v = inner
+                .get_property_by_name(&i.to_string())
+                .unwrap_or(JsValue::UNDEFINED);
+            write_typed_array_element(view, i, v);
+        }
+        return Ok(view);
+    }
+
+    // Fallback: empty
+    let buffer = construct_array_buffer(&[JsValue::new_int(0)])?;
+    Ok(make_typed_array_view(buffer, 0, 0, kind))
+}
+
+fn make_typed_array_view(
+    buffer: JsValue,
+    byte_offset: usize,
+    length: usize,
+    kind: TypedArrayKind,
+) -> JsValue {
+    let elem_size = kind.element_size();
+    let byte_length = length * elem_size;
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    obj.set_property_by_name("$$is_typed_array".to_owned(), JsValue::new_bool(true));
+    obj.set_property_by_name("$$kind".to_owned(), JsValue::new_int(i32::from(kind as u8)));
+    obj.set_property_by_name("$$buffer".to_owned(), buffer);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    obj.set_property_by_name(
+        "$$byte_offset".to_owned(),
+        JsValue::new_int(byte_offset as i32),
+    );
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    obj.set_property_by_name("$$length".to_owned(), JsValue::new_int(length as i32));
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    obj.set_property_by_name("buffer".to_owned(), buffer);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    obj.set_property_by_name(
+        "byteOffset".to_owned(),
+        JsValue::new_int(byte_offset as i32),
+    );
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    obj.set_property_by_name(
+        "byteLength".to_owned(),
+        JsValue::new_int(byte_length as i32),
+    );
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    obj.set_property_by_name("length".to_owned(), JsValue::new_int(length as i32));
+    leak_object(obj)
+}
+
+/// Read an element from a typed array view at the given index.
+fn read_typed_array_element(view: &JsObject, idx: usize) -> Option<JsValue> {
+    let kind_raw = view.get_own_property_by_name("$$kind")?.as_int()?;
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let kind = TypedArrayKind::from_u8(kind_raw as u8)?;
+    let length = view.get_own_property_by_name("$$length")?.as_int()?;
+    if idx >= length as usize {
+        return Some(JsValue::UNDEFINED);
+    }
+    let byte_offset = view.get_own_property_by_name("$$byte_offset")?.as_int()? as usize;
+    let buffer = view.get_own_property_by_name("$$buffer")?;
+    let buf_obj = obj_ref(buffer)?;
+    let bytes = buf_obj.buffer_data()?;
+    let offset = byte_offset + idx * kind.element_size();
+    if offset + kind.element_size() > bytes.len() {
+        return Some(JsValue::UNDEFINED);
+    }
+    Some(read_element(bytes, offset, kind))
+}
+
+fn read_element(bytes: &[u8], o: usize, kind: TypedArrayKind) -> JsValue {
+    match kind {
+        TypedArrayKind::Int8 => JsValue::new_int(i32::from(bytes[o] as i8)),
+        TypedArrayKind::Uint8 | TypedArrayKind::Uint8Clamped => {
+            JsValue::new_int(i32::from(bytes[o]))
+        }
+        TypedArrayKind::Int16 => {
+            let v = i16::from_le_bytes([bytes[o], bytes[o + 1]]);
+            JsValue::new_int(i32::from(v))
+        }
+        TypedArrayKind::Uint16 => {
+            let v = u16::from_le_bytes([bytes[o], bytes[o + 1]]);
+            JsValue::new_int(i32::from(v))
+        }
+        TypedArrayKind::Int32 => {
+            let v = i32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+            JsValue::new_int(v)
+        }
+        TypedArrayKind::Uint32 => {
+            let v = u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+            if v <= i32::MAX as u32 {
+                #[allow(clippy::cast_possible_wrap)]
+                JsValue::new_int(v as i32)
+            } else {
+                JsValue::new_float64(f64::from(v))
+            }
+        }
+        TypedArrayKind::Float32 => {
+            let v = f32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+            JsValue::new_float64(f64::from(v))
+        }
+        TypedArrayKind::Float64 => {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&bytes[o..o + 8]);
+            JsValue::new_float64(f64::from_le_bytes(b))
+        }
+        TypedArrayKind::BigInt64 => {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&bytes[o..o + 8]);
+            make_bigint_value(i128::from(i64::from_le_bytes(b)))
+        }
+        TypedArrayKind::BigUint64 => {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&bytes[o..o + 8]);
+            make_bigint_value(i128::from(u64::from_le_bytes(b)))
+        }
+    }
+}
+
+/// Write an element into a typed array view at the given index.
+fn write_typed_array_element(view_val: JsValue, idx: usize, value: JsValue) {
+    let view = match obj_ref(view_val) {
+        Some(v) => v,
+        None => return,
+    };
+    let kind_raw = match view
+        .get_own_property_by_name("$$kind")
+        .and_then(|v| v.as_int())
+    {
+        Some(v) => v,
+        None => return,
+    };
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let kind = match TypedArrayKind::from_u8(kind_raw as u8) {
+        Some(k) => k,
+        None => return,
+    };
+    let length = view
+        .get_own_property_by_name("$$length")
+        .and_then(|v| v.as_int())
+        .unwrap_or(0) as usize;
+    if idx >= length {
+        return;
+    }
+    let byte_offset = view
+        .get_own_property_by_name("$$byte_offset")
+        .and_then(|v| v.as_int())
+        .unwrap_or(0) as usize;
+    let buffer = match view.get_own_property_by_name("$$buffer") {
+        Some(b) => b,
+        None => return,
+    };
+    let buf = match obj_mut(buffer) {
+        Some(b) => b,
+        None => return,
+    };
+    let bytes = match buf.buffer_data_mut() {
+        Some(b) => b,
+        None => return,
+    };
+    let offset = byte_offset + idx * kind.element_size();
+    if offset + kind.element_size() > bytes.len() {
+        return;
+    }
+    write_element(bytes, offset, kind, value);
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+fn write_element(bytes: &mut [u8], o: usize, kind: TypedArrayKind, value: JsValue) {
+    match kind {
+        TypedArrayKind::Int8 => {
+            let n = to_number(value);
+            let v = if n.is_nan() { 0 } else { n as i64 as i8 };
+            bytes[o] = v as u8;
+        }
+        TypedArrayKind::Uint8 => {
+            let n = to_number(value);
+            let v = if n.is_nan() { 0 } else { n as i64 as u8 };
+            bytes[o] = v;
+        }
+        TypedArrayKind::Uint8Clamped => {
+            let n = to_number(value);
+            let v = if n.is_nan() || n <= 0.0 {
+                0u8
+            } else if n >= 255.0 {
+                255
+            } else {
+                n.round() as u8
+            };
+            bytes[o] = v;
+        }
+        TypedArrayKind::Int16 => {
+            let n = to_number(value);
+            let v = if n.is_nan() { 0i16 } else { n as i64 as i16 };
+            bytes[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        TypedArrayKind::Uint16 => {
+            let n = to_number(value);
+            let v = if n.is_nan() { 0u16 } else { n as i64 as u16 };
+            bytes[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        }
+        TypedArrayKind::Int32 => {
+            let n = to_number(value);
+            let v = if n.is_nan() { 0i32 } else { n as i64 as i32 };
+            bytes[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        TypedArrayKind::Uint32 => {
+            let n = to_number(value);
+            let v = if n.is_nan() { 0u32 } else { n as i64 as u32 };
+            bytes[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        TypedArrayKind::Float32 => {
+            let v = to_number(value) as f32;
+            bytes[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        TypedArrayKind::Float64 => {
+            let v = to_number(value);
+            bytes[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        TypedArrayKind::BigInt64 => {
+            let v = get_bigint_value(value).unwrap_or(0) as i64;
+            bytes[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        TypedArrayKind::BigUint64 => {
+            let v = get_bigint_value(value).unwrap_or(0) as u64;
+            bytes[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        }
     }
 }
 
