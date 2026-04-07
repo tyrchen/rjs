@@ -31,18 +31,53 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// The `$assertSameValue`, `$assertNotSameValue`, and `$assertThrows` functions
 /// are referenced by the interpreter's `resolve_function_property` when tests
 /// call `assert.sameValue(...)` etc.
-const MINIMAL_HARNESS: &str =
-    "function Test262Error(message) { this.message = message; }\nfunction assert(condition) { if \
-     (!condition) { throw new Test262Error(\"assertion failed\"); } }\nfunction $ERROR(message) { \
-     throw new Test262Error(message); }\nfunction $assertSameValue(actual, expected, message) { \
-     if (actual !== actual && expected !== expected) { return; } if (actual !== expected) { throw \
-     new Test262Error(message || \"Expected SameValue\"); } }\nfunction \
-     $assertNotSameValue(actual, unexpected, message) { if (actual !== actual && unexpected !== \
-     unexpected) { throw new Test262Error(message || \"Expected NotSameValue\"); } if (actual === \
-     unexpected) { throw new Test262Error(message || \"Expected NotSameValue\"); } }\nfunction \
-     $assertThrows(expectedErrorConstructor, func, message) { var threw = false; try { func(); } \
-     catch(e) { threw = true; } if (!threw) { throw new Test262Error(message || \"Expected a \
-     throw\"); } }\n";
+const MINIMAL_HARNESS: &str = concat!(
+    "function Test262Error(message) { this.message = message; }\n",
+    "function assert(condition, message) { if (!condition) { throw new Test262Error(message || \
+     \"assertion failed\"); } }\n",
+    "function $ERROR(message) { throw new Test262Error(message); }\n",
+    "function $assertSameValue(actual, expected, message) { if (actual !== actual && expected !== \
+     expected) { return; } if (actual !== expected) { throw new Test262Error(message || \
+     \"Expected SameValue\"); } }\n",
+    "function $assertNotSameValue(actual, unexpected, message) { if (actual !== actual && \
+     unexpected !== unexpected) { throw new Test262Error(message || \"Expected NotSameValue\"); } \
+     if (actual === unexpected) { throw new Test262Error(message || \"Expected NotSameValue\"); } \
+     }\n",
+    "function $assertThrows(expectedErrorConstructor, func, message) { var threw = false; try { \
+     func(); } catch(e) { threw = true; } if (!threw) { throw new Test262Error(message || \
+     \"Expected a throw\"); } }\n",
+    "function verifyProperty(obj, name, desc) {\n",
+    "  var actual = Object.getOwnPropertyDescriptor(obj, name);\n",
+    "  if (actual === undefined) { throw new Test262Error(\"property \" + name + \" not found\"); \
+     }\n",
+    "  if (desc) {\n",
+    "    if ('value' in desc) { if (actual.value !== desc.value) { if (!(actual.value !== \
+     actual.value && desc.value !== desc.value)) { throw new Test262Error(\"value mismatch for \" \
+     + name); } } }\n",
+    "    if ('writable' in desc && actual.writable !== desc.writable) { throw new \
+     Test262Error(\"writable mismatch for \" + name); }\n",
+    "    if ('enumerable' in desc && actual.enumerable !== desc.enumerable) { throw new \
+     Test262Error(\"enumerable mismatch for \" + name); }\n",
+    "    if ('configurable' in desc && actual.configurable !== desc.configurable) { throw new \
+     Test262Error(\"configurable mismatch for \" + name); }\n",
+    "  }\n",
+    "  return true;\n",
+    "}\n",
+    "function verifyEqualTo(obj, name, value) { if (obj[name] !== value) { throw new \
+     Test262Error(\"value mismatch for \" + name); } }\n",
+    "function verifyWritable(obj, name) { var d = Object.getOwnPropertyDescriptor(obj, name); if \
+     (!d || !d.writable) { throw new Test262Error(name + \" not writable\"); } }\n",
+    "function verifyNotWritable(obj, name) { var d = Object.getOwnPropertyDescriptor(obj, name); \
+     if (!d || d.writable) { throw new Test262Error(name + \" is writable\"); } }\n",
+    "function verifyEnumerable(obj, name) { var d = Object.getOwnPropertyDescriptor(obj, name); \
+     if (!d || !d.enumerable) { throw new Test262Error(name + \" not enumerable\"); } }\n",
+    "function verifyNotEnumerable(obj, name) { var d = Object.getOwnPropertyDescriptor(obj, \
+     name); if (!d || d.enumerable) { throw new Test262Error(name + \" is enumerable\"); } }\n",
+    "function verifyConfigurable(obj, name) { var d = Object.getOwnPropertyDescriptor(obj, name); \
+     if (!d || !d.configurable) { throw new Test262Error(name + \" not configurable\"); } }\n",
+    "function verifyNotConfigurable(obj, name) { var d = Object.getOwnPropertyDescriptor(obj, \
+     name); if (!d || d.configurable) { throw new Test262Error(name + \" is configurable\"); } }\n",
+);
 
 // ---------------------------------------------------------------------------
 // Test metadata

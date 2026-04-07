@@ -655,7 +655,23 @@ impl<'src> Parser<'src> {
                 _ => Err(self.error_expected("identifier")),
             }
         } else {
-            Err(self.error_expected("identifier"))
+            // In non-strict mode, contextual keywords `yield`, `await`, and `let`
+            // are valid identifiers (outside of generators / async / module code).
+            match &self.current {
+                Token::Yield => {
+                    self.advance()?;
+                    Ok("yield".to_owned())
+                }
+                Token::Await => {
+                    self.advance()?;
+                    Ok("await".to_owned())
+                }
+                Token::Let => {
+                    self.advance()?;
+                    Ok("let".to_owned())
+                }
+                _ => Err(self.error_expected("identifier")),
+            }
         }
     }
 
