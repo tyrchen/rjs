@@ -227,32 +227,32 @@ fn dispatch_op(
         Some(Op::SetProp) => exec_set_prop(state)?,
         Some(Op::GetElem) => exec_get_elem(state)?,
         Some(Op::SetElem) => exec_set_elem(state)?,
-        Some(Op::Add) => exec_add(state)?,
-        Some(Op::Sub) => exec_sub(state)?,
-        Some(Op::Mul) => exec_mul(state)?,
-        Some(Op::Div) => exec_div(state)?,
-        Some(Op::Mod) => exec_mod(state)?,
-        Some(Op::Pow) => exec_pow(state)?,
-        Some(Op::BitAnd) => exec_bitwise(state, BitwiseOp::And)?,
-        Some(Op::BitOr) => exec_bitwise(state, BitwiseOp::Or)?,
-        Some(Op::BitXor) => exec_bitwise(state, BitwiseOp::Xor)?,
-        Some(Op::Shl) => exec_bitwise(state, BitwiseOp::Shl)?,
-        Some(Op::Shr) => exec_bitwise(state, BitwiseOp::Shr)?,
-        Some(Op::UShr) => exec_bitwise(state, BitwiseOp::UShr)?,
+        Some(Op::Add) => exec_add(state, ctx, runtime)?,
+        Some(Op::Sub) => exec_sub(state, ctx, runtime)?,
+        Some(Op::Mul) => exec_mul(state, ctx, runtime)?,
+        Some(Op::Div) => exec_div(state, ctx, runtime)?,
+        Some(Op::Mod) => exec_mod(state, ctx, runtime)?,
+        Some(Op::Pow) => exec_pow(state, ctx, runtime)?,
+        Some(Op::BitAnd) => exec_bitwise(state, ctx, runtime, BitwiseOp::And)?,
+        Some(Op::BitOr) => exec_bitwise(state, ctx, runtime, BitwiseOp::Or)?,
+        Some(Op::BitXor) => exec_bitwise(state, ctx, runtime, BitwiseOp::Xor)?,
+        Some(Op::Shl) => exec_bitwise(state, ctx, runtime, BitwiseOp::Shl)?,
+        Some(Op::Shr) => exec_bitwise(state, ctx, runtime, BitwiseOp::Shr)?,
+        Some(Op::UShr) => exec_bitwise(state, ctx, runtime, BitwiseOp::UShr)?,
         Some(Op::StrictEq) => exec_strict_eq(state, false)?,
         Some(Op::StrictNe) => exec_strict_eq(state, true)?,
-        Some(Op::Eq) => exec_abstract_eq(state, false)?,
-        Some(Op::Ne) => exec_abstract_eq(state, true)?,
-        Some(Op::Lt) => exec_comparison(state, CmpOp::Lt)?,
-        Some(Op::Le) => exec_comparison(state, CmpOp::Le)?,
-        Some(Op::Gt) => exec_comparison(state, CmpOp::Gt)?,
-        Some(Op::Ge) => exec_comparison(state, CmpOp::Ge)?,
+        Some(Op::Eq) => exec_abstract_eq(state, ctx, runtime, false)?,
+        Some(Op::Ne) => exec_abstract_eq(state, ctx, runtime, true)?,
+        Some(Op::Lt) => exec_comparison(state, ctx, runtime, CmpOp::Lt)?,
+        Some(Op::Le) => exec_comparison(state, ctx, runtime, CmpOp::Le)?,
+        Some(Op::Gt) => exec_comparison(state, ctx, runtime, CmpOp::Gt)?,
+        Some(Op::Ge) => exec_comparison(state, ctx, runtime, CmpOp::Ge)?,
         Some(Op::InstanceOf) => exec_instanceof(state)?,
         Some(Op::In) => exec_in(state)?,
-        Some(Op::Neg) => exec_neg(state)?,
-        Some(Op::Pos) => exec_pos(state)?,
+        Some(Op::Neg) => exec_neg(state, ctx, runtime)?,
+        Some(Op::Pos) => exec_pos(state, ctx, runtime)?,
         Some(Op::Not) => exec_log_not(state)?,
-        Some(Op::BitNot) => exec_bit_not(state)?,
+        Some(Op::BitNot) => exec_bit_not(state, ctx, runtime)?,
         Some(Op::TypeOf) => exec_typeof(state)?,
         Some(Op::Void) => exec_void(state)?,
         Some(Op::Delete) => exec_delete(state)?,
@@ -613,7 +613,13 @@ fn is_truthy(val: JsValue) -> bool {
 }
 
 /// Create a numeric JsValue, preferring Int when the value fits.
+///
+/// Preserves `-0.0` as a float (JavaScript distinguishes `+0` from `-0`).
 fn number_value(n: f64) -> JsValue {
+    // -0.0 must remain a float; `new_int(0)` loses the sign.
+    if n == 0.0 && n.is_sign_negative() {
+        return JsValue::new_float64(-0.0);
+    }
     if n.fract() == 0.0 && n >= f64::from(i32::MIN) && n <= f64::from(i32::MAX) {
         #[allow(clippy::cast_possible_truncation)]
         let i = n as i32;
@@ -1003,7 +1009,11 @@ fn exec_set_elem(state: &mut VmState<'_>) -> Result<(), JsError> {
     Ok(())
 }
 
-fn exec_add(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_add(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let b = stack_pop(&mut state.stack)?;
     let a = stack_pop(&mut state.stack)?;
 
@@ -1021,8 +1031,8 @@ fn exec_add(state: &mut VmState<'_>) -> Result<(), JsError> {
     }
 
     // ToPrimitive for objects before checking types
-    let a = to_primitive(a);
-    let b = to_primitive(b);
+    let a = to_primitive_call(a, state, ctx, runtime)?;
+    let b = to_primitive_call(b, state, ctx, runtime)?;
 
     // If either operand is a string, do string concatenation
     if a.is_string() || b.is_string() {
@@ -1040,18 +1050,123 @@ fn exec_add(state: &mut VmState<'_>) -> Result<(), JsError> {
     Ok(())
 }
 
-/// Convert an object to its primitive value for operators.
-/// Uses `$$primitive_value` for wrapper objects, otherwise returns as-is.
-fn to_primitive(val: JsValue) -> JsValue {
-    if val.is_object()
-        && let Some(prim) = get_primitive_value(val)
-    {
-        return prim;
+/// Full `ToPrimitive` that calls `valueOf`/`toString` on objects.
+///
+/// Follows the ES spec: tries `valueOf` first (for number hint), then
+/// `toString`. Returns the first primitive result. If neither returns a
+/// primitive, returns `NaN` (as a number).
+fn to_primitive_call(
+    val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    if !val.is_object() {
+        return Ok(val);
     }
-    val
+    // Check for $$primitive_value first (wrapper objects)
+    if let Some(prim) = get_primitive_value(val) {
+        return Ok(prim);
+    }
+
+    let obj_ptr = match val.as_ptr() {
+        Some(p) => p,
+        None => return Ok(val),
+    };
+    let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+
+    // Track whether user-defined valueOf/toString were found.
+    let mut value_of_returned_object = false;
+
+    // Try valueOf first
+    if let Some(value_of_fn) = obj.get_property_by_name("valueOf")
+        && value_of_fn.tag() == JsTag::FunctionBytecode as i32
+    {
+        let func_idx = value_of_fn.as_ptr().map_or(0, |p| p as usize);
+        if func_idx < BUILTIN_FN_MARKER && func_idx < state.functions.len() {
+            let result = call_user_function_with_this(func_idx, &[], val, state, ctx, runtime)?;
+            if !result.is_object() {
+                return Ok(result);
+            }
+            value_of_returned_object = true;
+        }
+    }
+
+    // Try toString
+    if let Some(to_string_fn) = obj.get_property_by_name("toString")
+        && to_string_fn.tag() == JsTag::FunctionBytecode as i32
+    {
+        let func_idx = to_string_fn.as_ptr().map_or(0, |p| p as usize);
+        if func_idx < BUILTIN_FN_MARKER && func_idx < state.functions.len() {
+            let result = call_user_function_with_this(func_idx, &[], val, state, ctx, runtime)?;
+            if !result.is_object() {
+                return Ok(result);
+            }
+            // Both valueOf and toString returned objects: TypeError.
+            return Err(JsError::Type(
+                "cannot convert object to primitive value".into(),
+            ));
+        }
+    }
+
+    // If valueOf returned an object but there's no toString, that's also
+    // a TypeError. Otherwise, fall back to the default `[object Object]`.
+    if value_of_returned_object {
+        Err(JsError::Type(
+            "cannot convert object to primitive value".into(),
+        ))
+    } else {
+        Ok(make_string_value("[object Object]"))
+    }
 }
 
-fn exec_sub(state: &mut VmState<'_>) -> Result<(), JsError> {
+/// Call a user-defined function with an explicit `this` value.
+fn call_user_function_with_this(
+    func_idx: usize,
+    args: &[JsValue],
+    this_val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    if func_idx >= state.functions.len() {
+        return Err(JsError::Internal(format!(
+            "function index {func_idx} out of bounds (len {})",
+            state.functions.len()
+        )));
+    }
+    let child_func = &state.functions[func_idx];
+    let mut child_locals = vec![JsValue::UNDEFINED; child_func.var_count as usize];
+    for (i, arg) in args.iter().enumerate() {
+        if i < child_locals.len() {
+            child_locals[i] = *arg;
+        }
+    }
+
+    let mut child_state = VmState {
+        pc: 0,
+        stack: Vec::with_capacity(32),
+        locals: child_locals,
+        bytecode: &child_func.bytecode,
+        constants: &child_func.constants,
+        catch_stack: Vec::new(),
+        last_exception: JsValue::UNDEFINED,
+        last_pop: JsValue::UNDEFINED,
+        functions: &child_func.functions,
+        globals: state.globals,
+        this_val,
+        with_stack: Vec::new(),
+        last_prop_receiver: JsValue::UNDEFINED,
+    };
+
+    run_vm_loop(&mut child_state, ctx, runtime)
+}
+
+fn exec_sub(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let b = stack_pop(&mut state.stack)?;
     let a = stack_pop(&mut state.stack)?;
 
@@ -1062,13 +1177,17 @@ fn exec_sub(state: &mut VmState<'_>) -> Result<(), JsError> {
         return Ok(());
     }
 
-    let fa = to_number(to_primitive(a));
-    let fb = to_number(to_primitive(b));
+    let fa = to_number(to_primitive_call(a, state, ctx, runtime)?);
+    let fb = to_number(to_primitive_call(b, state, ctx, runtime)?);
     state.stack.push(number_value(fa - fb));
     Ok(())
 }
 
-fn exec_mul(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_mul(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let b = stack_pop(&mut state.stack)?;
     let a = stack_pop(&mut state.stack)?;
 
@@ -1079,38 +1198,50 @@ fn exec_mul(state: &mut VmState<'_>) -> Result<(), JsError> {
         return Ok(());
     }
 
-    let fa = to_number(to_primitive(a));
-    let fb = to_number(to_primitive(b));
+    let fa = to_number(to_primitive_call(a, state, ctx, runtime)?);
+    let fb = to_number(to_primitive_call(b, state, ctx, runtime)?);
     state.stack.push(number_value(fa * fb));
     Ok(())
 }
 
-fn exec_div(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_div(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let b = stack_pop(&mut state.stack)?;
     let a = stack_pop(&mut state.stack)?;
 
-    let fa = to_number(to_primitive(a));
-    let fb = to_number(to_primitive(b));
+    let fa = to_number(to_primitive_call(a, state, ctx, runtime)?);
+    let fb = to_number(to_primitive_call(b, state, ctx, runtime)?);
     state.stack.push(number_value(fa / fb));
     Ok(())
 }
 
-fn exec_mod(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_mod(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let b = stack_pop(&mut state.stack)?;
     let a = stack_pop(&mut state.stack)?;
 
-    let fa = to_number(to_primitive(a));
-    let fb = to_number(to_primitive(b));
+    let fa = to_number(to_primitive_call(a, state, ctx, runtime)?);
+    let fb = to_number(to_primitive_call(b, state, ctx, runtime)?);
     state.stack.push(number_value(fa % fb));
     Ok(())
 }
 
-fn exec_pow(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_pow(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let b = stack_pop(&mut state.stack)?;
     let a = stack_pop(&mut state.stack)?;
 
-    let fa = to_number(to_primitive(a));
-    let fb = to_number(to_primitive(b));
+    let fa = to_number(to_primitive_call(a, state, ctx, runtime)?);
+    let fb = to_number(to_primitive_call(b, state, ctx, runtime)?);
     state.stack.push(number_value(fa.powf(fb)));
     Ok(())
 }
@@ -1126,10 +1257,17 @@ enum BitwiseOp {
     UShr,
 }
 
-fn exec_bitwise(state: &mut VmState<'_>, op: BitwiseOp) -> Result<(), JsError> {
+fn exec_bitwise(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+    op: BitwiseOp,
+) -> Result<(), JsError> {
     let b = stack_pop(&mut state.stack)?;
     let a = stack_pop(&mut state.stack)?;
 
+    let a = to_primitive_call(a, state, ctx, runtime)?;
+    let b = to_primitive_call(b, state, ctx, runtime)?;
     let ai = to_int32(a);
     let bi = to_int32(b);
 
@@ -1225,11 +1363,16 @@ fn js_string_equal(a: JsValue, b: JsValue) -> bool {
     a_str == b_str
 }
 
-fn exec_abstract_eq(state: &mut VmState<'_>, negate: bool) -> Result<(), JsError> {
+fn exec_abstract_eq(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+    negate: bool,
+) -> Result<(), JsError> {
     let b = stack_pop(&mut state.stack)?;
     let a = stack_pop(&mut state.stack)?;
 
-    let mut equal = abstract_equal(a, b);
+    let mut equal = abstract_equal_full(a, b, state, ctx, runtime)?;
     if negate {
         equal = !equal;
     }
@@ -1240,66 +1383,68 @@ fn exec_abstract_eq(state: &mut VmState<'_>, negate: bool) -> Result<(), JsError
     Ok(())
 }
 
-/// Abstract equality comparison (==) with type coercion.
-fn abstract_equal(a: JsValue, b: JsValue) -> bool {
-    // Same type: use strict equality
-    if a.tag() == b.tag() {
-        return strict_equal(a, b);
-    }
+/// Abstract equality comparison (==) with type coercion and full
+/// `ToPrimitive` (calls `valueOf`/`toString` on objects).
+fn abstract_equal_full(
+    mut a: JsValue,
+    mut b: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<bool, JsError> {
+    // Use a loop to avoid deep recursion (max 4 iterations per spec).
+    for _ in 0..8 {
+        // Same type: use strict equality
+        if a.tag() == b.tag() {
+            return Ok(strict_equal(a, b));
+        }
 
-    // null == undefined (and vice versa)
-    if (a.is_null() && b.is_undefined()) || (a.is_undefined() && b.is_null()) {
-        return true;
-    }
+        // null == undefined (and vice versa)
+        if (a.is_null() && b.is_undefined()) || (a.is_undefined() && b.is_null()) {
+            return Ok(true);
+        }
 
-    // Number comparisons with type coercion
-    if a.is_number() && b.is_number() {
-        let fa = to_number(a);
-        let fb = to_number(b);
-        return fa == fb;
-    }
+        // Number comparisons with type coercion
+        if a.is_number() && b.is_number() {
+            return Ok(to_number(a) == to_number(b));
+        }
 
-    // Bool coercion: convert bool to number and retry
-    if a.is_bool() {
-        return abstract_equal(JsValue::new_int(i32::from(a.as_bool().unwrap_or(false))), b);
-    }
-    if b.is_bool() {
-        return abstract_equal(a, JsValue::new_int(i32::from(b.as_bool().unwrap_or(false))));
-    }
+        // Bool coercion: convert bool to number and retry
+        if a.is_bool() {
+            a = JsValue::new_int(i32::from(a.as_bool().unwrap_or(false)));
+            continue;
+        }
+        if b.is_bool() {
+            b = JsValue::new_int(i32::from(b.as_bool().unwrap_or(false)));
+            continue;
+        }
 
-    // String vs Number: convert string to number
-    if a.is_number() && b.is_string() {
-        return to_number(a) == to_number(b);
-    }
-    if a.is_string() && b.is_number() {
-        return to_number(a) == to_number(b);
-    }
+        // String vs Number: convert string to number
+        if (a.is_number() && b.is_string()) || (a.is_string() && b.is_number()) {
+            return Ok(to_number(a) == to_number(b));
+        }
 
-    // Number vs non-number coercion
-    if (a.is_number() && b.is_null_or_undefined()) || (b.is_number() && a.is_null_or_undefined()) {
-        return false;
-    }
+        // Number/String vs null/undefined -> false
+        if (a.is_number() || a.is_string()) && b.is_null_or_undefined() {
+            return Ok(false);
+        }
+        if (b.is_number() || b.is_string()) && a.is_null_or_undefined() {
+            return Ok(false);
+        }
 
-    // String == null/undefined -> false
-    if (a.is_string() && b.is_null_or_undefined()) || (b.is_string() && a.is_null_or_undefined()) {
-        return false;
-    }
+        // Object == primitive: ToPrimitive and retry
+        if a.is_object() && !b.is_object() {
+            a = to_primitive_call(a, state, ctx, runtime)?;
+            continue;
+        }
+        if b.is_object() && !a.is_object() {
+            b = to_primitive_call(b, state, ctx, runtime)?;
+            continue;
+        }
 
-    // Object == primitive: ToPrimitive and retry
-    if a.is_object()
-        && !b.is_object()
-        && let Some(prim) = get_primitive_value(a)
-    {
-        return abstract_equal(prim, b);
+        return Ok(false);
     }
-    if b.is_object()
-        && !a.is_object()
-        && let Some(prim) = get_primitive_value(b)
-    {
-        return abstract_equal(a, prim);
-    }
-
-    false
+    Ok(false)
 }
 
 /// Comparison operation variants.
@@ -1311,13 +1456,18 @@ enum CmpOp {
     Ge,
 }
 
-fn exec_comparison(state: &mut VmState<'_>, op: CmpOp) -> Result<(), JsError> {
+fn exec_comparison(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+    op: CmpOp,
+) -> Result<(), JsError> {
     let b = stack_pop(&mut state.stack)?;
     let a = stack_pop(&mut state.stack)?;
 
     // ToPrimitive for objects
-    let a = to_primitive(a);
-    let b = to_primitive(b);
+    let a = to_primitive_call(a, state, ctx, runtime)?;
+    let b = to_primitive_call(b, state, ctx, runtime)?;
 
     // String comparison
     if a.is_string() && b.is_string() {
@@ -1366,6 +1516,16 @@ fn exec_instanceof(state: &mut VmState<'_>) -> Result<(), JsError> {
 
     // Right operand must be callable (a function/constructor).
     if rhs.tag() != JsTag::FunctionBytecode as i32 {
+        return Err(JsError::Type(
+            "right-hand side of 'instanceof' is not callable".into(),
+        ));
+    }
+
+    // Built-in namespaces like `Math` are stored as FunctionBytecode but are
+    // not callable as constructors. Reject them with a TypeError.
+    if let Some(builtin_id) = extract_builtin_id(rhs)
+        && builtin_id == BuiltinFn::Math as usize
+    {
         return Err(JsError::Type(
             "right-hand side of 'instanceof' is not callable".into(),
         ));
@@ -1468,7 +1628,11 @@ fn exec_in(state: &mut VmState<'_>) -> Result<(), JsError> {
     Ok(())
 }
 
-fn exec_neg(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_neg(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let a = stack_pop(&mut state.stack)?;
     if a.is_int() {
         let i = a.as_int().unwrap_or(0);
@@ -1482,16 +1646,22 @@ fn exec_neg(state: &mut VmState<'_>) -> Result<(), JsError> {
             state.stack.push(JsValue::new_float64(-(i as f64)));
         }
     } else {
+        let a = to_primitive_call(a, state, ctx, runtime)?;
         state.stack.push(number_value(-to_number(a)));
     }
     Ok(())
 }
 
-fn exec_pos(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_pos(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let a = stack_pop(&mut state.stack)?;
     if a.is_number() {
         state.stack.push(a);
     } else {
+        let a = to_primitive_call(a, state, ctx, runtime)?;
         state.stack.push(number_value(to_number(a)));
     }
     Ok(())
@@ -1507,8 +1677,13 @@ fn exec_log_not(state: &mut VmState<'_>) -> Result<(), JsError> {
     Ok(())
 }
 
-fn exec_bit_not(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_bit_not(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let a = stack_pop(&mut state.stack)?;
+    let a = to_primitive_call(a, state, ctx, runtime)?;
     let i = to_int32(a);
     state.stack.push(JsValue::new_int(!i));
     Ok(())
@@ -3319,8 +3494,8 @@ mod tests {
 
     #[test]
     fn test_should_eval_return_statement() {
-        // Script-level return (parsed as return from script)
-        let result = eval_ok("return 42;");
+        // Return from within a function
+        let result = eval_ok("function f() { return 42; } f();");
         assert_eq!(result.as_int(), Some(42));
     }
 

@@ -268,7 +268,9 @@ pub fn resolve_number_static(name: &str) -> Option<JsValue> {
         "MAX_SAFE_INTEGER" => Some(JsValue::new_float64(9_007_199_254_740_991.0)),
         "MIN_SAFE_INTEGER" => Some(JsValue::new_float64(-9_007_199_254_740_991.0)),
         "MAX_VALUE" => Some(JsValue::new_float64(f64::MAX)),
-        "MIN_VALUE" => Some(JsValue::new_float64(f64::MIN_POSITIVE)),
+        // JS Number.MIN_VALUE is the smallest positive subnormal (5e-324),
+        // NOT Rust's f64::MIN_POSITIVE which is the smallest normal.
+        "MIN_VALUE" => Some(JsValue::new_float64(5e-324)),
         "POSITIVE_INFINITY" => Some(JsValue::new_float64(f64::INFINITY)),
         "NEGATIVE_INFINITY" => Some(JsValue::new_float64(f64::NEG_INFINITY)),
         "NaN" => Some(JsValue::new_float64(f64::NAN)),

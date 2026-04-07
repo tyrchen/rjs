@@ -272,6 +272,8 @@ pub struct Parser<'src> {
     loop_stack: Vec<LoopContext>,
     /// Pending label name for the next loop/switch statement.
     pending_label: Option<String>,
+    /// Nesting depth of function bodies. 0 = top-level script.
+    function_depth: u32,
 }
 
 impl<'src> Parser<'src> {
@@ -303,6 +305,7 @@ impl<'src> Parser<'src> {
             functions: Vec::new(),
             loop_stack: Vec::new(),
             pending_label: None,
+            function_depth: 0,
         })
     }
 
@@ -326,9 +329,14 @@ impl<'src> Parser<'src> {
             && s == "use strict"
         {
             self.strict_mode = true;
+            self.lexer.strict_mode = true;
             self.advance()?;
             self.eat(&Token::Semicolon)?;
         }
+
+        // Pre-scan for `var` declarations at script level and hoist them
+        // as locals so they can be referenced before their declaration.
+        self.hoist_var_declarations();
 
         while self.current != Token::Eof {
             match &self.current {
@@ -447,7 +455,15 @@ impl<'src> Parser<'src> {
             Token::Throw => self.parse_throw_statement(),
             Token::Try => self.parse_try_statement(),
             Token::Switch => self.parse_switch_statement(),
-            Token::Function => self.parse_function_declaration(),
+            Token::Function => {
+                if !allow_lexical && self.strict_mode {
+                    return Err(self.error(
+                        "in strict mode, function declarations are not allowed in \
+                         single-statement context",
+                    ));
+                }
+                self.parse_function_declaration()
+            }
             Token::Class => Err(self.error("class declarations are not supported")),
             Token::With => self.parse_with_statement(),
             Token::Break => self.parse_break_statement(),
@@ -489,8 +505,9 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_let_const_statement(&mut self) -> Result<(), ParseError> {
+        let is_const = self.current == Token::Const;
         self.advance()?; // skip 'let' or 'const'
-        self.parse_var_declarations()?;
+        self.parse_var_declarations_inner(is_const)?;
         self.expect_semicolon()?;
         Ok(())
     }
@@ -506,6 +523,10 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_var_declarations(&mut self) -> Result<(), ParseError> {
+        self.parse_var_declarations_inner(false)
+    }
+
+    fn parse_var_declarations_inner(&mut self, require_init: bool) -> Result<(), ParseError> {
         loop {
             let name = self.expect_identifier()?;
             self.check_strict_binding_name(&name)?;
@@ -516,6 +537,8 @@ impl<'src> Parser<'src> {
                 self.emit_op(Op::SetLocal);
                 self.emit_u16(local_idx);
                 self.emit_op(Op::Pop);
+            } else if require_init {
+                return Err(self.error("missing initializer in const declaration"));
             } else {
                 self.emit_op(Op::LoadUndefined);
                 self.emit_op(Op::SetLocal);
@@ -533,11 +556,45 @@ impl<'src> Parser<'src> {
     fn expect_identifier(&mut self) -> Result<String, ParseError> {
         if let Token::Ident(ref name) = self.current {
             let name = name.clone();
+            self.check_strict_reserved_word(&name)?;
             self.advance()?;
             Ok(name)
+        } else if self.strict_mode {
+            // In strict mode, `let`, `yield`, and `await` cannot be identifiers.
+            match &self.current {
+                Token::Let => {
+                    self.advance()?;
+                    Err(self.error("'let' is not allowed as an identifier in strict mode"))
+                }
+                Token::Yield => {
+                    self.advance()?;
+                    Err(self.error("'yield' is not allowed as an identifier in strict mode"))
+                }
+                Token::Await => {
+                    self.advance()?;
+                    Err(self.error("'await' is not allowed as an identifier in strict mode"))
+                }
+                _ => Err(self.error_expected("identifier")),
+            }
         } else {
             Err(self.error_expected("identifier"))
         }
+    }
+
+    /// In strict mode, future reserved words cannot be used as identifiers.
+    fn check_strict_reserved_word(&self, name: &str) -> Result<(), ParseError> {
+        if self.strict_mode {
+            match name {
+                "implements" | "interface" | "package" | "private" | "protected" | "public"
+                | "static" | "let" | "yield" | "await" => {
+                    return Err(self.error(&format!(
+                        "'{name}' is not allowed as an identifier in strict mode"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn parse_if_statement(&mut self) -> Result<(), ParseError> {
@@ -821,12 +878,16 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_let_const_statement_no_semi(&mut self) -> Result<(), ParseError> {
+        let is_const = self.current == Token::Const;
         self.advance()?; // skip 'let'/'const'
-        self.parse_var_declarations()?;
+        self.parse_var_declarations_inner(is_const)?;
         Ok(())
     }
 
     fn parse_return_statement(&mut self) -> Result<(), ParseError> {
+        if self.function_depth == 0 {
+            return Err(self.error("'return' statement is not allowed outside a function"));
+        }
         self.advance()?; // skip 'return'
 
         if self.current == Token::Semicolon
@@ -1238,15 +1299,69 @@ impl<'src> Parser<'src> {
 
         // export var/let/const ...
         if self.check(&Token::Var) || self.check(&Token::Let) || self.check(&Token::Const) {
-            let saved_count = self.locals.len();
+            // Collect the names by re-scanning after parsing.
+            let saved_lex = self.lexer.save_pos();
+            let saved_current = self.current.clone();
+            let saved_previous = self.previous.clone();
+            let saved_had_newline = self.had_newline;
+            // `self.current` is Var/Let/Const; `self.lexer` is already past it.
+            // First token to read is the first binding name.
+            let mut export_names: Vec<String> = Vec::new();
+            let mut paren_depth = 0i32;
+            let mut bracket_depth = 0i32;
+            let mut brace_depth = 0i32;
+            let mut expect_name = true;
+            #[allow(clippy::while_let_loop)]
+            loop {
+                let tok = match self.lexer.next_token() {
+                    Ok(t) => t,
+                    Err(_) => break,
+                };
+                match &tok {
+                    Token::LParen => paren_depth += 1,
+                    Token::RParen => paren_depth -= 1,
+                    Token::LBracket => bracket_depth += 1,
+                    Token::RBracket => bracket_depth -= 1,
+                    Token::LBrace => brace_depth += 1,
+                    Token::RBrace => {
+                        if brace_depth == 0 {
+                            break;
+                        }
+                        brace_depth -= 1;
+                    }
+                    Token::Semicolon | Token::Eof
+                        if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 =>
+                    {
+                        break;
+                    }
+                    Token::Comma if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
+                        expect_name = true;
+                    }
+                    Token::Ident(n)
+                        if expect_name
+                            && paren_depth == 0
+                            && bracket_depth == 0
+                            && brace_depth == 0 =>
+                    {
+                        export_names.push(n.clone());
+                        expect_name = false;
+                    }
+                    _ => {}
+                }
+            }
+            // Restore lexer state
+            self.lexer.restore_pos(saved_lex);
+            self.current = saved_current;
+            self.previous = saved_previous;
+            self.had_newline = saved_had_newline;
+
             if self.check(&Token::Var) {
                 self.parse_var_statement()?;
             } else {
                 self.parse_let_const_statement()?;
             }
-            // Record all newly declared locals as exports
-            for local in &self.locals[saved_count..] {
-                self.exports.push((local.name.clone(), local.name.clone()));
+            for name in export_names {
+                self.exports.push((name.clone(), name));
             }
             return Ok(());
         }
@@ -1397,6 +1512,8 @@ impl<'src> Parser<'src> {
         let outer_label_count = self.label_count;
         let outer_label_offsets = std::mem::take(&mut self.label_offsets);
         let outer_functions = std::mem::take(&mut self.functions);
+        let outer_loop_stack = std::mem::take(&mut self.loop_stack);
+        let outer_function_depth = self.function_depth;
 
         self.bytecode = Vec::with_capacity(64);
         self.constants = Vec::new();
@@ -1405,6 +1522,8 @@ impl<'src> Parser<'src> {
         self.label_count = 0;
         self.label_offsets = Vec::new();
         self.functions = Vec::new();
+        self.loop_stack = Vec::new();
+        self.function_depth += 1;
 
         // Declare parameters as locals
         for param in &params {
@@ -1444,6 +1563,8 @@ impl<'src> Parser<'src> {
         self.next_local = outer_next_local;
         self.label_count = outer_label_count;
         self.label_offsets = outer_label_offsets;
+        self.loop_stack = outer_loop_stack;
+        self.function_depth = outer_function_depth;
 
         let func_idx = outer_functions.len();
         self.functions = outer_functions;
@@ -1468,6 +1589,8 @@ impl<'src> Parser<'src> {
         let outer_label_count = self.label_count;
         let outer_label_offsets = std::mem::take(&mut self.label_offsets);
         let outer_functions = std::mem::take(&mut self.functions);
+        let outer_loop_stack = std::mem::take(&mut self.loop_stack);
+        let outer_function_depth = self.function_depth;
 
         self.bytecode = Vec::with_capacity(64);
         self.constants = Vec::new();
@@ -1476,13 +1599,59 @@ impl<'src> Parser<'src> {
         self.label_count = 0;
         self.label_offsets = Vec::new();
         self.functions = Vec::new();
+        self.loop_stack = Vec::new();
+        self.function_depth += 1;
 
         // Declare parameters as locals in the new scope
         for param in &params {
             self.declare_local(param);
         }
 
-        self.parse_block()?;
+        let outer_strict = self.strict_mode;
+
+        // Parse block, checking for "use strict" directive at the start
+        self.expect(&Token::LBrace)?;
+        // Check for "use strict" directive prologue
+        if let Token::String(ref s) = self.current
+            && s == "use strict"
+        {
+            self.strict_mode = true;
+            self.lexer.strict_mode = true;
+            self.advance()?;
+            self.eat(&Token::Semicolon)?;
+        }
+
+        // Pre-scan function body for `var` declarations and hoist them.
+        self.hoist_var_declarations();
+
+        // In strict mode, reject functions with duplicate parameters, or
+        // parameters named `eval`/`arguments`.
+        if self.strict_mode {
+            for (i, p) in params.iter().enumerate() {
+                if p == "eval" || p == "arguments" {
+                    return Err(self.error(&format!(
+                        "parameter name '{p}' is not allowed in strict mode"
+                    )));
+                }
+                if params[..i].iter().any(|other| other == p) {
+                    return Err(self.error(&format!(
+                        "duplicate parameter name '{p}' is not allowed in strict mode"
+                    )));
+                }
+            }
+            // Also reject function expressions/declarations named
+            // `eval`/`arguments` in strict mode.
+            if name == "eval" || name == "arguments" {
+                return Err(self.error(&format!(
+                    "function name '{name}' is not allowed in strict mode"
+                )));
+            }
+        }
+
+        while self.current != Token::RBrace && self.current != Token::Eof {
+            self.parse_statement()?;
+        }
+        self.expect(&Token::RBrace)?;
 
         // Implicit undefined return
         self.emit_op(Op::LoadUndefined);
@@ -1510,6 +1679,10 @@ impl<'src> Parser<'src> {
         self.label_count = outer_label_count;
         self.label_offsets = outer_label_offsets;
         self.functions = outer_functions;
+        self.loop_stack = outer_loop_stack;
+        self.function_depth = outer_function_depth;
+        self.strict_mode = outer_strict;
+        self.lexer.strict_mode = outer_strict;
 
         Ok(func)
     }
@@ -2568,6 +2741,123 @@ impl<'src> Parser<'src> {
 
     // -- Variable resolution --
 
+    /// Pre-scan remaining tokens to find `var X` declarations and hoist them
+    /// as locals. Uses a fresh lexer from the current position.
+    ///
+    /// Scans until EOF at script level, or until balanced `}` at function
+    /// body level (controlled by `stop_on_close_brace`).
+    fn hoist_var_declarations(&mut self) {
+        // Save the current lexer state so we can scan ahead without
+        // affecting the real parser state.
+        let saved_lex = self.lexer.save_pos();
+        let saved_current = self.current.clone();
+        let saved_previous = self.previous.clone();
+        let saved_had_newline = self.had_newline;
+
+        // Scan tokens using a temporary lexer run from the saved position.
+        // We iterate tokens from `self.lexer` and collect var names.
+        let mut names: Vec<String> = Vec::new();
+        // Treat the current token as the first one to consider.
+        let mut cur = self.current.clone();
+        let mut brace_depth = 0i32;
+
+        // Track whether we are inside any nested function/method/class body,
+        // because `var` inside a nested function belongs to that function's
+        // scope, not ours.
+        let mut function_depth: i32 = 0;
+
+        loop {
+            match &cur {
+                Token::Eof => break,
+                Token::LBrace => brace_depth += 1,
+                Token::RBrace => {
+                    brace_depth -= 1;
+                    if brace_depth < 0 {
+                        break;
+                    }
+                }
+                Token::Function => {
+                    // Skip the entire function body; the nested function's
+                    // own hoist pass handles its `var` declarations.
+                    function_depth += 1;
+                }
+                Token::Var if function_depth == 0 => {
+                    // Parse identifier names following `var`
+                    if let Ok(next) = self.lexer.next_token() {
+                        cur = next;
+                        #[allow(clippy::while_let_loop)]
+                        loop {
+                            if let Token::Ident(ref n) = cur {
+                                names.push(n.clone());
+                            } else {
+                                break;
+                            }
+                            // Skip to comma or end
+                            let mut depth = 0i32;
+                            loop {
+                                match self.lexer.next_token() {
+                                    Ok(Token::Comma) if depth == 0 => break,
+                                    Ok(Token::Semicolon) | Ok(Token::Eof) | Err(_) => {
+                                        cur = Token::Semicolon;
+                                        break;
+                                    }
+                                    Ok(Token::LParen) | Ok(Token::LBrace) | Ok(Token::LBracket) => {
+                                        depth += 1;
+                                    }
+                                    Ok(Token::RParen) | Ok(Token::RBrace) | Ok(Token::RBracket) => {
+                                        if depth == 0 {
+                                            cur = Token::Semicolon;
+                                            break;
+                                        }
+                                        depth -= 1;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if cur == Token::Semicolon {
+                                break;
+                            }
+                            // Read next identifier after comma
+                            match self.lexer.next_token() {
+                                Ok(n) => cur = n,
+                                Err(_) => break,
+                            }
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+
+            match self.lexer.next_token() {
+                Ok(n) => {
+                    // Track closing braces for function bodies
+                    if function_depth > 0 && matches!(n, Token::RBrace) && brace_depth > 0 {
+                        // This closes a nested scope; decrement function_depth
+                        // only when brace_depth returns to the level where
+                        // the function started. Simplified: decrement when
+                        // we hit RBrace inside a function.
+                        function_depth -= 1;
+                    }
+                    cur = n;
+                }
+                Err(_) => break,
+            }
+        }
+
+        // Restore lexer state
+        self.lexer.restore_pos(saved_lex);
+        self.current = saved_current;
+        self.previous = saved_previous;
+        self.had_newline = saved_had_newline;
+
+        // Declare the hoisted vars as locals
+        for name in names {
+            self.declare_local(&name);
+        }
+    }
+
     fn declare_local(&mut self, name: &str) -> u16 {
         // Check if already declared
         for local in &self.locals {
@@ -2876,15 +3166,27 @@ mod tests {
 
     #[test]
     fn test_should_parse_return() {
-        let result = parse_ok("return 42;");
-        assert!(result.bytecode.contains(&(Op::Return as u8)));
+        let result = parse_ok("function f() { return 42; }");
+        assert!(!result.functions.is_empty());
+        assert!(result.functions[0].bytecode.contains(&(Op::Return as u8)));
     }
 
     #[test]
     fn test_should_parse_return_empty() {
-        let result = parse_ok("return;");
-        assert!(result.bytecode.contains(&(Op::LoadUndefined as u8)));
-        assert!(result.bytecode.contains(&(Op::Return as u8)));
+        let result = parse_ok("function f() { return; }");
+        assert!(!result.functions.is_empty());
+        assert!(
+            result.functions[0]
+                .bytecode
+                .contains(&(Op::LoadUndefined as u8))
+        );
+        assert!(result.functions[0].bytecode.contains(&(Op::Return as u8)));
+    }
+
+    #[test]
+    fn test_should_reject_toplevel_return() {
+        let mut parser = Parser::new(b"return 42;").unwrap();
+        assert!(parser.parse_script().is_err());
     }
 
     #[test]
@@ -2989,9 +3291,10 @@ mod tests {
 
     #[test]
     fn test_should_parse_asi() {
-        // ASI after return
-        let result = parse_ok("return\n42");
-        assert!(result.bytecode.contains(&(Op::Return as u8)));
+        // ASI after return (must be inside a function)
+        let result = parse_ok("function f() { return\n42 }");
+        assert!(!result.functions.is_empty());
+        assert!(result.functions[0].bytecode.contains(&(Op::Return as u8)));
     }
 
     #[test]

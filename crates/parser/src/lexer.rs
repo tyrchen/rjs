@@ -40,6 +40,8 @@ pub struct Lexer<'src> {
     line: u32,
     col: u32,
     had_newline: bool,
+    /// Whether the lexer is operating in strict mode (affects octal escapes, etc.).
+    pub strict_mode: bool,
 }
 
 impl<'src> Lexer<'src> {
@@ -51,6 +53,7 @@ impl<'src> Lexer<'src> {
             line: 1,
             col: 1,
             had_newline: false,
+            strict_mode: false,
         }
     }
 
@@ -322,6 +325,15 @@ impl<'src> Lexer<'src> {
         if self.pos < self.source.len()
             && (self.source[self.pos] == b'e' || self.source[self.pos] == b'E')
         {
+            // Numeric separator before exponent indicator is invalid.
+            if self.pos > start && self.source[self.pos - 1] == b'_' {
+                return Err(LexError::Syntax {
+                    line: self.line,
+                    col: start_col,
+                    message: "numeric separator cannot appear adjacent to exponent indicator"
+                        .into(),
+                });
+            }
             self.pos += 1;
             self.col += 1;
             if self.pos < self.source.len()
@@ -461,14 +473,26 @@ impl<'src> Lexer<'src> {
     /// If any digit 8 or 9 appears, this is a "non-octal decimal integer" which
     /// is also a legacy extension forbidden in strict mode.
     fn scan_legacy_octal(&mut self, start: usize) -> Result<Token, LexError> {
-        // Consume all digits (0-9), underscores too
+        let start_col = self.col;
+        // Consume all digits (0-9); numeric separators are NOT allowed in
+        // legacy octal literals.
         self.pos += 1; // skip leading '0'
         self.col += 1;
         let mut has_non_octal = false;
         while self.pos < self.source.len() {
             let ch = self.source[self.pos];
             match ch {
-                b'0'..=b'7' | b'_' => {
+                b'_' => {
+                    // Numeric separators in legacy octal-like literals are a
+                    // SyntaxError per spec.
+                    return Err(LexError::Syntax {
+                        line: self.line,
+                        col: start_col,
+                        message: "numeric separators are not allowed in legacy octal literals"
+                            .into(),
+                    });
+                }
+                b'0'..=b'7' => {
                     self.pos += 1;
                     self.col += 1;
                 }
@@ -666,7 +690,75 @@ impl<'src> Lexer<'src> {
             b'\\' => Ok("\\".into()),
             b'\'' => Ok("'".into()),
             b'"' => Ok("\"".into()),
-            b'0' => Ok("\0".into()),
+            b'0' => {
+                // \0 is a null escape, but \0N where N is a digit is a legacy
+                // octal escape.
+                if self.pos < self.source.len() && self.source[self.pos].is_ascii_digit() {
+                    if self.strict_mode {
+                        return Err(LexError::Syntax {
+                            line: self.line,
+                            col: self.col,
+                            message: "octal escape sequences are not allowed in strict mode".into(),
+                        });
+                    }
+                    // Legacy octal: parse remaining digits
+                    let mut val: u32 = 0;
+                    while self.pos < self.source.len()
+                        && self.source[self.pos] >= b'0'
+                        && self.source[self.pos] <= b'7'
+                    {
+                        val = val * 8 + u32::from(self.source[self.pos] - b'0');
+                        self.pos += 1;
+                        self.col += 1;
+                    }
+                    let mut s = String::new();
+                    s.push(char::from_u32(val).unwrap_or('\u{FFFD}'));
+                    Ok(s)
+                } else {
+                    Ok("\0".into())
+                }
+            }
+            b'1'..=b'7' => {
+                // Legacy octal escape sequences
+                if self.strict_mode {
+                    return Err(LexError::Syntax {
+                        line: self.line,
+                        col: self.col,
+                        message: "octal escape sequences are not allowed in strict mode".into(),
+                    });
+                }
+                let mut val = u32::from(ch - b'0');
+                // Consume up to 2 more octal digits
+                for _ in 0..2 {
+                    if self.pos < self.source.len()
+                        && self.source[self.pos] >= b'0'
+                        && self.source[self.pos] <= b'7'
+                    {
+                        val = val * 8 + u32::from(self.source[self.pos] - b'0');
+                        self.pos += 1;
+                        self.col += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let mut s = String::new();
+                s.push(char::from_u32(val).unwrap_or('\u{FFFD}'));
+                Ok(s)
+            }
+            b'8' | b'9' => {
+                // Non-octal decimal escapes: forbidden in strict mode
+                if self.strict_mode {
+                    return Err(LexError::Syntax {
+                        line: self.line,
+                        col: self.col,
+                        message: "\\8 and \\9 escape sequences are not allowed in strict mode"
+                            .into(),
+                    });
+                }
+                let mut s = String::new();
+                s.push(ch as char);
+                Ok(s)
+            }
             b'b' => Ok("\u{0008}".into()),
             b'f' => Ok("\u{000C}".into()),
             b'v' => Ok("\u{000B}".into()),
@@ -692,6 +784,29 @@ impl<'src> Lexer<'src> {
                     self.pos += 1;
                 }
                 Ok(String::new())
+            }
+            // Line separator (U+2028) and paragraph separator (U+2029) line
+            // continuations are encoded as 3-byte UTF-8 sequences.
+            0xE2 if self.pos + 1 < self.source.len()
+                && self.source[self.pos] == 0x80
+                && (self.source[self.pos + 1] == 0xA8 || self.source[self.pos + 1] == 0xA9) =>
+            {
+                self.pos += 2;
+                self.line += 1;
+                self.col = 1;
+                Ok(String::new())
+            }
+            other if other >= 0x80 => {
+                // Multi-byte UTF-8 character after `\`: back up one byte and
+                // decode the full character.
+                self.pos -= 1;
+                self.col -= 1;
+                let (c, len) = decode_utf8_char(self.source, self.pos);
+                self.pos += len;
+                self.col += 1;
+                let mut s = String::new();
+                s.push(c);
+                Ok(s)
             }
             other => {
                 let mut s = String::new();
@@ -914,7 +1029,24 @@ impl<'src> Lexer<'src> {
         if !has_escape && let Some(kw) = lookup_keyword(&decoded) {
             return Ok(kw);
         }
-        // Identifiers with unicode escapes are never keywords (per spec)
+        // Literal keywords (`true`, `false`, `null`) spelled with unicode
+        // escapes are SyntaxErrors per spec. Other reserved words with escapes
+        // are valid as property names but not as statement-level identifiers;
+        // the parser handles those cases.
+        if has_escape {
+            match decoded.as_str() {
+                "true" | "false" | "null" => {
+                    return Err(LexError::Syntax {
+                        line: self.line,
+                        col: self.col,
+                        message: format!(
+                            "keyword '{decoded}' cannot contain unicode escape sequences"
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
         Ok(Token::Ident(decoded))
     }
 
