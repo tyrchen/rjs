@@ -137,11 +137,7 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "class-static-methods-private",
     "computed-property-names",
     "default-parameters",
-    "destructuring-assignment",
-    "destructuring-binding",
     "dynamic-import",
-    "for-of",
-    "for-in",
     "generators",
     "import.meta",
     "new.target",
@@ -311,17 +307,6 @@ fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
     if source.contains("__proto__") {
         return Some("uses __proto__".into());
     }
-    // for-in, for-of
-    if source.contains("for (") || source.contains("for(") {
-        // Allow standard for-loops but skip for-in/for-of.
-        let lowered = source.to_ascii_lowercase();
-        if lowered.contains(" in ") && source.contains("for") && has_for_in(source) {
-            return Some("uses for-in".into());
-        }
-        if lowered.contains(" of ") && source.contains("for") {
-            return Some("uses for-of".into());
-        }
-    }
     // Regex literals.
     if source.contains("RegExp") {
         return Some("uses RegExp".into());
@@ -341,42 +326,6 @@ fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
     }
 
     None
-}
-
-/// Rough heuristic: does the source contain a `for (...in...)` pattern?
-fn has_for_in(source: &str) -> bool {
-    // Look for `for` followed by `(` ... `in` ... `)`.
-    let bytes = source.as_bytes();
-    let mut i = 0;
-    while i + 3 < bytes.len() {
-        if &bytes[i..i + 3] == b"for" {
-            // Find the opening paren.
-            let mut j = i + 3;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'(' {
-                // Scan until matching ')'.
-                let mut depth = 1;
-                let mut k = j + 1;
-                while k < bytes.len() && depth > 0 {
-                    if bytes[k] == b'(' {
-                        depth += 1;
-                    } else if bytes[k] == b')' {
-                        depth -= 1;
-                    }
-                    k += 1;
-                }
-                let header = &source[j + 1..k.saturating_sub(1)];
-                // Check for ` in ` (with spaces) to avoid matching `indexOf` etc.
-                if header.contains(" in ") {
-                    return true;
-                }
-            }
-        }
-        i += 1;
-    }
-    false
 }
 
 /// Run a single Test262 test file and return the result.
