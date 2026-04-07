@@ -71,6 +71,17 @@ pub enum MethodId {
     NumberIsInteger = 92,
     // String static methods
     StringFromCharCode = 100,
+    // Promise static methods
+    PromiseResolve = 110,
+    PromiseReject = 111,
+    PromiseAll = 112,
+    PromiseRace = 113,
+    PromiseAllSettled = 114,
+    PromiseAny = 115,
+    // Promise instance methods
+    PromiseThen = 120,
+    PromiseCatch = 121,
+    PromiseFinally = 122,
 }
 
 /// Create a `JsValue` representing a bound built-in method.
@@ -144,6 +155,15 @@ fn method_id_from_u16(id: u16) -> Option<MethodId> {
         91 => Some(MethodId::NumberIsFinite),
         92 => Some(MethodId::NumberIsInteger),
         100 => Some(MethodId::StringFromCharCode),
+        110 => Some(MethodId::PromiseResolve),
+        111 => Some(MethodId::PromiseReject),
+        112 => Some(MethodId::PromiseAll),
+        113 => Some(MethodId::PromiseRace),
+        114 => Some(MethodId::PromiseAllSettled),
+        115 => Some(MethodId::PromiseAny),
+        120 => Some(MethodId::PromiseThen),
+        121 => Some(MethodId::PromiseCatch),
+        122 => Some(MethodId::PromiseFinally),
         _ => None,
     }
 }
@@ -202,11 +222,41 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
         }
     }
 
+    // Promise instance methods (detected via the `$$promise_state` marker)
+    if obj.has_own_property_by_name("$$promise_state")
+        && let Some(v) = resolve_promise_instance_method(name)
+    {
+        return Some(v);
+    }
+
     // Common methods on all objects
     match name {
         "toString" => Some(make_method_value(MethodId::ToString)),
         "valueOf" => Some(make_method_value(MethodId::ValueOf)),
         "hasOwnProperty" => Some(make_method_value(MethodId::HasOwnProperty)),
+        _ => None,
+    }
+}
+
+/// Resolve a property access on the `Promise` builtin namespace.
+pub fn resolve_promise_static(name: &str) -> Option<JsValue> {
+    match name {
+        "resolve" => Some(make_method_value(MethodId::PromiseResolve)),
+        "reject" => Some(make_method_value(MethodId::PromiseReject)),
+        "all" => Some(make_method_value(MethodId::PromiseAll)),
+        "race" => Some(make_method_value(MethodId::PromiseRace)),
+        "allSettled" => Some(make_method_value(MethodId::PromiseAllSettled)),
+        "any" => Some(make_method_value(MethodId::PromiseAny)),
+        _ => None,
+    }
+}
+
+/// Resolve a property name on a Promise object to a built-in instance method.
+pub fn resolve_promise_instance_method(name: &str) -> Option<JsValue> {
+    match name {
+        "then" => Some(make_method_value(MethodId::PromiseThen)),
+        "catch" => Some(make_method_value(MethodId::PromiseCatch)),
+        "finally" => Some(make_method_value(MethodId::PromiseFinally)),
         _ => None,
     }
 }

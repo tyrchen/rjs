@@ -6,14 +6,16 @@
 
 use std::collections::HashMap;
 
-use rjs_core::{JsContext, JsError, JsObject, JsRuntime, JsString, JsTag, JsValue};
+use rjs_core::{
+    JsBigInt, JsContext, JsError, JsObject, JsRuntime, JsString, JsSymbol, JsTag, JsValue,
+};
 use rjs_parser::{Op, ParsedFunction, Parser};
 
 use crate::methods::{
     self, MethodId, array_join_impl, collect_array_elements, extract_method_id, get_array_length,
     resolve_array_static, resolve_math_static, resolve_number_static, resolve_object_method,
-    resolve_object_static, resolve_string_method, resolve_string_static, value_to_number,
-    value_to_string,
+    resolve_object_static, resolve_promise_static, resolve_string_method, resolve_string_static,
+    value_to_number, value_to_string,
 };
 
 /// The bytecode interpreter.
@@ -75,6 +77,22 @@ enum BuiltinFn {
     Function = 28,
     // Test262 support
     Test262Error = 30,
+    // Symbol and BigInt
+    Symbol = 31,
+    BigInt = 32,
+    // Promise constructor / namespace (stubbed; throws at runtime)
+    Promise = 33,
+}
+
+/// Stub `Promise` constructor: throws TypeError because Promises are not yet
+/// implemented in the engine.
+fn construct_promise(
+    _args: &[JsValue],
+    _state: &mut VmState<'_>,
+    _ctx: &mut JsContext,
+    _runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    Err(JsError::Type("Promise is not supported".into()))
 }
 
 /// VM state during execution.
@@ -551,7 +569,14 @@ fn to_string(val: JsValue) -> String {
             value_to_string(val)
         }
         t if t == JsTag::FunctionBytecode as i32 => "function() { [native code] }".to_owned(),
-        _ => "".to_owned(),
+        t if t == JsTag::BigInt as i32 || t == JsTag::ShortBigInt as i32 => bigint_to_string(val),
+        t if t == JsTag::Symbol as i32 => {
+            let desc = as_symbol(val)
+                .and_then(|s| s.description.clone())
+                .unwrap_or_default();
+            format!("Symbol({desc})")
+        }
+        _ => String::new(),
     }
 }
 
@@ -614,6 +639,10 @@ fn is_truthy(val: JsValue) -> bool {
             }
         }
         t if t == JsTag::Object as i32 => true,
+        t if t == JsTag::Symbol as i32 => true,
+        t if t == JsTag::BigInt as i32 || t == JsTag::ShortBigInt as i32 => {
+            get_bigint_value(val).unwrap_or(0) != 0
+        }
         _ => true,
     }
 }
@@ -749,8 +778,92 @@ fn resolve_builtin_global(name: &str) -> Option<JsValue> {
         "Math" => Some(make_builtin_fn_value(BuiltinFn::Math)),
         "Function" => Some(make_builtin_fn_value(BuiltinFn::Function)),
         "Test262Error" => Some(make_builtin_fn_value(BuiltinFn::Test262Error)),
+        "Symbol" => Some(make_builtin_fn_value(BuiltinFn::Symbol)),
+        "BigInt" => Some(make_builtin_fn_value(BuiltinFn::BigInt)),
         _ => None,
     }
+}
+
+/// Well-known symbol ids (must be < `USER_SYMBOL_ID_START`).
+const SYM_ITERATOR: u32 = 1;
+const SYM_ASYNC_ITERATOR: u32 = 2;
+const SYM_HAS_INSTANCE: u32 = 3;
+const SYM_TO_PRIMITIVE: u32 = 4;
+const SYM_TO_STRING_TAG: u32 = 5;
+const SYM_SPECIES: u32 = 6;
+const SYM_IS_CONCAT_SPREADABLE: u32 = 7;
+const SYM_MATCH: u32 = 8;
+const SYM_REPLACE: u32 = 9;
+const SYM_SEARCH: u32 = 10;
+const SYM_SPLIT: u32 = 11;
+const SYM_UNSCOPABLES: u32 = 12;
+
+/// Allocate a leaked well-known symbol value with the given fixed id.
+fn make_well_known_symbol(id: u32, name: &'static str) -> JsValue {
+    let sym = Box::new(JsSymbol::well_known(id, name));
+    let ptr = Box::into_raw(sym).cast::<u8>();
+    JsValue::new_ptr(JsTag::Symbol, ptr)
+}
+
+/// Resolve `Symbol.<name>` static property accesses.
+fn resolve_symbol_static(name: &str) -> Option<JsValue> {
+    let (id, desc) = match name {
+        "iterator" => (SYM_ITERATOR, "Symbol.iterator"),
+        "asyncIterator" => (SYM_ASYNC_ITERATOR, "Symbol.asyncIterator"),
+        "hasInstance" => (SYM_HAS_INSTANCE, "Symbol.hasInstance"),
+        "toPrimitive" => (SYM_TO_PRIMITIVE, "Symbol.toPrimitive"),
+        "toStringTag" => (SYM_TO_STRING_TAG, "Symbol.toStringTag"),
+        "species" => (SYM_SPECIES, "Symbol.species"),
+        "isConcatSpreadable" => (SYM_IS_CONCAT_SPREADABLE, "Symbol.isConcatSpreadable"),
+        "match" => (SYM_MATCH, "Symbol.match"),
+        "replace" => (SYM_REPLACE, "Symbol.replace"),
+        "search" => (SYM_SEARCH, "Symbol.search"),
+        "split" => (SYM_SPLIT, "Symbol.split"),
+        "unscopables" => (SYM_UNSCOPABLES, "Symbol.unscopables"),
+        "for" | "keyFor" => return Some(JsValue::UNDEFINED),
+        _ => return None,
+    };
+    Some(make_well_known_symbol(id, desc))
+}
+
+/// Read a `JsSymbol` reference behind a `Symbol`-tagged value.
+fn as_symbol(val: JsValue) -> Option<&'static JsSymbol> {
+    if val.tag() == JsTag::Symbol as i32 {
+        let ptr = val.as_ptr()?;
+        Some(unsafe { &*ptr.cast::<JsSymbol>() })
+    } else {
+        None
+    }
+}
+
+/// Allocate a new heap BigInt value.
+fn make_bigint_value(val: i128) -> JsValue {
+    if val >= i128::from(i32::MIN) && val <= i128::from(i32::MAX) {
+        #[allow(clippy::cast_possible_truncation)]
+        JsValue::new_short_big_int(val as i32)
+    } else {
+        let bi = Box::new(JsBigInt::new(val));
+        let ptr = Box::into_raw(bi).cast::<u8>();
+        JsValue::new_ptr(JsTag::BigInt, ptr)
+    }
+}
+
+/// Extract the `i128` value of any BigInt-tagged `JsValue`.
+fn get_bigint_value(val: JsValue) -> Option<i128> {
+    if let Some(short) = val.as_short_big_int() {
+        return Some(i128::from(short));
+    }
+    if val.tag() == JsTag::BigInt as i32 {
+        let ptr = val.as_ptr()?;
+        let bi: &JsBigInt = unsafe { &*ptr.cast::<JsBigInt>() };
+        return Some(bi.value);
+    }
+    None
+}
+
+/// Format a BigInt value as a JavaScript string.
+fn bigint_to_string(val: JsValue) -> String {
+    get_bigint_value(val).map_or_else(String::new, |v| v.to_string())
 }
 
 /// Names that are known global bindings (built-in or commonly available).
@@ -937,6 +1050,12 @@ fn resolve_builtin_object_prop(builtin_id: usize, name: &str) -> Option<JsValue>
     if builtin_id == BuiltinFn::StringFn as usize {
         return resolve_string_static(name);
     }
+    if builtin_id == BuiltinFn::Symbol as usize {
+        return resolve_symbol_static(name);
+    }
+    if builtin_id == BuiltinFn::Promise as usize {
+        return resolve_promise_static(name);
+    }
     None
 }
 
@@ -1049,11 +1168,93 @@ fn exec_add(
         return Ok(());
     }
 
+    // BigInt addition
+    if let Some(r) = bigint_binary_op(a, b, BigIntOp::Add)? {
+        state.stack.push(r);
+        return Ok(());
+    }
+
     // Numeric addition with coercion
     let fa = to_number(a);
     let fb = to_number(b);
     state.stack.push(number_value(fa + fb));
     Ok(())
+}
+
+/// BigInt binary operation kinds.
+#[derive(Debug, Clone, Copy)]
+enum BigIntOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+}
+
+/// Apply a BigInt binary operation if either operand is a BigInt.
+///
+/// Returns `Ok(Some(_))` if both are BigInts, `Ok(None)` if neither is, and
+/// `Err(TypeError)` on mixed BigInt/non-BigInt operands.
+fn bigint_binary_op(a: JsValue, b: JsValue, op: BigIntOp) -> Result<Option<JsValue>, JsError> {
+    let a_is = a.is_big_int();
+    let b_is = b.is_big_int();
+    if !a_is && !b_is {
+        return Ok(None);
+    }
+    if a_is != b_is {
+        return Err(JsError::Type(
+            "Cannot mix BigInt and other types, use explicit conversions".into(),
+        ));
+    }
+    let av = get_bigint_value(a).unwrap_or(0);
+    let bv = get_bigint_value(b).unwrap_or(0);
+    let result = match op {
+        BigIntOp::Add => av.wrapping_add(bv),
+        BigIntOp::Sub => av.wrapping_sub(bv),
+        BigIntOp::Mul => av.wrapping_mul(bv),
+        BigIntOp::Div => {
+            if bv == 0 {
+                return Err(JsError::Range("Division by zero".into()));
+            }
+            av / bv
+        }
+        BigIntOp::Mod => {
+            if bv == 0 {
+                return Err(JsError::Range("Division by zero".into()));
+            }
+            av % bv
+        }
+        BigIntOp::Pow => {
+            if bv < 0 {
+                return Err(JsError::Range(
+                    "BigInt negative exponent is not allowed".into(),
+                ));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let exp = bv as u32;
+            av.wrapping_pow(exp)
+        }
+        BigIntOp::BitAnd => av & bv,
+        BigIntOp::BitOr => av | bv,
+        BigIntOp::BitXor => av ^ bv,
+        BigIntOp::Shl => {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let n = (bv.rem_euclid(128)) as u32;
+            av.wrapping_shl(n)
+        }
+        BigIntOp::Shr => {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let n = (bv.rem_euclid(128)) as u32;
+            av.wrapping_shr(n)
+        }
+    };
+    Ok(Some(make_bigint_value(result)))
 }
 
 /// Full `ToPrimitive` that calls `valueOf`/`toString` on objects.
@@ -1183,9 +1384,13 @@ fn exec_sub(
         return Ok(());
     }
 
-    let fa = to_number(to_primitive_call(a, state, ctx, runtime)?);
-    let fb = to_number(to_primitive_call(b, state, ctx, runtime)?);
-    state.stack.push(number_value(fa - fb));
+    let a = to_primitive_call(a, state, ctx, runtime)?;
+    let b = to_primitive_call(b, state, ctx, runtime)?;
+    if let Some(r) = bigint_binary_op(a, b, BigIntOp::Sub)? {
+        state.stack.push(r);
+        return Ok(());
+    }
+    state.stack.push(number_value(to_number(a) - to_number(b)));
     Ok(())
 }
 
@@ -1204,9 +1409,13 @@ fn exec_mul(
         return Ok(());
     }
 
-    let fa = to_number(to_primitive_call(a, state, ctx, runtime)?);
-    let fb = to_number(to_primitive_call(b, state, ctx, runtime)?);
-    state.stack.push(number_value(fa * fb));
+    let a = to_primitive_call(a, state, ctx, runtime)?;
+    let b = to_primitive_call(b, state, ctx, runtime)?;
+    if let Some(r) = bigint_binary_op(a, b, BigIntOp::Mul)? {
+        state.stack.push(r);
+        return Ok(());
+    }
+    state.stack.push(number_value(to_number(a) * to_number(b)));
     Ok(())
 }
 
@@ -1218,9 +1427,13 @@ fn exec_div(
     let b = stack_pop(&mut state.stack)?;
     let a = stack_pop(&mut state.stack)?;
 
-    let fa = to_number(to_primitive_call(a, state, ctx, runtime)?);
-    let fb = to_number(to_primitive_call(b, state, ctx, runtime)?);
-    state.stack.push(number_value(fa / fb));
+    let a = to_primitive_call(a, state, ctx, runtime)?;
+    let b = to_primitive_call(b, state, ctx, runtime)?;
+    if let Some(r) = bigint_binary_op(a, b, BigIntOp::Div)? {
+        state.stack.push(r);
+        return Ok(());
+    }
+    state.stack.push(number_value(to_number(a) / to_number(b)));
     Ok(())
 }
 
@@ -1232,9 +1445,13 @@ fn exec_mod(
     let b = stack_pop(&mut state.stack)?;
     let a = stack_pop(&mut state.stack)?;
 
-    let fa = to_number(to_primitive_call(a, state, ctx, runtime)?);
-    let fb = to_number(to_primitive_call(b, state, ctx, runtime)?);
-    state.stack.push(number_value(fa % fb));
+    let a = to_primitive_call(a, state, ctx, runtime)?;
+    let b = to_primitive_call(b, state, ctx, runtime)?;
+    if let Some(r) = bigint_binary_op(a, b, BigIntOp::Mod)? {
+        state.stack.push(r);
+        return Ok(());
+    }
+    state.stack.push(number_value(to_number(a) % to_number(b)));
     Ok(())
 }
 
@@ -1246,9 +1463,15 @@ fn exec_pow(
     let b = stack_pop(&mut state.stack)?;
     let a = stack_pop(&mut state.stack)?;
 
-    let fa = to_number(to_primitive_call(a, state, ctx, runtime)?);
-    let fb = to_number(to_primitive_call(b, state, ctx, runtime)?);
-    state.stack.push(number_value(fa.powf(fb)));
+    let a = to_primitive_call(a, state, ctx, runtime)?;
+    let b = to_primitive_call(b, state, ctx, runtime)?;
+    if let Some(r) = bigint_binary_op(a, b, BigIntOp::Pow)? {
+        state.stack.push(r);
+        return Ok(());
+    }
+    state
+        .stack
+        .push(number_value(to_number(a).powf(to_number(b))));
     Ok(())
 }
 
@@ -1274,6 +1497,26 @@ fn exec_bitwise(
 
     let a = to_primitive_call(a, state, ctx, runtime)?;
     let b = to_primitive_call(b, state, ctx, runtime)?;
+
+    // BigInt bitwise / shift operations.
+    let bigint_op = match op {
+        BitwiseOp::And => Some(BigIntOp::BitAnd),
+        BitwiseOp::Or => Some(BigIntOp::BitOr),
+        BitwiseOp::Xor => Some(BigIntOp::BitXor),
+        BitwiseOp::Shl => Some(BigIntOp::Shl),
+        BitwiseOp::Shr => Some(BigIntOp::Shr),
+        BitwiseOp::UShr => None,
+    };
+    if let Some(bop) = bigint_op
+        && let Some(r) = bigint_binary_op(a, b, bop)?
+    {
+        state.stack.push(r);
+        return Ok(());
+    }
+    if matches!(op, BitwiseOp::UShr) && (a.is_big_int() || b.is_big_int()) {
+        return Err(JsError::Type("BigInts have no unsigned right shift".into()));
+    }
+
     let ai = to_int32(a);
     let bi = to_int32(b);
 
@@ -1324,7 +1567,20 @@ fn strict_equal(a: JsValue, b: JsValue) -> bool {
             let fb = b.to_f64().unwrap_or(f64::NAN);
             return fa == fb;
         }
+        // BigInt and ShortBigInt are both "bigint" in JS.
+        if a.is_big_int() && b.is_big_int() {
+            return get_bigint_value(a) == get_bigint_value(b);
+        }
         return false;
+    }
+    if a.is_big_int() {
+        return get_bigint_value(a) == get_bigint_value(b);
+    }
+    if a.tag() == JsTag::Symbol as i32 {
+        // Symbols are equal only if they are the same allocation.
+        let sa = as_symbol(a).map(|s| s.id);
+        let sb = as_symbol(b).map(|s| s.id);
+        return sa == sb;
     }
     // Same tag: compare values
     if a.is_int() {
@@ -1430,6 +1686,23 @@ fn abstract_equal_full(
             return Ok(to_number(a) == to_number(b));
         }
 
+        // BigInt vs Number: compare numerically (no precision loss for i32 fast path).
+        if a.is_big_int() && b.is_number() {
+            return Ok(get_bigint_value(a).map(|v| v as f64) == Some(to_number(b)));
+        }
+        if b.is_big_int() && a.is_number() {
+            return Ok(get_bigint_value(b).map(|v| v as f64) == Some(to_number(a)));
+        }
+        // BigInt vs String: parse string as BigInt and compare.
+        if a.is_big_int() && b.is_string() {
+            let bv = to_string(b).parse::<i128>().ok();
+            return Ok(get_bigint_value(a) == bv);
+        }
+        if b.is_big_int() && a.is_string() {
+            let av = to_string(a).parse::<i128>().ok();
+            return Ok(get_bigint_value(b) == av);
+        }
+
         // Number/String vs null/undefined -> false
         if (a.is_number() || a.is_string()) && b.is_null_or_undefined() {
             return Ok(false);
@@ -1493,8 +1766,24 @@ fn exec_comparison(
         return Ok(());
     }
 
-    let fa = to_number(a);
-    let fb = to_number(b);
+    // BigInt comparisons: support both BigInt vs BigInt and BigInt vs Number.
+    let fa: f64;
+    let fb: f64;
+    if a.is_big_int() || b.is_big_int() {
+        fa = if let Some(v) = get_bigint_value(a) {
+            v as f64
+        } else {
+            to_number(a)
+        };
+        fb = if let Some(v) = get_bigint_value(b) {
+            v as f64
+        } else {
+            to_number(b)
+        };
+    } else {
+        fa = to_number(a);
+        fb = to_number(b);
+    }
 
     let result = match op {
         CmpOp::Lt => fa < fb,
@@ -1653,6 +1942,10 @@ fn exec_neg(
         }
     } else {
         let a = to_primitive_call(a, state, ctx, runtime)?;
+        if let Some(v) = get_bigint_value(a) {
+            state.stack.push(make_bigint_value(v.wrapping_neg()));
+            return Ok(());
+        }
         state.stack.push(number_value(-to_number(a)));
     }
     Ok(())
@@ -1756,6 +2049,12 @@ fn get_constant_string_name(state: &VmState<'_>, atom_idx: u32) -> String {
 
 /// Convert a `JsValue` to a string suitable for use as a property key.
 fn js_value_to_property_key(key: JsValue) -> String {
+    if let Some(sym) = as_symbol(key) {
+        return sym.property_key();
+    }
+    if key.is_big_int() {
+        return bigint_to_string(key);
+    }
     if key.is_string()
         && let Some(ptr) = key.as_ptr()
     {
@@ -1808,6 +2107,15 @@ fn exec_inc_dec(state: &mut VmState<'_>, increment: bool) -> Result<(), JsError>
             state.stack.push(JsValue::new_int(r));
             return Ok(());
         }
+    }
+    if let Some(v) = get_bigint_value(a) {
+        let r = if increment {
+            v.wrapping_add(1)
+        } else {
+            v.wrapping_sub(1)
+        };
+        state.stack.push(make_bigint_value(r));
+        return Ok(());
     }
     let n = to_number(a);
     let result = if increment { n + 1.0 } else { n - 1.0 };
@@ -1894,6 +2202,11 @@ fn exec_call(
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             if builtin_id == BuiltinFn::Eval as usize {
                 let result = call_eval(&args, state.globals, ctx, runtime)?;
+                state.stack.push(result);
+                return Ok(());
+            }
+            if builtin_id == BuiltinFn::Promise as usize {
+                let result = construct_promise(&args, state, ctx, runtime)?;
                 state.stack.push(result);
                 return Ok(());
             }
@@ -2024,6 +2337,19 @@ fn dispatch_method(
         MethodId::NumberIsFinite => dispatch_number_is_finite(args),
         MethodId::NumberIsInteger => dispatch_number_is_integer(args),
         MethodId::StringFromCharCode => dispatch_string_from_char_code(args),
+        MethodId::PromiseResolve => Ok(promise_create_resolved(
+            args.first().copied().unwrap_or(JsValue::UNDEFINED),
+        )),
+        MethodId::PromiseReject => Ok(promise_create_rejected(
+            args.first().copied().unwrap_or(JsValue::UNDEFINED),
+        )),
+        MethodId::PromiseAll => dispatch_promise_all(args, state, ctx, runtime),
+        MethodId::PromiseRace => dispatch_promise_race(args, state, ctx, runtime),
+        MethodId::PromiseAllSettled => dispatch_promise_all_settled(args, state, ctx, runtime),
+        MethodId::PromiseAny => dispatch_promise_any(args, state, ctx, runtime),
+        MethodId::PromiseThen => dispatch_promise_then(receiver, args, state, ctx, runtime),
+        MethodId::PromiseCatch => dispatch_promise_catch(receiver, args, state, ctx, runtime),
+        MethodId::PromiseFinally => dispatch_promise_finally(receiver, args, state, ctx, runtime),
     }
 }
 
@@ -2777,8 +3103,69 @@ fn call_builtin(id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
             #[allow(clippy::cast_possible_truncation)]
             Ok(create_error_object(id, args))
         }
+        id if id == BuiltinFn::Symbol as usize => {
+            let desc = if arg0.is_undefined() {
+                None
+            } else {
+                Some(to_string(arg0))
+            };
+            let sym = Box::new(JsSymbol::new(desc));
+            let ptr = Box::into_raw(sym).cast::<u8>();
+            Ok(JsValue::new_ptr(JsTag::Symbol, ptr))
+        }
+        id if id == BuiltinFn::BigInt as usize => convert_to_bigint(arg0),
         _ => Err(JsError::Type("not a function".into())),
     }
+}
+
+/// Convert a value to a BigInt for the `BigInt(x)` constructor call.
+fn convert_to_bigint(val: JsValue) -> Result<JsValue, JsError> {
+    if val.is_big_int() {
+        return Ok(val);
+    }
+    if let Some(i) = val.as_int() {
+        return Ok(make_bigint_value(i128::from(i)));
+    }
+    if let Some(f) = val.as_float64() {
+        if !f.is_finite() || f.fract() != 0.0 {
+            return Err(JsError::Range(
+                "The number cannot be converted to a BigInt because it is not an integer".into(),
+            ));
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        return Ok(make_bigint_value(f as i128));
+    }
+    if let Some(b) = val.as_bool() {
+        return Ok(make_bigint_value(i128::from(b)));
+    }
+    if val.is_string() {
+        let s = to_string(val);
+        let trimmed = s.trim();
+        let parsed = if trimmed.is_empty() {
+            Some(0)
+        } else if let Some(rest) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            i128::from_str_radix(rest, 16).ok()
+        } else if let Some(rest) = trimmed
+            .strip_prefix("0o")
+            .or_else(|| trimmed.strip_prefix("0O"))
+        {
+            i128::from_str_radix(rest, 8).ok()
+        } else if let Some(rest) = trimmed
+            .strip_prefix("0b")
+            .or_else(|| trimmed.strip_prefix("0B"))
+        {
+            i128::from_str_radix(rest, 2).ok()
+        } else {
+            trimmed.parse::<i128>().ok()
+        };
+        return parsed
+            .map(make_bigint_value)
+            .ok_or_else(|| JsError::Syntax("Cannot convert string to a BigInt".into()));
+    }
+    Err(JsError::Type("Cannot convert to BigInt".into()))
 }
 
 /// Execute `eval()` built-in: parse the argument as JavaScript and execute it.
@@ -2874,6 +3261,12 @@ fn new_builtin(id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
             Ok(JsValue::new_ptr(JsTag::Object, ptr))
         }
         id if is_error_builtin(id) => Ok(create_error_object(id, args)),
+        id if id == BuiltinFn::Symbol as usize => {
+            Err(JsError::Type("Symbol is not a constructor".into()))
+        }
+        id if id == BuiltinFn::BigInt as usize => {
+            Err(JsError::Type("BigInt is not a constructor".into()))
+        }
         _ => Err(JsError::Type("not a constructor".into())),
     }
 }
@@ -3101,6 +3494,11 @@ fn exec_call_new(
         // Check if this is a builtin constructor (error types, etc.)
         if func_idx >= BUILTIN_FN_MARKER {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            if builtin_id == BuiltinFn::Promise as usize {
+                let result = construct_promise(&args, state, ctx, runtime)?;
+                state.stack.push(result);
+                return Ok(());
+            }
             let result = new_builtin(builtin_id, &args)?;
             state.stack.push(result);
             return Ok(());
@@ -3358,6 +3756,241 @@ fn exec_get_exception(state: &mut VmState<'_>, ctx: &mut JsContext) -> Result<()
     let exc = ctx.clear_exception().unwrap_or(state.last_exception);
     state.stack.push(exc);
     Ok(())
+}
+
+// -- Promise (synchronous, simplified) --
+
+const PROMISE_STATE_FULFILLED: i32 = 1;
+const PROMISE_STATE_REJECTED: i32 = 2;
+
+fn make_promise_object(state_tag: i32, value: JsValue) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    obj.set_property_by_name("$$promise_state".to_owned(), JsValue::new_int(state_tag));
+    obj.set_property_by_name("$$promise_value".to_owned(), value);
+    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+    JsValue::new_ptr(JsTag::Object, ptr)
+}
+
+fn promise_create_resolved(value: JsValue) -> JsValue {
+    if let Some((s, v)) = read_promise(value) {
+        return make_promise_object(s, v);
+    }
+    make_promise_object(PROMISE_STATE_FULFILLED, value)
+}
+
+fn promise_create_rejected(reason: JsValue) -> JsValue {
+    make_promise_object(PROMISE_STATE_REJECTED, reason)
+}
+
+fn read_promise(val: JsValue) -> Option<(i32, JsValue)> {
+    if !val.is_object() {
+        return None;
+    }
+    let ptr = val.as_ptr()?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let state = obj.get_own_property_by_name("$$promise_state")?.as_int()?;
+    let value = obj
+        .get_own_property_by_name("$$promise_value")
+        .unwrap_or(JsValue::UNDEFINED);
+    Some((state, value))
+}
+
+fn invoke_callable(
+    func: JsValue,
+    this_val: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    if let Some(method_id) = extract_method_id(func) {
+        return dispatch_method(method_id, this_val, args, state, ctx, runtime);
+    }
+    if func.tag() == JsTag::FunctionBytecode as i32 {
+        let func_idx = func.as_ptr().map_or(0, |p| p as usize);
+        if func_idx >= BUILTIN_FN_MARKER {
+            let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            return call_builtin(builtin_id, args);
+        }
+        return call_user_function_with_this(func_idx, args, this_val, state, ctx, runtime);
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn dispatch_promise_then(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let on_fulfilled = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let on_rejected = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let (s, v) = read_promise(receiver).unwrap_or((PROMISE_STATE_FULFILLED, JsValue::UNDEFINED));
+    if s == PROMISE_STATE_FULFILLED {
+        if !on_fulfilled.is_null_or_undefined() {
+            return match invoke_callable(
+                on_fulfilled,
+                JsValue::UNDEFINED,
+                &[v],
+                state,
+                ctx,
+                runtime,
+            ) {
+                Ok(r) => Ok(promise_create_resolved(r)),
+                Err(e) => Ok(promise_create_rejected(js_error_to_value(&e))),
+            };
+        }
+        return Ok(promise_create_resolved(v));
+    }
+    if !on_rejected.is_null_or_undefined() {
+        return match invoke_callable(on_rejected, JsValue::UNDEFINED, &[v], state, ctx, runtime) {
+            Ok(r) => Ok(promise_create_resolved(r)),
+            Err(e) => Ok(promise_create_rejected(js_error_to_value(&e))),
+        };
+    }
+    Ok(promise_create_rejected(v))
+}
+
+fn dispatch_promise_catch(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let on_rejected = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    dispatch_promise_then(
+        receiver,
+        &[JsValue::UNDEFINED, on_rejected],
+        state,
+        ctx,
+        runtime,
+    )
+}
+
+fn dispatch_promise_finally(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let handler = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !handler.is_null_or_undefined()
+        && let Err(e) = invoke_callable(handler, JsValue::UNDEFINED, &[], state, ctx, runtime)
+    {
+        return Ok(promise_create_rejected(js_error_to_value(&e)));
+    }
+    let (s, v) = read_promise(receiver).unwrap_or((PROMISE_STATE_FULFILLED, JsValue::UNDEFINED));
+    Ok(make_promise_object(s, v))
+}
+
+fn collect_iterable_values(arg: JsValue) -> Vec<JsValue> {
+    if !arg.is_object() {
+        return Vec::new();
+    }
+    if let Some(ptr) = arg.as_ptr() {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        return collect_array_elements(obj);
+    }
+    Vec::new()
+}
+
+fn dispatch_promise_all(
+    args: &[JsValue],
+    _state: &mut VmState<'_>,
+    _ctx: &mut JsContext,
+    _runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let items = collect_iterable_values(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    let mut results = Vec::with_capacity(items.len());
+    for item in items {
+        let (s, v) = read_promise(item).unwrap_or((PROMISE_STATE_FULFILLED, item));
+        if s == PROMISE_STATE_REJECTED {
+            return Ok(promise_create_rejected(v));
+        }
+        results.push(v);
+    }
+    Ok(promise_create_resolved(create_array_from_values(&results)))
+}
+
+fn dispatch_promise_race(
+    args: &[JsValue],
+    _state: &mut VmState<'_>,
+    _ctx: &mut JsContext,
+    _runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let items = collect_iterable_values(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    if let Some(first) = items.into_iter().next() {
+        let (s, v) = read_promise(first).unwrap_or((PROMISE_STATE_FULFILLED, first));
+        return Ok(make_promise_object(s, v));
+    }
+    Ok(make_promise_object(
+        PROMISE_STATE_FULFILLED,
+        JsValue::UNDEFINED,
+    ))
+}
+
+fn dispatch_promise_all_settled(
+    args: &[JsValue],
+    _state: &mut VmState<'_>,
+    _ctx: &mut JsContext,
+    _runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let items = collect_iterable_values(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    let mut results = Vec::with_capacity(items.len());
+    for item in items {
+        let (s, v) = read_promise(item).unwrap_or((PROMISE_STATE_FULFILLED, item));
+        let shape = rjs_core::Shape::new(None);
+        let mut entry = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+        if s == PROMISE_STATE_REJECTED {
+            entry.set_property_by_name("status".to_owned(), methods::make_string_value("rejected"));
+            entry.set_property_by_name("reason".to_owned(), v);
+        } else {
+            entry
+                .set_property_by_name("status".to_owned(), methods::make_string_value("fulfilled"));
+            entry.set_property_by_name("value".to_owned(), v);
+        }
+        let ptr = Box::into_raw(Box::new(entry)).cast::<u8>();
+        results.push(JsValue::new_ptr(JsTag::Object, ptr));
+    }
+    Ok(promise_create_resolved(create_array_from_values(&results)))
+}
+
+fn dispatch_promise_any(
+    args: &[JsValue],
+    _state: &mut VmState<'_>,
+    _ctx: &mut JsContext,
+    _runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let items = collect_iterable_values(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    for item in &items {
+        let (s, v) = read_promise(*item).unwrap_or((PROMISE_STATE_FULFILLED, *item));
+        if s == PROMISE_STATE_FULFILLED {
+            return Ok(promise_create_resolved(v));
+        }
+    }
+    Ok(promise_create_rejected(methods::make_string_value(
+        "All promises were rejected",
+    )))
+}
+
+fn create_array_from_values(values: &[JsValue]) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    #[allow(clippy::cast_possible_truncation)]
+    let data = rjs_core::ObjectData::Array {
+        length: values.len() as u32,
+    };
+    let mut obj = rjs_core::JsObject::with_data(shape, rjs_core::CLASS_ARRAY, data);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    obj.set_property_by_name("length".to_owned(), JsValue::new_int(values.len() as i32));
+    for (i, v) in values.iter().enumerate() {
+        obj.set_property_by_name(i.to_string(), *v);
+    }
+    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+    JsValue::new_ptr(JsTag::Object, ptr)
 }
 
 #[cfg(test)]

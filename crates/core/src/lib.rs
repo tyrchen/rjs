@@ -7,15 +7,18 @@
 #![warn(missing_docs, missing_debug_implementations)]
 
 mod atom;
+mod bigint;
 mod error;
 mod gc;
 pub mod module;
 mod object;
 mod runtime;
 mod string;
+mod symbol;
 mod value;
 
 pub use atom::{ATOM_EMPTY_STRING, Atom, AtomTable, AtomType};
+pub use bigint::JsBigInt;
 pub use error::{JsError, Result};
 pub use gc::{GcHeader, GcMark, GcObjType, GcPtr, GcState, GcThing, GcTracer};
 pub use object::{
@@ -25,4 +28,5 @@ pub use object::{
 };
 pub use runtime::{ClassDef, JsContext, JsRuntime};
 pub use string::{JsString, JsStringKind};
+pub use symbol::{JsSymbol, USER_SYMBOL_ID_START};
 pub use value::{JsTag, JsValue};

@@ -161,8 +161,6 @@ fn parse_args() -> CliOptions {
 
 /// Features that the rjs engine does not yet support.
 const UNSUPPORTED_FEATURES: &[&str] = &[
-    "async-functions",
-    "async-iteration",
     "class",
     "class-fields-private",
     "class-fields-public",
@@ -180,10 +178,6 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "regexp-named-groups",
     "regexp-unicode-property-escapes",
     "super",
-    "Symbol",
-    "Symbol.iterator",
-    "Symbol.toPrimitive",
-    "Symbol.toStringTag",
     "tail-call-optimization",
     "template",
     "WeakMap",
@@ -191,7 +185,6 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "WeakRef",
     "Proxy",
     "Reflect",
-    "Promise",
     "Map",
     "Set",
     "ArrayBuffer",
@@ -199,7 +192,6 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "TypedArray",
     "SharedArrayBuffer",
     "Atomics",
-    "BigInt",
     "Array.prototype.values",
     "String.prototype.matchAll",
     "globalThis",
@@ -222,7 +214,7 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
 ///
 /// Note: `generated`, `onlyStrict`, `noStrict`, and `raw` are metadata flags,
 /// not runtime features, so they are NOT included here.
-const UNSUPPORTED_FLAGS: &[&str] = &["module", "async", "CanBlockIsFalse", "CanBlockIsTrue"];
+const UNSUPPORTED_FLAGS: &[&str] = &["module", "CanBlockIsFalse", "CanBlockIsTrue"];
 
 /// Extract YAML frontmatter from a test source between `/*---` and `---*/`.
 fn parse_frontmatter(source: &str) -> TestMetadata {
