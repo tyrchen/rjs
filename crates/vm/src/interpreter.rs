@@ -11,11 +11,14 @@ use rjs_core::{
 };
 use rjs_parser::{Op, ParsedFunction, Parser};
 
-use crate::methods::{
-    self, MethodId, array_join_impl, collect_array_elements, extract_method_id, get_array_length,
-    resolve_array_static, resolve_math_static, resolve_number_static, resolve_object_method,
-    resolve_object_static, resolve_promise_static, resolve_string_method, resolve_string_static,
-    value_to_number, value_to_string,
+use crate::{
+    frame::{CallFrame, CatchHandler, FrameKind},
+    methods::{
+        self, MethodId, array_join_impl, collect_array_elements, extract_method_id,
+        get_array_length, resolve_array_static, resolve_math_static, resolve_number_static,
+        resolve_object_method, resolve_object_static, resolve_promise_static,
+        resolve_string_method, resolve_string_static, value_to_number, value_to_string,
+    },
 };
 
 /// The bytecode interpreter.
@@ -37,15 +40,6 @@ use crate::methods::{
 /// ```
 #[derive(Debug)]
 pub struct Interpreter;
-
-/// A catch handler entry saved on the catch stack.
-#[derive(Debug, Clone)]
-struct CatchHandler {
-    /// PC to jump to when an exception is caught.
-    catch_pc: usize,
-    /// Stack depth to restore when catching.
-    stack_depth: usize,
-}
 
 /// Built-in function identifiers for global functions like `isNaN`, `isFinite`, etc.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,31 +169,11 @@ fn construct_promise(
     Err(JsError::Type("Promise is not supported".into()))
 }
 
-/// VM state during execution.
-#[derive(Debug)]
-struct VmState<'a> {
-    pc: usize,
-    stack: Vec<JsValue>,
-    locals: Vec<JsValue>,
-    bytecode: &'a [u8],
-    constants: &'a [JsValue],
-    catch_stack: Vec<CatchHandler>,
-    /// The last caught exception value (for `GetException`).
-    last_exception: JsValue,
-    /// The last value that was popped (for script completion value).
-    last_pop: JsValue,
-    /// Nested function definitions for closure creation and calls.
-    functions: &'a [ParsedFunction],
-    /// Global variable storage (shared across calls via pointer).
-    globals: *mut HashMap<String, JsValue>,
-    /// The `this` value for the current execution context.
-    this_val: JsValue,
-    /// Stack of objects for `with` statement scope resolution.
-    with_stack: Vec<JsValue>,
-    /// The receiver from the last `GetProp` operation. Used by `Call` to
-    /// dispatch bound method calls with the correct `this` value.
-    last_prop_receiver: JsValue,
-}
+/// Backwards-compatible alias: the interpreter's per-call state is now the
+/// reified [`CallFrame`] defined in [`crate::frame`]. All existing call sites
+/// continue to refer to it as `VmState` while we migrate file-internal code
+/// in later phases.
+type VmState<'a> = CallFrame<'a>;
 
 impl Interpreter {
     /// Execute a parsed function/script in the given context.
@@ -221,8 +195,7 @@ impl Interpreter {
         // the top level (mirrors the browser/Node global object).
         let global_shape = rjs_core::Shape::new(None);
         let global_obj = JsObject::new(global_shape, rjs_core::CLASS_OBJECT);
-        let global_ptr = Box::into_raw(Box::new(global_obj)).cast::<u8>();
-        let global_this = JsValue::new_ptr(JsTag::Object, global_ptr);
+        let global_this = leak_object(runtime, global_obj);
 
         let mut state = VmState {
             pc: 0,
@@ -238,6 +211,8 @@ impl Interpreter {
             this_val: global_this,
             with_stack: Vec::new(),
             last_prop_receiver: JsValue::UNDEFINED,
+            kind: FrameKind::Script,
+            suspended: false,
         };
 
         run_vm_loop(&mut state, ctx, runtime)
@@ -271,7 +246,7 @@ fn run_vm_loop(
                 // Try to route to a catch handler
                 let thrown_val = match &err {
                     JsError::Exception => ctx.clear_exception().unwrap_or(JsValue::UNDEFINED),
-                    _ => js_error_to_value(&err),
+                    _ => js_error_to_value(runtime, &err),
                 };
 
                 if let Some(handler) = state.catch_stack.pop() {
@@ -376,8 +351,8 @@ fn dispatch_op(
         }
         Some(Op::Dup) => exec_dup(state)?,
         Some(Op::Swap) => exec_swap(state)?,
-        Some(Op::NewObject) => exec_new_object(state)?,
-        Some(Op::NewArray) => exec_new_array(state)?,
+        Some(Op::NewObject) => exec_new_object(state, runtime)?,
+        Some(Op::NewArray) => exec_new_array(state, runtime)?,
         Some(Op::ArrayAppend) => exec_array_append(state)?,
         Some(Op::ArrayAppendSpread) => exec_array_append_spread(state)?,
         Some(Op::DefineProperty) => exec_define_property(state)?,
@@ -1516,6 +1491,8 @@ fn call_user_function_with_this(
         this_val,
         with_stack: Vec::new(),
         last_prop_receiver: JsValue::UNDEFINED,
+        kind: FrameKind::Function,
+        suspended: false,
     };
 
     run_vm_loop(&mut child_state, ctx, runtime)
@@ -2172,11 +2149,10 @@ fn make_string_value(s: &str) -> JsValue {
 }
 
 /// Create a new empty JavaScript object and push it onto the stack.
-fn exec_new_object(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_new_object(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result<(), JsError> {
     let shape = rjs_core::Shape::new(None);
     let obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
-    let obj_ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
-    state.stack.push(JsValue::new_ptr(JsTag::Object, obj_ptr));
+    state.stack.push(leak_object(runtime, obj));
     Ok(())
 }
 
@@ -2362,7 +2338,7 @@ fn exec_call(
                 state.stack.push(result);
                 return Ok(());
             }
-            let result = call_builtin(builtin_id, &args)?;
+            let result = call_builtin(runtime, builtin_id, &args)?;
             state.stack.push(result);
             return Ok(());
         }
@@ -2398,7 +2374,7 @@ fn call_user_function(
         }
     }
 
-    let arguments_obj = create_arguments_object(args);
+    let arguments_obj = create_arguments_object(runtime, args);
     let globals = unsafe { &mut *state.globals };
     let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
 
@@ -2416,6 +2392,8 @@ fn call_user_function(
         this_val: JsValue::UNDEFINED,
         with_stack: Vec::new(),
         last_prop_receiver: JsValue::UNDEFINED,
+        kind: FrameKind::Function,
+        suspended: false,
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -2452,7 +2430,7 @@ fn dispatch_method(
         MethodId::ArrayMap => dispatch_array_map(receiver, args, state, ctx, runtime),
         MethodId::ArrayFilter => dispatch_array_filter(receiver, args, state, ctx, runtime),
         MethodId::ArrayForEach => dispatch_array_foreach(receiver, args, state, ctx, runtime),
-        MethodId::ArraySlice => dispatch_array_slice(receiver, args),
+        MethodId::ArraySlice => dispatch_array_slice(runtime, receiver, args),
         MethodId::StringCharAt => dispatch_string_char_at(receiver, args),
         MethodId::StringCharCodeAt => dispatch_string_char_code_at(receiver, args),
         MethodId::StringIndexOf => dispatch_string_index_of(receiver, args),
@@ -2461,14 +2439,14 @@ fn dispatch_method(
         MethodId::StringToUpperCase => dispatch_string_to_upper(receiver),
         MethodId::StringToLowerCase => dispatch_string_to_lower(receiver),
         MethodId::StringTrim => dispatch_string_trim(receiver),
-        MethodId::StringSplit => dispatch_string_split(receiver, args),
+        MethodId::StringSplit => dispatch_string_split(runtime, receiver, args),
         MethodId::StringReplace => dispatch_string_replace(receiver, args),
         MethodId::StringIncludes => dispatch_string_includes(receiver, args),
         MethodId::StringStartsWith => dispatch_string_starts_with(receiver, args),
         MethodId::StringEndsWith => dispatch_string_ends_with(receiver, args),
-        MethodId::ObjectKeys => dispatch_object_keys(args),
-        MethodId::ObjectValues => dispatch_object_values(args),
-        MethodId::ObjectCreate => dispatch_object_create(args),
+        MethodId::ObjectKeys => dispatch_object_keys(runtime, args),
+        MethodId::ObjectValues => dispatch_object_values(runtime, args),
+        MethodId::ObjectCreate => dispatch_object_create(runtime, args),
         MethodId::ObjectDefineProperty => dispatch_object_define_property(args),
         MethodId::ObjectGetPrototypeOf => dispatch_object_get_prototype_of(args),
         MethodId::ObjectAssign => dispatch_object_assign(args),
@@ -2490,9 +2468,11 @@ fn dispatch_method(
         MethodId::NumberIsInteger => dispatch_number_is_integer(args),
         MethodId::StringFromCharCode => dispatch_string_from_char_code(args),
         MethodId::PromiseResolve => Ok(promise_create_resolved(
+            runtime,
             args.first().copied().unwrap_or(JsValue::UNDEFINED),
         )),
         MethodId::PromiseReject => Ok(promise_create_rejected(
+            runtime,
             args.first().copied().unwrap_or(JsValue::UNDEFINED),
         )),
         MethodId::PromiseAll => dispatch_promise_all(args, state, ctx, runtime),
@@ -2502,22 +2482,42 @@ fn dispatch_method(
         MethodId::PromiseThen => dispatch_promise_then(receiver, args, state, ctx, runtime),
         MethodId::PromiseCatch => dispatch_promise_catch(receiver, args, state, ctx, runtime),
         MethodId::PromiseFinally => dispatch_promise_finally(receiver, args, state, ctx, runtime),
-        MethodId::IteratorNext => dispatch_iterator_next(receiver),
+        MethodId::IteratorNext => dispatch_iterator_next(runtime, receiver),
         MethodId::MapGet => Ok(dispatch_map_get(receiver, args)),
         MethodId::MapSet => Ok(dispatch_map_set(receiver, args)),
         MethodId::MapHas => Ok(dispatch_map_has(receiver, args)),
         MethodId::MapDelete => Ok(dispatch_map_delete(receiver, args)),
         MethodId::MapClear => Ok(dispatch_map_clear(receiver)),
-        MethodId::MapKeys => Ok(make_collection_iterator(receiver, ITER_KIND_MAP_KEYS)),
-        MethodId::MapValues => Ok(make_collection_iterator(receiver, ITER_KIND_MAP_VALUES)),
-        MethodId::MapEntries => Ok(make_collection_iterator(receiver, ITER_KIND_MAP_ENTRIES)),
+        MethodId::MapKeys => Ok(make_collection_iterator(
+            runtime,
+            receiver,
+            ITER_KIND_MAP_KEYS,
+        )),
+        MethodId::MapValues => Ok(make_collection_iterator(
+            runtime,
+            receiver,
+            ITER_KIND_MAP_VALUES,
+        )),
+        MethodId::MapEntries => Ok(make_collection_iterator(
+            runtime,
+            receiver,
+            ITER_KIND_MAP_ENTRIES,
+        )),
         MethodId::MapForEach => dispatch_map_foreach(receiver, args, state, ctx, runtime),
         MethodId::SetAdd => Ok(dispatch_set_add(receiver, args)),
         MethodId::SetHas => Ok(dispatch_set_has(receiver, args)),
         MethodId::SetDelete => Ok(dispatch_set_delete(receiver, args)),
         MethodId::SetClear => Ok(dispatch_set_clear(receiver)),
-        MethodId::SetValues => Ok(make_collection_iterator(receiver, ITER_KIND_SET_VALUES)),
-        MethodId::SetEntries => Ok(make_collection_iterator(receiver, ITER_KIND_SET_ENTRIES)),
+        MethodId::SetValues => Ok(make_collection_iterator(
+            runtime,
+            receiver,
+            ITER_KIND_SET_VALUES,
+        )),
+        MethodId::SetEntries => Ok(make_collection_iterator(
+            runtime,
+            receiver,
+            ITER_KIND_SET_ENTRIES,
+        )),
         MethodId::SetForEach => dispatch_set_foreach(receiver, args, state, ctx, runtime),
     }
 }
@@ -2641,7 +2641,11 @@ fn dispatch_array_includes(receiver: JsValue, args: &[JsValue]) -> Result<JsValu
     Ok(JsValue::FALSE)
 }
 
-fn dispatch_array_slice(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_array_slice(
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
     let ptr = receiver
         .as_ptr()
         .ok_or_else(|| JsError::Type("not an object".into()))?;
@@ -2656,7 +2660,7 @@ fn dispatch_array_slice(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, 
     let start = normalize_array_index(start_raw, len);
     let end = normalize_array_index(end_raw, len);
 
-    build_array_from_slice(&elements, start, end)
+    build_array_from_slice(runtime, &elements, start, end)
 }
 
 fn dispatch_array_map(
@@ -2680,7 +2684,7 @@ fn dispatch_array_map(
         let result = call_js_function(callback, &[*elem, idx_val, receiver], state, ctx, runtime)?;
         results.push(result);
     }
-    Ok(build_array_from_vec(&results))
+    Ok(build_array_from_vec(runtime, &results))
 }
 
 fn dispatch_array_filter(
@@ -2706,7 +2710,7 @@ fn dispatch_array_filter(
             results.push(*elem);
         }
     }
-    Ok(build_array_from_vec(&results))
+    Ok(build_array_from_vec(runtime, &results))
 }
 
 fn dispatch_array_foreach(
@@ -2745,7 +2749,7 @@ fn call_js_function(
     let func_idx = func_val.as_ptr().map_or(0, |p| p as usize);
     if func_idx >= BUILTIN_FN_MARKER {
         let builtin_id = func_idx - BUILTIN_FN_MARKER;
-        return call_builtin(builtin_id, args);
+        return call_builtin(runtime, builtin_id, args);
     }
     call_user_function(func_idx, args, state, ctx, runtime)
 }
@@ -2862,7 +2866,11 @@ fn dispatch_string_trim(receiver: JsValue) -> Result<JsValue, JsError> {
     Ok(methods::make_string_value(s.trim()))
 }
 
-fn dispatch_string_split(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_split(
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
     let sep = args
         .first()
@@ -2875,7 +2883,7 @@ fn dispatch_string_split(receiver: JsValue, args: &[JsValue]) -> Result<JsValue,
     } else {
         s.split(&sep).map(methods::make_string_value).collect()
     };
-    Ok(build_array_from_vec(&parts))
+    Ok(build_array_from_vec(runtime, &parts))
 }
 
 fn dispatch_string_replace(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
@@ -2931,7 +2939,7 @@ fn dispatch_string_ends_with(receiver: JsValue, args: &[JsValue]) -> Result<JsVa
 
 // -- Object static methods --
 
-fn dispatch_object_keys(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_object_keys(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !obj_val.is_object() {
         return Err(JsError::Type("Object.keys called on non-object".into()));
@@ -2953,10 +2961,10 @@ fn dispatch_object_keys(args: &[JsValue]) -> Result<JsValue, JsError> {
         let sb = methods::js_value_to_rust_string(*b);
         sa.cmp(&sb)
     });
-    Ok(build_array_from_vec(&keys))
+    Ok(build_array_from_vec(runtime, &keys))
 }
 
-fn dispatch_object_values(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_object_values(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !obj_val.is_object() {
         return Err(JsError::Type("Object.values called on non-object".into()));
@@ -2973,10 +2981,10 @@ fn dispatch_object_values(args: &[JsValue]) -> Result<JsValue, JsError> {
         .collect();
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
     let values: Vec<JsValue> = pairs.into_iter().map(|(_, v)| v).collect();
-    Ok(build_array_from_vec(&values))
+    Ok(build_array_from_vec(runtime, &values))
 }
 
-fn dispatch_object_create(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_object_create(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
     let proto_val = args.first().copied().unwrap_or(JsValue::NULL);
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
@@ -2985,8 +2993,7 @@ fn dispatch_object_create(args: &[JsValue]) -> Result<JsValue, JsError> {
     {
         obj.set_proto(ptr.cast::<JsObject>());
     }
-    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
-    Ok(JsValue::new_ptr(JsTag::Object, ptr))
+    Ok(leak_object(runtime, obj))
 }
 
 fn dispatch_object_define_property(args: &[JsValue]) -> Result<JsValue, JsError> {
@@ -3188,19 +3195,20 @@ fn normalize_array_index(raw: f64, len: i32) -> usize {
 
 /// Build an array `JsValue` from a slice of elements (range).
 fn build_array_from_slice(
+    runtime: &mut JsRuntime,
     elements: &[JsValue],
     start: usize,
     end: usize,
 ) -> Result<JsValue, JsError> {
     if start >= end || start >= elements.len() {
-        return Ok(build_array_from_vec(&[]));
+        return Ok(build_array_from_vec(runtime, &[]));
     }
     let actual_end = end.min(elements.len());
-    Ok(build_array_from_vec(&elements[start..actual_end]))
+    Ok(build_array_from_vec(runtime, &elements[start..actual_end]))
 }
 
 /// Build an array `JsValue` from a Vec of elements.
-fn build_array_from_vec(elements: &[JsValue]) -> JsValue {
+fn build_array_from_vec(runtime: &mut JsRuntime, elements: &[JsValue]) -> JsValue {
     let shape = rjs_core::Shape::new(None);
     #[allow(clippy::cast_possible_truncation)]
     let data = rjs_core::ObjectData::Array {
@@ -3212,8 +3220,7 @@ fn build_array_from_vec(elements: &[JsValue]) -> JsValue {
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(elements.len() as i32));
-    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
-    JsValue::new_ptr(JsTag::Object, ptr)
+    leak_object(runtime, obj)
 }
 
 /// Marker offset for built-in function pointers.
@@ -3227,7 +3234,7 @@ fn make_builtin_fn_value(builtin: BuiltinFn) -> JsValue {
 }
 
 /// Dispatch a built-in function call (non-constructor invocation).
-fn call_builtin(id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn call_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
     let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     match id {
         id if id == BuiltinFn::IsNaN as usize => {
@@ -3248,8 +3255,7 @@ fn call_builtin(id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
             if arg0.is_null_or_undefined() {
                 let shape = rjs_core::Shape::new(None);
                 let obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
-                let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
-                Ok(JsValue::new_ptr(JsTag::Object, ptr))
+                Ok(leak_object(runtime, obj))
             } else if arg0.is_object() {
                 Ok(arg0)
             } else {
@@ -3259,7 +3265,7 @@ fn call_builtin(id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
         }
         id if id == BuiltinFn::Array as usize => {
             // Array() as function creates an empty array
-            Ok(create_empty_array())
+            Ok(create_empty_array(runtime))
         }
         id if id == BuiltinFn::Function as usize => {
             // Function constructor: return a no-op function value.
@@ -3270,7 +3276,7 @@ fn call_builtin(id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
         id if is_error_builtin(id) => {
             // Error constructors also work as functions (same as new)
             #[allow(clippy::cast_possible_truncation)]
-            Ok(create_error_object(id, args))
+            Ok(create_error_object(runtime, id, args))
         }
         id if id == BuiltinFn::Symbol as usize => {
             let desc = if arg0.is_undefined() {
@@ -3380,21 +3386,22 @@ fn call_eval(
         this_val: JsValue::UNDEFINED,
         with_stack: Vec::new(),
         last_prop_receiver: JsValue::UNDEFINED,
+        kind: FrameKind::Script,
+        suspended: false,
     };
 
     run_vm_loop(&mut eval_state, ctx, runtime)
 }
 
 /// Dispatch a built-in constructor call (via `new` operator).
-fn new_builtin(id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
     match id {
         id if id == BuiltinFn::Object as usize => {
             let shape = rjs_core::Shape::new(None);
             let obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
-            let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
-            Ok(JsValue::new_ptr(JsTag::Object, ptr))
+            Ok(leak_object(runtime, obj))
         }
-        id if id == BuiltinFn::Array as usize => Ok(create_empty_array()),
+        id if id == BuiltinFn::Array as usize => Ok(create_empty_array(runtime)),
         id if id == BuiltinFn::Boolean as usize => {
             // new Boolean(val) creates a wrapper object
             let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
@@ -3404,8 +3411,7 @@ fn new_builtin(id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
                 "$$primitive_value".to_owned(),
                 JsValue::new_bool(is_truthy(arg0)),
             );
-            let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
-            Ok(JsValue::new_ptr(JsTag::Object, ptr))
+            Ok(leak_object(runtime, obj))
         }
         id if id == BuiltinFn::Number as usize => {
             let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
@@ -3415,8 +3421,7 @@ fn new_builtin(id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
                 "$$primitive_value".to_owned(),
                 number_value(to_number(arg0)),
             );
-            let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
-            Ok(JsValue::new_ptr(JsTag::Object, ptr))
+            Ok(leak_object(runtime, obj))
         }
         id if id == BuiltinFn::StringFn as usize => {
             let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
@@ -3426,36 +3431,42 @@ fn new_builtin(id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
                 "$$primitive_value".to_owned(),
                 make_string_value(&to_string(arg0)),
             );
-            let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
-            Ok(JsValue::new_ptr(JsTag::Object, ptr))
+            Ok(leak_object(runtime, obj))
         }
-        id if is_error_builtin(id) => Ok(create_error_object(id, args)),
+        id if is_error_builtin(id) => Ok(create_error_object(runtime, id, args)),
         id if id == BuiltinFn::Symbol as usize => {
             Err(JsError::Type("Symbol is not a constructor".into()))
         }
         id if id == BuiltinFn::BigInt as usize => {
             Err(JsError::Type("BigInt is not a constructor".into()))
         }
-        id if id == BuiltinFn::Map as usize => Ok(make_empty_map()),
-        id if id == BuiltinFn::Set as usize => Ok(make_empty_set()),
-        id if id == BuiltinFn::ArrayBuffer as usize => construct_array_buffer(args),
-        id if id == BuiltinFn::DataView as usize => construct_data_view(args),
+        id if id == BuiltinFn::Map as usize => Ok(make_empty_map(runtime)),
+        id if id == BuiltinFn::Set as usize => Ok(make_empty_set(runtime)),
+        id if id == BuiltinFn::ArrayBuffer as usize => construct_array_buffer(runtime, args),
+        id if id == BuiltinFn::DataView as usize => construct_data_view(runtime, args),
         id if TypedArrayKind::from_builtin(id).is_some() => {
             let kind = TypedArrayKind::from_builtin(id)
                 .ok_or_else(|| JsError::Type("invalid typed array kind".into()))?;
-            construct_typed_array(kind, args)
+            construct_typed_array(runtime, kind, args)
         }
         _ => Err(JsError::Type("not a constructor".into())),
     }
 }
 
-/// Build a `JsValue` for a freshly leaked `JsObject`.
-fn leak_object(obj: JsObject) -> JsValue {
-    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
+/// Build a `JsValue` for a newly allocated `JsObject`, registering it with
+/// the runtime's cycle-collector list.
+///
+/// This is the single sanctioned path for creating GC-managed objects from
+/// the interpreter. It used to be called `leak_object` back when the
+/// interpreter just called `Box::into_raw` and never freed anything; Phase P
+/// funnels all allocation through [`JsRuntime::alloc_object`] so that Phase G
+/// can start actually collecting without having to audit every site again.
+fn leak_object(runtime: &mut JsRuntime, obj: JsObject) -> JsValue {
+    let ptr = runtime.alloc_object(obj).cast::<u8>();
     JsValue::new_ptr(JsTag::Object, ptr)
 }
 
-fn construct_array_buffer(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn construct_array_buffer(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
     let length = args
         .first()
         .copied()
@@ -3472,10 +3483,10 @@ fn construct_array_buffer(args: &[JsValue]) -> Result<JsValue, JsError> {
     obj.set_property_by_name("$$is_array_buffer".to_owned(), JsValue::new_bool(true));
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     obj.set_property_by_name("byteLength".to_owned(), JsValue::new_int(len as i32));
-    Ok(leak_object(obj))
+    Ok(leak_object(runtime, obj))
 }
 
-fn construct_data_view(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn construct_data_view(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
     let buffer = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let buffer_obj = obj_ref(buffer)
         .ok_or_else(|| JsError::Type("DataView: first argument must be an ArrayBuffer".into()))?;
@@ -3527,10 +3538,14 @@ fn construct_data_view(args: &[JsValue]) -> Result<JsValue, JsError> {
         "byteLength".to_owned(),
         JsValue::new_int(byte_length as i32),
     );
-    Ok(leak_object(obj))
+    Ok(leak_object(runtime, obj))
 }
 
-fn construct_typed_array(kind: TypedArrayKind, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn construct_typed_array(
+    runtime: &mut JsRuntime,
+    kind: TypedArrayKind,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
     let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let elem_size = kind.element_size();
 
@@ -3548,8 +3563,14 @@ fn construct_typed_array(kind: TypedArrayKind, args: &[JsValue]) -> Result<JsVal
         let element_count = length as usize;
         let byte_length = element_count.saturating_mul(elem_size);
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let buffer = construct_array_buffer(&[JsValue::new_int(byte_length as i32)])?;
-        return Ok(make_typed_array_view(buffer, 0, element_count, kind));
+        let buffer = construct_array_buffer(runtime, &[JsValue::new_int(byte_length as i32)])?;
+        return Ok(make_typed_array_view(
+            runtime,
+            buffer,
+            0,
+            element_count,
+            kind,
+        ));
     }
 
     if arg0.is_object() {
@@ -3592,6 +3613,7 @@ fn construct_typed_array(kind: TypedArrayKind, args: &[JsValue]) -> Result<JsVal
                 }
             };
             return Ok(make_typed_array_view(
+                runtime,
                 arg0,
                 byte_offset,
                 element_count,
@@ -3610,8 +3632,8 @@ fn construct_typed_array(kind: TypedArrayKind, args: &[JsValue]) -> Result<JsVal
         let element_count = length as usize;
         let byte_length = element_count.saturating_mul(elem_size);
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let buffer = construct_array_buffer(&[JsValue::new_int(byte_length as i32)])?;
-        let view = make_typed_array_view(buffer, 0, element_count, kind);
+        let buffer = construct_array_buffer(runtime, &[JsValue::new_int(byte_length as i32)])?;
+        let view = make_typed_array_view(runtime, buffer, 0, element_count, kind);
         for i in 0..element_count {
             let v = inner
                 .get_property_by_name(&i.to_string())
@@ -3622,11 +3644,12 @@ fn construct_typed_array(kind: TypedArrayKind, args: &[JsValue]) -> Result<JsVal
     }
 
     // Fallback: empty
-    let buffer = construct_array_buffer(&[JsValue::new_int(0)])?;
-    Ok(make_typed_array_view(buffer, 0, 0, kind))
+    let buffer = construct_array_buffer(runtime, &[JsValue::new_int(0)])?;
+    Ok(make_typed_array_view(runtime, buffer, 0, 0, kind))
 }
 
 fn make_typed_array_view(
+    runtime: &mut JsRuntime,
     buffer: JsValue,
     byte_offset: usize,
     length: usize,
@@ -3660,7 +3683,7 @@ fn make_typed_array_view(
     );
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(length as i32));
-    leak_object(obj)
+    leak_object(runtime, obj)
 }
 
 /// Read an element from a typed array view at the given index.
@@ -3971,20 +3994,19 @@ fn parse_float_prefix_len(s: &str) -> usize {
 }
 
 /// Create an empty JavaScript array object.
-fn create_empty_array() -> JsValue {
+fn create_empty_array(runtime: &mut JsRuntime) -> JsValue {
     let shape = rjs_core::Shape::new(None);
     let data = rjs_core::ObjectData::Array { length: 0 };
     let mut obj = rjs_core::JsObject::with_data(shape, rjs_core::CLASS_ARRAY, data);
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(0));
-    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
-    JsValue::new_ptr(JsTag::Object, ptr)
+    leak_object(runtime, obj)
 }
 
 /// Create a JavaScript `arguments` object from function call arguments.
 ///
 /// The resulting object has numeric indexed properties (`0`, `1`, ...)
 /// and a `length` property, mimicking the array-like `arguments` object.
-fn create_arguments_object(args: &[JsValue]) -> JsValue {
+fn create_arguments_object(runtime: &mut JsRuntime, args: &[JsValue]) -> JsValue {
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
     for (i, arg) in args.iter().enumerate() {
@@ -3992,12 +4014,11 @@ fn create_arguments_object(args: &[JsValue]) -> JsValue {
     }
     #[allow(clippy::cast_possible_truncation)]
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(args.len() as i32));
-    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
-    JsValue::new_ptr(JsTag::Object, ptr)
+    leak_object(runtime, obj)
 }
 
 /// Create a JavaScript error object with a `$$error_type` tag, `name`, and `message` properties.
-fn create_error_object(error_type_id: usize, args: &[JsValue]) -> JsValue {
+fn create_error_object(runtime: &mut JsRuntime, error_type_id: usize, args: &[JsValue]) -> JsValue {
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_ERROR);
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -4015,8 +4036,7 @@ fn create_error_object(error_type_id: usize, args: &[JsValue]) -> JsValue {
             obj.set_property_by_name("message".to_owned(), make_string_value(&to_string(*msg)));
         }
     }
-    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
-    JsValue::new_ptr(JsTag::Object, ptr)
+    leak_object(runtime, obj)
 }
 
 /// Get the JavaScript name string for an error builtin id.
@@ -4035,7 +4055,7 @@ fn error_builtin_name(id: usize) -> &'static str {
 }
 
 /// Convert a Rust `JsError` to a JavaScript error object for catch handlers.
-fn js_error_to_value(err: &JsError) -> JsValue {
+fn js_error_to_value(runtime: &mut JsRuntime, err: &JsError) -> JsValue {
     let (error_type_id, message) = match err {
         JsError::Type(msg) => (BuiltinFn::TypeError as usize, msg.clone()),
         JsError::Reference(msg) => (BuiltinFn::ReferenceError as usize, msg.clone()),
@@ -4045,7 +4065,7 @@ fn js_error_to_value(err: &JsError) -> JsValue {
         _ => (BuiltinFn::Error as usize, err.to_string()),
     };
     let msg_val = make_string_value(&message);
-    create_error_object(error_type_id, &[msg_val])
+    create_error_object(runtime, error_type_id, &[msg_val])
 }
 
 fn exec_call_new(
@@ -4085,7 +4105,7 @@ fn exec_call_new(
                 state.stack.push(result);
                 return Ok(());
             }
-            let result = new_builtin(builtin_id, &args)?;
+            let result = new_builtin(runtime, builtin_id, &args)?;
             state.stack.push(result);
             return Ok(());
         }
@@ -4101,8 +4121,7 @@ fn exec_call_new(
         // Create a new object to serve as `this`
         let shape = rjs_core::Shape::new(None);
         let new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
-        let obj_ptr = Box::into_raw(Box::new(new_obj)).cast::<u8>();
-        let this_val = JsValue::new_ptr(JsTag::Object, obj_ptr);
+        let this_val = leak_object(runtime, new_obj);
 
         let mut child_locals = vec![JsValue::UNDEFINED; child_func.var_count as usize];
         for (i, arg) in args.iter().enumerate() {
@@ -4112,7 +4131,7 @@ fn exec_call_new(
         }
 
         // Create the `arguments` object for the constructor body.
-        let arguments_obj = create_arguments_object(&args);
+        let arguments_obj = create_arguments_object(runtime, &args);
         let globals = unsafe { &mut *state.globals };
         let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
 
@@ -4130,6 +4149,8 @@ fn exec_call_new(
             this_val,
             with_stack: Vec::new(),
             last_prop_receiver: JsValue::UNDEFINED,
+            kind: FrameKind::Function,
+            suspended: false,
         };
 
         let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -4192,7 +4213,7 @@ fn exec_call_spread(
                 state.stack.push(result);
                 return Ok(());
             }
-            let result = call_builtin(builtin_id, &args)?;
+            let result = call_builtin(runtime, builtin_id, &args)?;
             state.stack.push(result);
             return Ok(());
         }
@@ -4276,7 +4297,7 @@ fn exec_swap(state: &mut VmState<'_>) -> Result<(), JsError> {
     Ok(())
 }
 
-fn exec_new_array(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_new_array(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result<(), JsError> {
     let count = read_u16(state)? as usize;
     // Pop N elements in reverse order.
     let mut elements = Vec::with_capacity(count);
@@ -4298,8 +4319,7 @@ fn exec_new_array(state: &mut VmState<'_>) -> Result<(), JsError> {
     #[allow(clippy::cast_possible_truncation)]
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(count as i32));
 
-    let obj_ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
-    state.stack.push(JsValue::new_ptr(JsTag::Object, obj_ptr));
+    state.stack.push(leak_object(runtime, obj));
     Ok(())
 }
 
@@ -4349,24 +4369,23 @@ fn exec_get_exception(state: &mut VmState<'_>, ctx: &mut JsContext) -> Result<()
 const PROMISE_STATE_FULFILLED: i32 = 1;
 const PROMISE_STATE_REJECTED: i32 = 2;
 
-fn make_promise_object(state_tag: i32, value: JsValue) -> JsValue {
+fn make_promise_object(runtime: &mut JsRuntime, state_tag: i32, value: JsValue) -> JsValue {
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
     obj.set_property_by_name("$$promise_state".to_owned(), JsValue::new_int(state_tag));
     obj.set_property_by_name("$$promise_value".to_owned(), value);
-    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
-    JsValue::new_ptr(JsTag::Object, ptr)
+    leak_object(runtime, obj)
 }
 
-fn promise_create_resolved(value: JsValue) -> JsValue {
+fn promise_create_resolved(runtime: &mut JsRuntime, value: JsValue) -> JsValue {
     if let Some((s, v)) = read_promise(value) {
-        return make_promise_object(s, v);
+        return make_promise_object(runtime, s, v);
     }
-    make_promise_object(PROMISE_STATE_FULFILLED, value)
+    make_promise_object(runtime, PROMISE_STATE_FULFILLED, value)
 }
 
-fn promise_create_rejected(reason: JsValue) -> JsValue {
-    make_promise_object(PROMISE_STATE_REJECTED, reason)
+fn promise_create_rejected(runtime: &mut JsRuntime, reason: JsValue) -> JsValue {
+    make_promise_object(runtime, PROMISE_STATE_REJECTED, reason)
 }
 
 fn read_promise(val: JsValue) -> Option<(i32, JsValue)> {
@@ -4397,7 +4416,7 @@ fn invoke_callable(
         let func_idx = func.as_ptr().map_or(0, |p| p as usize);
         if func_idx >= BUILTIN_FN_MARKER {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
-            return call_builtin(builtin_id, args);
+            return call_builtin(runtime, builtin_id, args);
         }
         return call_user_function_with_this(func_idx, args, this_val, state, ctx, runtime);
     }
@@ -4424,19 +4443,25 @@ fn dispatch_promise_then(
                 ctx,
                 runtime,
             ) {
-                Ok(r) => Ok(promise_create_resolved(r)),
-                Err(e) => Ok(promise_create_rejected(js_error_to_value(&e))),
+                Ok(r) => Ok(promise_create_resolved(runtime, r)),
+                Err(e) => {
+                    let val = js_error_to_value(runtime, &e);
+                    Ok(promise_create_rejected(runtime, val))
+                }
             };
         }
-        return Ok(promise_create_resolved(v));
+        return Ok(promise_create_resolved(runtime, v));
     }
     if !on_rejected.is_null_or_undefined() {
         return match invoke_callable(on_rejected, JsValue::UNDEFINED, &[v], state, ctx, runtime) {
-            Ok(r) => Ok(promise_create_resolved(r)),
-            Err(e) => Ok(promise_create_rejected(js_error_to_value(&e))),
+            Ok(r) => Ok(promise_create_resolved(runtime, r)),
+            Err(e) => {
+                let val = js_error_to_value(runtime, &e);
+                Ok(promise_create_rejected(runtime, val))
+            }
         };
     }
-    Ok(promise_create_rejected(v))
+    Ok(promise_create_rejected(runtime, v))
 }
 
 fn dispatch_promise_catch(
@@ -4467,10 +4492,11 @@ fn dispatch_promise_finally(
     if !handler.is_null_or_undefined()
         && let Err(e) = invoke_callable(handler, JsValue::UNDEFINED, &[], state, ctx, runtime)
     {
-        return Ok(promise_create_rejected(js_error_to_value(&e)));
+        let val = js_error_to_value(runtime, &e);
+        return Ok(promise_create_rejected(runtime, val));
     }
     let (s, v) = read_promise(receiver).unwrap_or((PROMISE_STATE_FULFILLED, JsValue::UNDEFINED));
-    Ok(make_promise_object(s, v))
+    Ok(make_promise_object(runtime, s, v))
 }
 
 fn collect_iterable_values(arg: JsValue) -> Vec<JsValue> {
@@ -4488,32 +4514,34 @@ fn dispatch_promise_all(
     args: &[JsValue],
     _state: &mut VmState<'_>,
     _ctx: &mut JsContext,
-    _runtime: &mut JsRuntime,
+    runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let items = collect_iterable_values(args.first().copied().unwrap_or(JsValue::UNDEFINED));
     let mut results = Vec::with_capacity(items.len());
     for item in items {
         let (s, v) = read_promise(item).unwrap_or((PROMISE_STATE_FULFILLED, item));
         if s == PROMISE_STATE_REJECTED {
-            return Ok(promise_create_rejected(v));
+            return Ok(promise_create_rejected(runtime, v));
         }
         results.push(v);
     }
-    Ok(promise_create_resolved(create_array_from_values(&results)))
+    let arr = create_array_from_values(runtime, &results);
+    Ok(promise_create_resolved(runtime, arr))
 }
 
 fn dispatch_promise_race(
     args: &[JsValue],
     _state: &mut VmState<'_>,
     _ctx: &mut JsContext,
-    _runtime: &mut JsRuntime,
+    runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let items = collect_iterable_values(args.first().copied().unwrap_or(JsValue::UNDEFINED));
     if let Some(first) = items.into_iter().next() {
         let (s, v) = read_promise(first).unwrap_or((PROMISE_STATE_FULFILLED, first));
-        return Ok(make_promise_object(s, v));
+        return Ok(make_promise_object(runtime, s, v));
     }
     Ok(make_promise_object(
+        runtime,
         PROMISE_STATE_FULFILLED,
         JsValue::UNDEFINED,
     ))
@@ -4523,7 +4551,7 @@ fn dispatch_promise_all_settled(
     args: &[JsValue],
     _state: &mut VmState<'_>,
     _ctx: &mut JsContext,
-    _runtime: &mut JsRuntime,
+    runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let items = collect_iterable_values(args.first().copied().unwrap_or(JsValue::UNDEFINED));
     let mut results = Vec::with_capacity(items.len());
@@ -4539,31 +4567,32 @@ fn dispatch_promise_all_settled(
                 .set_property_by_name("status".to_owned(), methods::make_string_value("fulfilled"));
             entry.set_property_by_name("value".to_owned(), v);
         }
-        let ptr = Box::into_raw(Box::new(entry)).cast::<u8>();
-        results.push(JsValue::new_ptr(JsTag::Object, ptr));
+        results.push(leak_object(runtime, entry));
     }
-    Ok(promise_create_resolved(create_array_from_values(&results)))
+    let arr = create_array_from_values(runtime, &results);
+    Ok(promise_create_resolved(runtime, arr))
 }
 
 fn dispatch_promise_any(
     args: &[JsValue],
     _state: &mut VmState<'_>,
     _ctx: &mut JsContext,
-    _runtime: &mut JsRuntime,
+    runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let items = collect_iterable_values(args.first().copied().unwrap_or(JsValue::UNDEFINED));
     for item in &items {
         let (s, v) = read_promise(*item).unwrap_or((PROMISE_STATE_FULFILLED, *item));
         if s == PROMISE_STATE_FULFILLED {
-            return Ok(promise_create_resolved(v));
+            return Ok(promise_create_resolved(runtime, v));
         }
     }
-    Ok(promise_create_rejected(methods::make_string_value(
-        "All promises were rejected",
-    )))
+    Ok(promise_create_rejected(
+        runtime,
+        methods::make_string_value("All promises were rejected"),
+    ))
 }
 
-fn create_array_from_values(values: &[JsValue]) -> JsValue {
+fn create_array_from_values(runtime: &mut JsRuntime, values: &[JsValue]) -> JsValue {
     let shape = rjs_core::Shape::new(None);
     #[allow(clippy::cast_possible_truncation)]
     let data = rjs_core::ObjectData::Array {
@@ -4575,8 +4604,7 @@ fn create_array_from_values(values: &[JsValue]) -> JsValue {
     for (i, v) in values.iter().enumerate() {
         obj.set_property_by_name(i.to_string(), *v);
     }
-    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
-    JsValue::new_ptr(JsTag::Object, ptr)
+    leak_object(runtime, obj)
 }
 
 // -- Iterator protocol, Map, and Set --
@@ -4590,24 +4618,22 @@ const ITER_KIND_SET_VALUES: i32 = 5;
 const ITER_KIND_SET_ENTRIES: i32 = 6;
 
 /// Build an iterator object wrapping a target value at a given index/kind.
-fn make_iterator_object(kind: i32, target: JsValue) -> JsValue {
+fn make_iterator_object(runtime: &mut JsRuntime, kind: i32, target: JsValue) -> JsValue {
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
     obj.set_property_by_name("$$iter_kind".to_owned(), JsValue::new_int(kind));
     obj.set_property_by_name("$$iter_target".to_owned(), target);
     obj.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(0));
-    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
-    JsValue::new_ptr(JsTag::Object, ptr)
+    leak_object(runtime, obj)
 }
 
 /// Make an iterator-result `{value, done}` object.
-fn make_iter_result(value: JsValue, done: bool) -> JsValue {
+fn make_iter_result(runtime: &mut JsRuntime, value: JsValue, done: bool) -> JsValue {
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
     obj.set_property_by_name("value".to_owned(), value);
     obj.set_property_by_name("done".to_owned(), JsValue::new_bool(done));
-    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
-    JsValue::new_ptr(JsTag::Object, ptr)
+    leak_object(runtime, obj)
 }
 
 /// Helper: get a mutable JsObject reference from a JsValue.
@@ -4662,14 +4688,14 @@ fn get_iterator(
         && let Some(obj) = obj_ref(val)
     {
         if obj.class_id() == rjs_core::CLASS_ARRAY {
-            return Ok(make_iterator_object(ITER_KIND_ARRAY, val));
+            return Ok(make_iterator_object(runtime, ITER_KIND_ARRAY, val));
         }
         // Map / Set default iteration
         if obj.has_own_property_by_name("$$map_data") {
-            return Ok(make_iterator_object(ITER_KIND_MAP_ENTRIES, val));
+            return Ok(make_iterator_object(runtime, ITER_KIND_MAP_ENTRIES, val));
         }
         if obj.has_own_property_by_name("$$set_data") {
-            return Ok(make_iterator_object(ITER_KIND_SET_VALUES, val));
+            return Ok(make_iterator_object(runtime, ITER_KIND_SET_VALUES, val));
         }
         // User Symbol.iterator method
         let key = format!("@@symbol_{SYM_ITERATOR}");
@@ -4679,7 +4705,7 @@ fn get_iterator(
         }
     }
     if val.is_string() {
-        return Ok(make_iterator_object(ITER_KIND_STRING, val));
+        return Ok(make_iterator_object(runtime, ITER_KIND_STRING, val));
     }
     Err(JsError::Type("value is not iterable".into()))
 }
@@ -4695,7 +4721,7 @@ fn iterator_next(
         && let Some(kind_v) = obj.get_own_property_by_name("$$iter_kind")
         && let Some(kind) = kind_v.as_int()
     {
-        return Ok(builtin_iter_next(iter, kind));
+        return Ok(builtin_iter_next(runtime, iter, kind));
     }
     // Generic: call .next()
     if let Some(obj) = obj_ref(iter) {
@@ -4708,10 +4734,10 @@ fn iterator_next(
 }
 
 /// Built-in iterator next: handles arrays, strings, maps, sets.
-fn builtin_iter_next(iter: JsValue, kind: i32) -> JsValue {
+fn builtin_iter_next(runtime: &mut JsRuntime, iter: JsValue, kind: i32) -> JsValue {
     let obj = match obj_mut(iter) {
         Some(o) => o,
-        None => return make_iter_result(JsValue::UNDEFINED, true),
+        None => return make_iter_result(runtime, JsValue::UNDEFINED, true),
     };
     let target = obj
         .get_own_property_by_name("$$iter_target")
@@ -4724,17 +4750,17 @@ fn builtin_iter_next(iter: JsValue, kind: i32) -> JsValue {
         ITER_KIND_ARRAY => {
             let target_obj = match obj_ref(target) {
                 Some(o) => o,
-                None => return make_iter_result(JsValue::UNDEFINED, true),
+                None => return make_iter_result(runtime, JsValue::UNDEFINED, true),
             };
             let len = get_array_length(target_obj);
             if index >= len {
-                return make_iter_result(JsValue::UNDEFINED, true);
+                return make_iter_result(runtime, JsValue::UNDEFINED, true);
             }
             let v = target_obj
                 .get_own_property_by_name(&index.to_string())
                 .unwrap_or(JsValue::UNDEFINED);
             obj.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(index + 1));
-            make_iter_result(v, false)
+            make_iter_result(runtime, v, false)
         }
         ITER_KIND_STRING => {
             let s = if target.is_string() {
@@ -4747,30 +4773,30 @@ fn builtin_iter_next(iter: JsValue, kind: i32) -> JsValue {
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             let len = chars.len() as i32;
             if index >= len {
-                return make_iter_result(JsValue::UNDEFINED, true);
+                return make_iter_result(runtime, JsValue::UNDEFINED, true);
             }
             let ch = chars[index as usize].to_string();
             let v = methods::make_string_value(&ch);
             obj.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(index + 1));
-            make_iter_result(v, false)
+            make_iter_result(runtime, v, false)
         }
         ITER_KIND_MAP_KEYS | ITER_KIND_MAP_VALUES | ITER_KIND_MAP_ENTRIES => {
             let entries = match obj_ref(target) {
                 Some(o) => o
                     .get_own_property_by_name("$$map_data")
                     .unwrap_or(JsValue::UNDEFINED),
-                None => return make_iter_result(JsValue::UNDEFINED, true),
+                None => return make_iter_result(runtime, JsValue::UNDEFINED, true),
             };
             let entries_obj = match obj_ref(entries) {
                 Some(o) => o,
-                None => return make_iter_result(JsValue::UNDEFINED, true),
+                None => return make_iter_result(runtime, JsValue::UNDEFINED, true),
             };
             // entries layout: pairs at indices 2*i, 2*i+1 (key, value), `length` is total slot
             // count
             let len = get_array_length(entries_obj);
             let pair_idx = index;
             if pair_idx * 2 >= len {
-                return make_iter_result(JsValue::UNDEFINED, true);
+                return make_iter_result(runtime, JsValue::UNDEFINED, true);
             }
             let k = entries_obj
                 .get_own_property_by_name(&(pair_idx * 2).to_string())
@@ -4782,75 +4808,73 @@ fn builtin_iter_next(iter: JsValue, kind: i32) -> JsValue {
             let result_val = match kind {
                 ITER_KIND_MAP_KEYS => k,
                 ITER_KIND_MAP_VALUES => v,
-                _ => create_array_from_values(&[k, v]),
+                _ => create_array_from_values(runtime, &[k, v]),
             };
-            make_iter_result(result_val, false)
+            make_iter_result(runtime, result_val, false)
         }
         ITER_KIND_SET_VALUES | ITER_KIND_SET_ENTRIES => {
             let entries = match obj_ref(target) {
                 Some(o) => o
                     .get_own_property_by_name("$$set_data")
                     .unwrap_or(JsValue::UNDEFINED),
-                None => return make_iter_result(JsValue::UNDEFINED, true),
+                None => return make_iter_result(runtime, JsValue::UNDEFINED, true),
             };
             let entries_obj = match obj_ref(entries) {
                 Some(o) => o,
-                None => return make_iter_result(JsValue::UNDEFINED, true),
+                None => return make_iter_result(runtime, JsValue::UNDEFINED, true),
             };
             let len = get_array_length(entries_obj);
             if index >= len {
-                return make_iter_result(JsValue::UNDEFINED, true);
+                return make_iter_result(runtime, JsValue::UNDEFINED, true);
             }
             let v = entries_obj
                 .get_own_property_by_name(&index.to_string())
                 .unwrap_or(JsValue::UNDEFINED);
             obj.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(index + 1));
             let result_val = if kind == ITER_KIND_SET_ENTRIES {
-                create_array_from_values(&[v, v])
+                create_array_from_values(runtime, &[v, v])
             } else {
                 v
             };
-            make_iter_result(result_val, false)
+            make_iter_result(runtime, result_val, false)
         }
-        _ => make_iter_result(JsValue::UNDEFINED, true),
+        _ => make_iter_result(runtime, JsValue::UNDEFINED, true),
     }
 }
 
-fn dispatch_iterator_next(receiver: JsValue) -> Result<JsValue, JsError> {
+fn dispatch_iterator_next(runtime: &mut JsRuntime, receiver: JsValue) -> Result<JsValue, JsError> {
     if let Some(obj) = obj_ref(receiver)
         && let Some(kind_v) = obj.get_own_property_by_name("$$iter_kind")
         && let Some(kind) = kind_v.as_int()
     {
-        return Ok(builtin_iter_next(receiver, kind));
+        return Ok(builtin_iter_next(runtime, receiver, kind));
     }
-    Ok(make_iter_result(JsValue::UNDEFINED, true))
+    Ok(make_iter_result(runtime, JsValue::UNDEFINED, true))
 }
 
-fn make_collection_iterator(receiver: JsValue, kind: i32) -> JsValue {
-    make_iterator_object(kind, receiver)
+fn make_collection_iterator(runtime: &mut JsRuntime, receiver: JsValue, kind: i32) -> JsValue {
+    make_iterator_object(runtime, kind, receiver)
 }
 
 // -- Map --
 
 /// Create an empty map object with internal entries array.
-fn make_empty_map() -> JsValue {
+fn make_empty_map(runtime: &mut JsRuntime) -> JsValue {
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
-    let entries = create_array_from_values(&[]);
+    let entries = create_array_from_values(runtime, &[]);
     obj.set_property_by_name("$$map_data".to_owned(), entries);
     obj.set_property_by_name("size".to_owned(), JsValue::new_int(0));
-    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
-    JsValue::new_ptr(JsTag::Object, ptr)
+    leak_object(runtime, obj)
 }
 
-fn make_empty_set() -> JsValue {
+fn make_empty_set(runtime: &mut JsRuntime) -> JsValue {
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
-    let entries = create_array_from_values(&[]);
+    let entries = create_array_from_values(runtime, &[]);
     obj.set_property_by_name("$$set_data".to_owned(), entries);
     obj.set_property_by_name("size".to_owned(), JsValue::new_int(0));
-    let ptr = Box::into_raw(Box::new(obj)).cast::<u8>();
-    JsValue::new_ptr(JsTag::Object, ptr)
+    leak_object(runtime, obj)
 }
 
 /// Construct a Map, optionally seeding from an iterable of [key, value] pairs.
@@ -4860,7 +4884,7 @@ fn construct_map(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let map = make_empty_map();
+    let map = make_empty_map(runtime);
     let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if arg0.is_null_or_undefined() {
         return Ok(map);
@@ -4903,7 +4927,7 @@ fn construct_set(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let set = make_empty_set();
+    let set = make_empty_set(runtime);
     let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if arg0.is_null_or_undefined() {
         return Ok(set);

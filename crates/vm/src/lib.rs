@@ -7,6 +7,7 @@
 #![warn(missing_docs, missing_debug_implementations)]
 
 mod bytecode;
+mod frame;
 mod interpreter;
 mod methods;
 mod opcode;
@@ -16,5 +17,6 @@ pub use bytecode::{
     read_i16, read_i32, read_u8, read_u16, read_u32, write_i8, write_i16, write_i32, write_u8,
     write_u16, write_u32,
 };
+pub use frame::{CallFrame, FrameKind};
 pub use interpreter::Interpreter;
 pub use opcode::{OPCODE_COUNT, OpCode, OpcodeInfo};

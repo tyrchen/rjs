@@ -10,12 +10,13 @@
 //! share a single runtime. Currently, contexts hold a raw pointer to their runtime;
 //! future phases will refine this to a safer ownership model.
 
-use std::{collections::HashMap, fmt};
+use std::{collections::HashMap, fmt, ptr::NonNull};
 
 use crate::{
     atom::{Atom, AtomTable},
-    gc::GcState,
+    gc::{GcState, GcThing},
     module::ModuleDef,
+    object::JsObject,
     value::JsValue,
 };
 
@@ -135,6 +136,36 @@ impl JsRuntime {
     /// Overwrites any previously loaded module at the same path.
     pub fn insert_module(&mut self, path: String, module: ModuleDef) {
         self.loaded_modules.insert(path, module);
+    }
+
+    /// Allocate a new [`JsObject`] on the heap and link it into the cycle
+    /// collector's object list.
+    ///
+    /// This is the sanctioned path for creating garbage-collected objects in
+    /// the VM. Previously the interpreter used `Box::into_raw(Box::new(..))`
+    /// directly, which leaked the object and bypassed the collector entirely.
+    /// Phase P funnels allocations through here so that Phase G can later
+    /// actually run the collector without having to audit every allocation
+    /// site again.
+    ///
+    /// The returned pointer owns exactly one reference count. Callers are
+    /// responsible for ensuring the object is eventually freed (Phase G will
+    /// wire this up to the sweep phase).
+    #[must_use]
+    pub fn alloc_object(&mut self, obj: JsObject) -> *mut JsObject {
+        let ptr = Box::into_raw(Box::new(obj));
+        // SAFETY: `ptr` was just allocated from a Box and is non-null. We
+        // link its GC header into the collector list; the pointer remains
+        // valid until the object is explicitly freed.
+        unsafe {
+            let header_ptr = NonNull::new_unchecked(
+                std::ptr::from_ref((*ptr).gc_header())
+                    .cast::<crate::gc::GcHeader>()
+                    .cast_mut(),
+            );
+            self.gc_state.register(header_ptr);
+        }
+        ptr
     }
 }
 

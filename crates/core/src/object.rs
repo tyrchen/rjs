@@ -398,10 +398,57 @@ pub const CLASS_DATE: ClassId = ClassId(8);
 /// Symbol wrapper object class.
 pub const CLASS_SYMBOL: ClassId = ClassId(9);
 
+/// Placeholder state for generator objects.
+///
+/// Phase P only wires the [`ObjectData`] slot; Phase B will populate this with
+/// a saved [`CallFrame`](crate) plus generator status. Defined as a real type
+/// (not a stub) so that `ObjectData` can be exhaustively pattern-matched.
+#[derive(Debug, Clone, Default)]
+pub struct GeneratorState {
+    /// Reserved for Phase B. Present so the struct has at least one field and
+    /// is trivially constructible.
+    pub done: bool,
+}
+
+/// Placeholder state for promise objects.
+///
+/// Phase A will populate this with resolve/reject reactions and settled value.
+#[derive(Debug, Clone, Default)]
+pub struct PromiseState {
+    /// Reserved for Phase A.
+    pub settled: bool,
+}
+
+/// Placeholder state for typed array / ArrayBuffer-backed views.
+///
+/// Phase D will populate this with buffer pointer, byte offset, length, and
+/// element kind.
+#[derive(Debug, Clone, Default)]
+pub struct TypedArrayState {
+    /// Reserved for Phase D.
+    pub byte_offset: u32,
+    /// Reserved for Phase D.
+    pub length: u32,
+}
+
+/// Set of private brands attached to a class instance.
+///
+/// Phase C will populate this with unique private-name atoms used for brand
+/// checks on private methods.
+#[derive(Debug, Clone, Default)]
+pub struct BrandSet {
+    /// Brand atoms as raw `u32` values. Raw `u32` is used here to avoid a
+    /// cyclic dependency with the atom module; the parser/runtime will
+    /// interpret these as `Atom` values when the feature lands.
+    pub brands: Vec<u32>,
+}
+
 /// Internal data associated with specific object types.
 ///
 /// Most objects have no extra data (`None`). Specialized object types
-/// such as arrays and functions store additional state here.
+/// such as arrays, functions, generators, and promises store additional state
+/// here. Phase P introduces the full variant set; later phases flesh out the
+/// placeholder state structs.
 #[derive(Debug, Clone, Default)]
 pub enum ObjectData {
     /// No internal data (plain object).
@@ -418,6 +465,16 @@ pub enum ObjectData {
         /// Placeholder for function bytecode reference.
         bytecode_index: u32,
     },
+    /// Generator object state (reserved for Phase B).
+    Generator(Box<GeneratorState>),
+    /// Promise object state (reserved for Phase A).
+    Promise(Box<PromiseState>),
+    /// Date object: time value in milliseconds since Unix epoch, or NaN.
+    Date(f64),
+    /// Typed array / view state (reserved for Phase D).
+    TypedArray(Box<TypedArrayState>),
+    /// Private-brand set for class instances (reserved for Phase C).
+    ClassBrand(BrandSet),
 }
 
 /// A JavaScript object.
