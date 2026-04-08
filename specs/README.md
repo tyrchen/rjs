@@ -8,4 +8,5 @@ All specs for AI to generate code.
 - [rjs-design.md](rjs-design.md) - Architecture Design: value representation, object model, GC, bytecode, parser, interpreter, modules, regexp
 - [rjs-impl-plan.md](rjs-impl-plan.md) - Implementation Plan: phased roadmap from foundation through Test262 compliance
 - [test262-compliance.md](test262-compliance.md) - Test262 Compliance: root cause analysis of all 2851 tests, 9-phase fix plan with task breakdown
+- [missing-features-impl-plan.md](missing-features-impl-plan.md) - Phased plan for the seven remaining gaps (generators, classes, real Promise queue, TypedArray methods, Date, tagged templates, GC integration)
 - [gap-analysis.md](gap-analysis.md) - Gap Analysis: line-by-line comparison of QuickJS-ng (77K LoC) vs rjs (22K LoC), all missing subsystems documented
