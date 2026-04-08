@@ -410,13 +410,47 @@ pub struct GeneratorState {
     pub done: bool,
 }
 
-/// Placeholder state for promise objects.
+/// Current state of a promise per the ECMAScript Promise specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PromiseStateKind {
+    /// The promise has not yet been resolved or rejected.
+    #[default]
+    Pending,
+    /// The promise was fulfilled with a value.
+    Fulfilled,
+    /// The promise was rejected with a reason.
+    Rejected,
+}
+
+/// A pending reaction on a promise.
 ///
-/// Phase A will populate this with resolve/reject reactions and settled value.
+/// Each `.then(onFulfilled, onRejected)` call creates up to two reactions
+/// bound to a fresh result promise (the "capability"). When the source
+/// promise settles, its reactions are drained into the microtask queue.
+#[derive(Debug, Clone)]
+pub struct PromiseReaction {
+    /// The dependent promise whose state is driven by this reaction.
+    pub capability: JsValue,
+    /// Optional user handler function. `JsValue::UNDEFINED` means
+    /// passthrough (propagate the source promise's settled value).
+    pub handler: JsValue,
+}
+
+/// Internal state of a promise object.
 #[derive(Debug, Clone, Default)]
 pub struct PromiseState {
-    /// Reserved for Phase A.
-    pub settled: bool,
+    /// Current settlement state.
+    pub state: PromiseStateKind,
+    /// Settled value (fulfillment value or rejection reason). Only
+    /// meaningful when `state != Pending`.
+    pub value: JsValue,
+    /// Reactions to run on fulfillment.
+    pub fulfill_reactions: Vec<PromiseReaction>,
+    /// Reactions to run on rejection.
+    pub reject_reactions: Vec<PromiseReaction>,
+    /// Whether the rejection has been observed (via `.then`/`.catch`).
+    /// Reserved for unhandled-rejection reporting (not currently wired).
+    pub is_handled: bool,
 }
 
 /// Placeholder state for typed array / ArrayBuffer-backed views.

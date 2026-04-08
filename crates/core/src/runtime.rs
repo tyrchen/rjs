@@ -10,15 +10,50 @@
 //! share a single runtime. Currently, contexts hold a raw pointer to their runtime;
 //! future phases will refine this to a safer ownership model.
 
-use std::{collections::HashMap, fmt, ptr::NonNull};
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt,
+    ptr::NonNull,
+};
 
 use crate::{
     atom::{Atom, AtomTable},
     gc::{GcState, GcThing},
     module::ModuleDef,
-    object::JsObject,
+    object::{JsObject, PromiseReaction},
     value::JsValue,
 };
+
+/// A microtask job scheduled on the runtime's job queue.
+///
+/// Jobs are drained by [`JsRuntime::take_pending_jobs`] (called by the
+/// interpreter's microtask runner) after every top-level script execution and
+/// after every callback invocation that can re-enter user code.
+#[derive(Debug, Clone)]
+pub enum Job {
+    /// Run a single promise reaction. The `is_fulfill` flag selects whether
+    /// the reaction's handler (if any) sees `value` as a fulfillment value or
+    /// a rejection reason.
+    PromiseReaction {
+        /// The reaction (capability + handler) to invoke.
+        reaction: PromiseReaction,
+        /// The value passed to the handler.
+        value: JsValue,
+        /// Whether this reaction is being invoked on fulfillment.
+        is_fulfill: bool,
+    },
+    /// Resolve a promise with a thenable object: calls `thenable.then(resolve,
+    /// reject)` in a microtask, per spec.
+    ResolveThenable {
+        /// The promise whose resolve/reject functions are passed to `then`.
+        promise: JsValue,
+        /// The thenable object to unwrap.
+        thenable: JsValue,
+        /// The resolved `then` function (already fetched to preserve spec
+        /// ordering of the property lookup).
+        then_fn: JsValue,
+    },
+}
 
 /// A class definition registered with the runtime.
 ///
@@ -53,6 +88,8 @@ pub struct JsRuntime {
     pub classes: Vec<ClassDef>,
     /// Loaded ES modules, keyed by their resolved path.
     pub loaded_modules: HashMap<String, ModuleDef>,
+    /// Pending microtask jobs (Promise reactions and resolve-thenable jobs).
+    pub job_queue: VecDeque<Job>,
 }
 
 impl JsRuntime {
@@ -75,7 +112,29 @@ impl JsRuntime {
             gc_state: GcState::new(),
             classes: Vec::new(),
             loaded_modules: HashMap::new(),
+            job_queue: VecDeque::new(),
         }
+    }
+
+    /// Enqueue a microtask job.
+    ///
+    /// Jobs are drained by the interpreter after every top-level script
+    /// execution (and must also be drained by embedders between scripts).
+    #[inline]
+    pub fn enqueue_job(&mut self, job: Job) {
+        self.job_queue.push_back(job);
+    }
+
+    /// Pop the next pending job, returning `None` when the queue is empty.
+    #[inline]
+    pub fn dequeue_job(&mut self) -> Option<Job> {
+        self.job_queue.pop_front()
+    }
+
+    /// Number of pending jobs.
+    #[inline]
+    pub fn pending_job_count(&self) -> usize {
+        self.job_queue.len()
     }
 
     /// Intern a string and return its atom.

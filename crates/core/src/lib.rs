@@ -24,9 +24,9 @@ pub use gc::{GcHeader, GcMark, GcObjType, GcPtr, GcState, GcThing, GcTracer};
 pub use object::{
     CLASS_ARRAY, CLASS_BOOLEAN, CLASS_DATE, CLASS_ERROR, CLASS_FUNCTION, CLASS_NUMBER,
     CLASS_OBJECT, CLASS_REGEXP, CLASS_STRING, CLASS_SYMBOL, ClassId, JsObject, ObjectData,
-    Property, PropertyFlags, Shape, ShapeProperty,
+    PromiseReaction, PromiseState, PromiseStateKind, Property, PropertyFlags, Shape, ShapeProperty,
 };
-pub use runtime::{ClassDef, JsContext, JsRuntime};
+pub use runtime::{ClassDef, Job, JsContext, JsRuntime};
 pub use string::{JsString, JsStringKind};
 pub use symbol::{JsSymbol, USER_SYMBOL_ID_START};
 pub use value::{JsTag, JsValue};

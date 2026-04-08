@@ -36,6 +36,11 @@ const MINIMAL_HARNESS: &str = concat!(
     "function assert(condition, message) { if (!condition) { throw new Test262Error(message || \
      \"assertion failed\"); } }\n",
     "function $ERROR(message) { throw new Test262Error(message); }\n",
+    "var $$test262_failed = undefined;\n",
+    "function $DONE(err) { if (err !== undefined) { $$test262_failed = err; } }\n",
+    "function asyncTest(f) { try { var p = f(); if (p && typeof p.then === 'function') { \
+     p.then(function() { $DONE(); }, function(e) { $DONE(e || new Test262Error('async test \
+     rejected')); }); } else { $DONE(); } } catch(e) { $DONE(e); } }\n",
     "function $assertSameValue(actual, expected, message) { if (actual !== actual && expected !== \
      expected) { return; } if (actual !== expected) { throw new Test262Error(message || \
      \"Expected SameValue\"); } }\n",
@@ -562,6 +567,7 @@ fn curated_test_dirs() -> Vec<&'static str> {
         "language/statements/const",
         "language/statements/for-of",
         "language/statements/for-in",
+        "built-ins/Promise",
         "built-ins/Map",
         "built-ins/Set",
         "built-ins/ArrayBuffer",
