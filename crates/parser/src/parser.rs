@@ -258,6 +258,18 @@ pub enum Op {
     GetIterator = 105,
     /// Pop an iterator and push a result object `{value, done}` from `next()`.
     IteratorNext = 106,
+    /// Initial suspend at the start of a generator function body. Causes
+    /// the current frame to yield back `undefined` to the caller of the
+    /// generator function so that invoking a generator returns a suspended
+    /// generator object without running the body. 1 byte.
+    InitialYield = 107,
+    /// Suspend the current generator frame, yielding the top-of-stack value
+    /// as `{ value, done: false }`. On resume, the value passed to `next(v)`
+    /// is pushed onto the stack. 1 byte.
+    Yield = 108,
+    /// Return from a generator frame with the top-of-stack value, producing
+    /// `{ value, done: true }`. 1 byte.
+    GeneratorReturn = 109,
     /// Halt execution (end of script).
     Halt = 255,
 }
@@ -288,6 +300,8 @@ pub struct ParsedFunction {
     pub is_module: bool,
     /// Nested function definitions.
     pub functions: Vec<ParsedFunction>,
+    /// Whether this function was declared as a generator (`function*`).
+    pub is_generator: bool,
 }
 
 /// Information about a declared local variable.
@@ -353,6 +367,12 @@ pub struct Parser<'src> {
     pending_label: Option<String>,
     /// Nesting depth of function bodies. 0 = top-level script.
     function_depth: u32,
+    /// Whether the current function body being compiled is a generator.
+    /// Set by `parse_function_body` when called with `is_generator = true`
+    /// and propagated into [`ParsedFunction::is_generator`]. Read by
+    /// `parse_yield_expression` to validate that `yield` appears only inside
+    /// a generator body.
+    in_generator: bool,
 }
 
 impl<'src> Parser<'src> {
@@ -385,6 +405,7 @@ impl<'src> Parser<'src> {
             loop_stack: Vec::new(),
             pending_label: None,
             function_depth: 0,
+            in_generator: false,
         })
     }
 
@@ -443,6 +464,7 @@ impl<'src> Parser<'src> {
             exports: std::mem::take(&mut self.exports),
             is_module: self.is_module,
             functions: std::mem::take(&mut self.functions),
+            is_generator: false,
         })
     }
 
@@ -1889,7 +1911,7 @@ impl<'src> Parser<'src> {
         self.advance()?; // skip 'function'
 
         // Optional generator '*'
-        let _is_generator = self.eat(&Token::Star)?;
+        let is_generator = self.eat(&Token::Star)?;
 
         // Function name (required for declarations)
         let name = if let Token::Ident(_) = &self.current {
@@ -1898,7 +1920,7 @@ impl<'src> Parser<'src> {
             String::new()
         };
 
-        let func = self.parse_function_body(&name)?;
+        let func = self.parse_function_body(&name, is_generator)?;
 
         // Store nested function and emit closure creation
         let func_idx = self.functions.len();
@@ -1937,7 +1959,7 @@ impl<'src> Parser<'src> {
         self.advance()?; // skip 'function'
 
         // Optional generator '*'
-        let _is_generator = self.eat(&Token::Star)?;
+        let is_generator = self.eat(&Token::Star)?;
 
         // Optional name for named function expressions
         let name = if let Token::Ident(_) = &self.current {
@@ -1946,7 +1968,7 @@ impl<'src> Parser<'src> {
             String::new()
         };
 
-        let func = self.parse_function_body(&name)?;
+        let func = self.parse_function_body(&name, is_generator)?;
 
         let func_idx = self.functions.len();
         self.functions.push(func);
@@ -2010,6 +2032,7 @@ impl<'src> Parser<'src> {
             exports: Vec::new(),
             is_module: false,
             functions: std::mem::take(&mut self.functions),
+            is_generator: false,
         };
 
         // Restore outer state
@@ -2032,7 +2055,11 @@ impl<'src> Parser<'src> {
         Ok(())
     }
 
-    fn parse_function_body(&mut self, name: &str) -> Result<ParsedFunction, ParseError> {
+    fn parse_function_body(
+        &mut self,
+        name: &str,
+        is_generator: bool,
+    ) -> Result<ParsedFunction, ParseError> {
         self.expect(&Token::LParen)?;
         let params = self.parse_parameter_list()?;
         self.expect(&Token::RParen)?;
@@ -2047,6 +2074,8 @@ impl<'src> Parser<'src> {
         let outer_functions = std::mem::take(&mut self.functions);
         let outer_loop_stack = std::mem::take(&mut self.loop_stack);
         let outer_function_depth = self.function_depth;
+        let outer_in_generator = self.in_generator;
+        self.in_generator = is_generator;
 
         self.bytecode = Vec::with_capacity(64);
         self.constants = Vec::new();
@@ -2176,6 +2205,13 @@ impl<'src> Parser<'src> {
             self.compile_destructuring(pat, *slot)?;
         }
 
+        // Generators suspend immediately after parameter initialization.
+        // The caller of the generator function receives a generator object;
+        // the body does not run until the first `next()` resumes this frame.
+        if is_generator {
+            self.emit_op(Op::InitialYield);
+        }
+
         while self.current != Token::RBrace && self.current != Token::Eof {
             self.parse_statement()?;
         }
@@ -2197,6 +2233,7 @@ impl<'src> Parser<'src> {
             exports: Vec::new(),
             is_module: false,
             functions: std::mem::take(&mut self.functions),
+            is_generator: self.in_generator,
         };
 
         // Restore outer state
@@ -2209,6 +2246,7 @@ impl<'src> Parser<'src> {
         self.functions = outer_functions;
         self.loop_stack = outer_loop_stack;
         self.function_depth = outer_function_depth;
+        self.in_generator = outer_in_generator;
         self.strict_mode = outer_strict;
         self.lexer.strict_mode = outer_strict;
 
@@ -2339,6 +2377,42 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_assignment_expr(&mut self) -> Result<(), ParseError> {
+        // Inside a generator body, `yield` is a leading keyword that produces
+        // an AssignmentExpression. Accept both `yield` (no operand → yields
+        // undefined) and `yield expr`. `yield*` delegation is intentionally
+        // rejected at parse time in this phase and falls through to the
+        // normal expression path so tests that would require it fail
+        // cleanly rather than silently misbehave.
+        if self.in_generator && matches!(self.current, Token::Yield) {
+            self.advance()?;
+            // `yield *` not implemented yet; treat it as a parse error so
+            // tests relying on yield-star stay in the fail bucket rather
+            // than producing incorrect results.
+            if matches!(self.current, Token::Star) {
+                return Err(self.error("yield* delegation is not supported"));
+            }
+            // Decide whether a value expression follows. `yield` followed by
+            // a token that cannot start an expression (`;`, `)`, `]`, `,`,
+            // `}`, or EOF) yields `undefined`.
+            let has_operand = !matches!(
+                self.current,
+                Token::Semicolon
+                    | Token::RParen
+                    | Token::RBracket
+                    | Token::Comma
+                    | Token::RBrace
+                    | Token::Eof
+                    | Token::Colon
+            );
+            if has_operand {
+                self.parse_assignment_expr()?;
+            } else {
+                self.emit_op(Op::LoadUndefined);
+            }
+            self.emit_op(Op::Yield);
+            return Ok(());
+        }
+
         // Save bytecode position before parsing LHS so we can inspect what was emitted.
         let bc_start = self.bytecode.len();
         self.parse_conditional_expr()?;
@@ -3269,7 +3343,7 @@ impl<'src> Parser<'src> {
         self.emit_u32(idx);
 
         let func_name = format!("{accessor} {prop_name}");
-        let func = self.parse_function_body(&func_name)?;
+        let func = self.parse_function_body(&func_name, false)?;
         let func_idx = self.functions.len();
         self.functions.push(func);
         self.emit_op(Op::MakeClosure);
@@ -3286,7 +3360,7 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::LoadConst);
         self.emit_u32(idx);
 
-        let func = self.parse_function_body(name)?;
+        let func = self.parse_function_body(name, false)?;
         let func_idx = self.functions.len();
         self.functions.push(func);
         self.emit_op(Op::MakeClosure);

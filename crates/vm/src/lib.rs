@@ -8,6 +8,7 @@
 
 mod bytecode;
 mod frame;
+mod generator;
 mod interpreter;
 mod methods;
 mod opcode;

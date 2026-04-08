@@ -398,16 +398,56 @@ pub const CLASS_DATE: ClassId = ClassId(8);
 /// Symbol wrapper object class.
 pub const CLASS_SYMBOL: ClassId = ClassId(9);
 
-/// Placeholder state for generator objects.
+/// Status of a generator object.
 ///
-/// Phase P only wires the [`ObjectData`] slot; Phase B will populate this with
-/// a saved [`CallFrame`](crate) plus generator status. Defined as a real type
-/// (not a stub) so that `ObjectData` can be exhaustively pattern-matched.
-#[derive(Debug, Clone, Default)]
+/// Mirrors the ECMAScript [[GeneratorState]] internal slot. Async generators
+/// will share this enum; the placeholder variants are reserved for later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GenStatus {
+    /// The generator has been created but has not started executing yet.
+    #[default]
+    SuspendedStart,
+    /// The generator has yielded and is waiting for the next resumption.
+    SuspendedYield,
+    /// The generator is currently executing (`next`/`return`/`throw`
+    /// re-entry is forbidden in this state and must throw a `TypeError`).
+    Executing,
+    /// The generator has completed (returned or threw). Subsequent calls
+    /// to `next` return `{ value: undefined, done: true }`.
+    Completed,
+}
+
+/// Saved VM state for a suspended generator object.
+///
+/// The actual frame representation lives in the `rjs-vm` crate; this struct
+/// holds an opaque type-erased raw pointer to a `Box<SavedGeneratorFrame>`.
+/// The VM module reconstructs the typed box via an unsafe cast on resume
+/// and on drop. A raw pointer is used because `rjs-core` has no dependency
+/// on `rjs-vm`.
+///
+/// # Safety
+///
+/// `inner` must either be null or point to a heap-allocated frame created
+/// by the VM's generator helpers. Only the VM is permitted to read, write,
+/// or drop this pointer.
+#[derive(Debug, Default)]
 pub struct GeneratorState {
-    /// Reserved for Phase B. Present so the struct has at least one field and
-    /// is trivially constructible.
-    pub done: bool,
+    /// Current execution status of the generator.
+    pub status: GenStatus,
+    /// Opaque pointer to the VM-defined `SavedGeneratorFrame`. Null when
+    /// the generator is `Completed`.
+    pub inner: *mut u8,
+}
+
+// Generator objects are single-owner reference types; cloning is only used
+// by `ObjectData::clone` which should never be hit for live generators.
+impl Clone for GeneratorState {
+    fn clone(&self) -> Self {
+        Self {
+            status: self.status,
+            inner: std::ptr::null_mut(),
+        }
+    }
 }
 
 /// Current state of a promise per the ECMAScript Promise specification.

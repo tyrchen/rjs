@@ -88,4 +88,13 @@ pub struct CallFrame<'a> {
     /// Whether this frame has been suspended (reserved for generators/async).
     /// Always `false` in Phase P.
     pub suspended: bool,
+    /// If set, indicates the frame executed an `InitialYield` or `Yield`
+    /// opcode: the contained value is the yielded value and the dispatch
+    /// loop exits preserving `pc`, `stack`, and `locals` so a generator
+    /// helper can snapshot the frame.
+    pub yielded: Option<JsValue>,
+    /// Whether this frame is the body of a generator function. Used by
+    /// the `Return` opcode to convert ordinary returns into a generator
+    /// completion result.
+    pub is_generator_frame: bool,
 }

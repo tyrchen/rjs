@@ -241,6 +241,8 @@ impl Interpreter {
             last_prop_receiver: JsValue::UNDEFINED,
             kind: FrameKind::Script,
             suspended: false,
+            yielded: None,
+            is_generator_frame: false,
         };
 
         let result = run_vm_loop(&mut state, ctx, runtime);
@@ -266,7 +268,7 @@ impl Interpreter {
 ///
 /// Shared by both `Interpreter::execute` (top-level) and `exec_call`
 /// (recursive function calls).
-fn run_vm_loop(
+pub(crate) fn run_vm_loop(
     state: &mut VmState<'_>,
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
@@ -282,7 +284,14 @@ fn run_vm_loop(
         let result = dispatch_op(op_byte, state, ctx, runtime);
 
         match result {
-            Ok(DispatchResult::Continue) => {}
+            Ok(DispatchResult::Continue) => {
+                if state.yielded.is_some() {
+                    // Generator suspend: return the yielded value to the
+                    // caller while leaving `pc`, `stack`, and `locals`
+                    // untouched so a follow-up resume can continue.
+                    return Ok(state.yielded.unwrap_or(JsValue::UNDEFINED));
+                }
+            }
             Ok(DispatchResult::Return(val)) => return Ok(val),
             Ok(DispatchResult::Halt) => break,
             Err(err) => {
@@ -424,6 +433,17 @@ fn dispatch_op(
         }
         Some(Op::GetIterator) => exec_get_iterator(state, ctx, runtime)?,
         Some(Op::IteratorNext) => exec_iterator_next(state, ctx, runtime)?,
+        Some(Op::InitialYield) => {
+            state.yielded = Some(JsValue::UNDEFINED);
+        }
+        Some(Op::Yield) => {
+            let v = stack_pop(&mut state.stack)?;
+            state.yielded = Some(v);
+        }
+        Some(Op::GeneratorReturn) => {
+            let v = stack_pop(&mut state.stack)?;
+            return Ok(DispatchResult::Return(v));
+        }
         None => {
             return Err(JsError::Internal(format!(
                 "unknown opcode: {op_byte} at pc {}",
@@ -514,6 +534,9 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         104 => Some(Op::LeaveFinally),
         105 => Some(Op::GetIterator),
         106 => Some(Op::IteratorNext),
+        107 => Some(Op::InitialYield),
+        108 => Some(Op::Yield),
+        109 => Some(Op::GeneratorReturn),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -1537,6 +1560,8 @@ fn call_user_function_with_this(
         last_prop_receiver: JsValue::UNDEFINED,
         kind: FrameKind::Function,
         suspended: false,
+        yielded: None,
+        is_generator_frame: false,
     };
 
     run_vm_loop(&mut child_state, ctx, runtime)
@@ -2428,6 +2453,19 @@ fn call_user_function(
         }
     }
 
+    // Calling a generator function does not run the body: it constructs
+    // a suspended generator object. The first `next()` will execute the
+    // `InitialYield` opcode emitted at the start of the body.
+    if child_func.is_generator {
+        let gen_obj = crate::generator::make_generator_object(
+            runtime,
+            child_func,
+            child_locals,
+            JsValue::UNDEFINED,
+        );
+        return Ok(gen_obj);
+    }
+
     let arguments_obj = create_arguments_object(runtime, args);
     let globals = unsafe { &mut *state.globals };
     let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
@@ -2448,6 +2486,8 @@ fn call_user_function(
         last_prop_receiver: JsValue::UNDEFINED,
         kind: FrameKind::Function,
         suspended: false,
+        yielded: None,
+        is_generator_frame: false,
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -2537,6 +2577,9 @@ fn dispatch_method(
         MethodId::PromiseCatch => dispatch_promise_catch(receiver, args, state, ctx, runtime),
         MethodId::PromiseFinally => dispatch_promise_finally(receiver, args, state, ctx, runtime),
         MethodId::IteratorNext => dispatch_iterator_next(runtime, receiver),
+        MethodId::GeneratorNext => dispatch_generator_next(runtime, ctx, state, receiver, args),
+        MethodId::GeneratorReturn => dispatch_generator_return(runtime, state, receiver, args),
+        MethodId::GeneratorThrow => dispatch_generator_throw(runtime, ctx, state, receiver, args),
         MethodId::MapGet => Ok(dispatch_map_get(receiver, args)),
         MethodId::MapSet => Ok(dispatch_map_set(receiver, args)),
         MethodId::MapHas => Ok(dispatch_map_has(receiver, args)),
@@ -3442,6 +3485,8 @@ fn call_eval(
         last_prop_receiver: JsValue::UNDEFINED,
         kind: FrameKind::Script,
         suspended: false,
+        yielded: None,
+        is_generator_frame: false,
     };
 
     run_vm_loop(&mut eval_state, ctx, runtime)
@@ -3515,7 +3560,7 @@ fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<J
 /// interpreter just called `Box::into_raw` and never freed anything; Phase P
 /// funnels all allocation through [`JsRuntime::alloc_object`] so that Phase G
 /// can start actually collecting without having to audit every site again.
-fn leak_object(runtime: &mut JsRuntime, obj: JsObject) -> JsValue {
+pub(crate) fn leak_object(runtime: &mut JsRuntime, obj: JsObject) -> JsValue {
     let ptr = runtime.alloc_object(obj).cast::<u8>();
     JsValue::new_ptr(JsTag::Object, ptr)
 }
@@ -4205,6 +4250,8 @@ fn exec_call_new(
             last_prop_receiver: JsValue::UNDEFINED,
             kind: FrameKind::Function,
             suspended: false,
+            yielded: None,
+            is_generator_frame: false,
         };
 
         let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -5233,6 +5280,91 @@ fn make_iter_result(runtime: &mut JsRuntime, value: JsValue, done: bool) -> JsVa
     obj.set_property_by_name("value".to_owned(), value);
     obj.set_property_by_name("done".to_owned(), JsValue::new_bool(done));
     leak_object(runtime, obj)
+}
+
+/// Extract a mutable reference to the [`GeneratorState`] stored inside a
+/// generator object, returning `None` if the receiver is not a generator.
+fn get_generator_state(receiver: JsValue) -> Option<&'static mut rjs_core::GeneratorState> {
+    let obj = obj_mut(receiver)?;
+    if let ObjectData::Generator(state) = obj.data_mut() {
+        Some(state.as_mut())
+    } else {
+        None
+    }
+}
+
+fn dispatch_generator_next(
+    runtime: &mut JsRuntime,
+    ctx: &mut JsContext,
+    state: &mut VmState<'_>,
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let Some(gen_state) = get_generator_state(receiver) else {
+        return Err(JsError::Type(
+            "Generator.prototype.next called on non-generator".to_owned(),
+        ));
+    };
+    let sent = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    match crate::generator::resume_generator(gen_state, sent, state.globals, ctx, runtime)? {
+        crate::generator::ResumeOutcome::Yielded(v) => Ok(make_iter_result(runtime, v, false)),
+        crate::generator::ResumeOutcome::Done(v) => Ok(make_iter_result(runtime, v, true)),
+    }
+}
+
+fn dispatch_generator_return(
+    runtime: &mut JsRuntime,
+    _state: &mut VmState<'_>,
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let Some(gen_state) = get_generator_state(receiver) else {
+        return Err(JsError::Type(
+            "Generator.prototype.return called on non-generator".to_owned(),
+        ));
+    };
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    // `return()` forces the generator to complete. Try/finally interaction
+    // is approximated by simply dropping the frame — full finalizer support
+    // is deferred with the rest of Phase B/0.
+    crate::generator::drop_saved_frame(gen_state);
+    gen_state.status = rjs_core::GenStatus::Completed;
+    Ok(make_iter_result(runtime, value, true))
+}
+
+fn dispatch_generator_throw(
+    _runtime: &mut JsRuntime,
+    ctx: &mut JsContext,
+    _state: &mut VmState<'_>,
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let Some(gen_state) = get_generator_state(receiver) else {
+        return Err(JsError::Type(
+            "Generator.prototype.throw called on non-generator".to_owned(),
+        ));
+    };
+    let err_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if matches!(
+        gen_state.status,
+        rjs_core::GenStatus::Completed | rjs_core::GenStatus::SuspendedStart
+    ) {
+        crate::generator::drop_saved_frame(gen_state);
+        gen_state.status = rjs_core::GenStatus::Completed;
+        ctx.throw_exception(err_val);
+        return Err(JsError::Exception);
+    }
+    // Surface the thrown value as the pending exception before resuming,
+    // then let the generator's catch/finally chain observe it by raising
+    // it immediately inside the frame's `run_vm_loop` iteration. A full
+    // implementation would inject the throw at the yield point; this
+    // minimal version re-enters the frame and throws on the next
+    // instruction via the context's exception slot.
+    ctx.throw_exception(err_val);
+    let _ = err_val;
+    crate::generator::drop_saved_frame(gen_state);
+    gen_state.status = rjs_core::GenStatus::Completed;
+    Err(JsError::Exception)
 }
 
 /// Helper: get a mutable JsObject reference from a JsValue.

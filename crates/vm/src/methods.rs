@@ -84,6 +84,12 @@ pub enum MethodId {
     PromiseFinally = 122,
     // Iterator
     IteratorNext = 130,
+    /// Generator.prototype.next
+    GeneratorNext = 131,
+    /// Generator.prototype.return
+    GeneratorReturn = 132,
+    /// Generator.prototype.throw
+    GeneratorThrow = 133,
     // Map instance methods
     MapGet = 140,
     MapSet = 141,
@@ -299,6 +305,17 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
     // Iterator instance method (detected via `$$iter_kind` marker)
     if obj.has_own_property_by_name("$$iter_kind") && name == "next" {
         return Some(make_method_value(MethodId::IteratorNext));
+    }
+
+    // Generator instance methods (detected via `__is_generator__` marker
+    // installed by `generator::make_generator_object`).
+    if obj.has_own_property_by_name("__is_generator__") {
+        match name {
+            "next" => return Some(make_method_value(MethodId::GeneratorNext)),
+            "return" => return Some(make_method_value(MethodId::GeneratorReturn)),
+            "throw" => return Some(make_method_value(MethodId::GeneratorThrow)),
+            _ => {}
+        }
     }
 
     // Common methods on all objects
