@@ -39,6 +39,20 @@ pub enum FrameKind {
     Async,
 }
 
+/// Whether a catch handler entry leads to a `catch` block or to a pure
+/// `finally` block. Pure-finally handlers are transparent to
+/// `Generator.prototype.return`: an abrupt-return signal passes through
+/// them (running their finalizer) but is not caught by them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandlerKind {
+    /// `try { } catch (e) { }` — catches thrown values and abrupt returns
+    /// behave like uncaught.
+    Catch,
+    /// `try { } finally { }` with no `catch` clause — runs the finally
+    /// block during unwinding for both thrown values and abrupt returns.
+    Finally,
+}
+
 /// A catch handler entry saved on the catch stack.
 #[derive(Debug, Clone)]
 pub struct CatchHandler {
@@ -46,6 +60,8 @@ pub struct CatchHandler {
     pub catch_pc: usize,
     /// Stack depth to restore when catching.
     pub stack_depth: usize,
+    /// What kind of handler this is (catch vs pure finally).
+    pub kind: HandlerKind,
 }
 
 /// Reified per-call VM state.
@@ -97,4 +113,15 @@ pub struct CallFrame<'a> {
     /// the `Return` opcode to convert ordinary returns into a generator
     /// completion result.
     pub is_generator_frame: bool,
+    /// Pending thrown value to raise at the start of the next dispatch step.
+    /// Set by `Generator.prototype.throw` to simulate an exception arising
+    /// at the yield site so that the frame's existing `catch_stack` handles
+    /// it normally.
+    pub pending_throw: Option<JsValue>,
+    /// Pending abrupt return value. Set by `Generator.prototype.return` to
+    /// run any in-flight `finally` blocks before completing the generator.
+    /// When set and the frame has no catch handler, the frame returns this
+    /// value immediately; otherwise it unwinds through finally handlers and
+    /// the final `LeaveFinally` returns this value.
+    pub pending_abrupt_return: Option<JsValue>,
 }

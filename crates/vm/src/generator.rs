@@ -179,6 +179,8 @@ pub fn resume_generator(
         suspended: false,
         yielded: None,
         is_generator_frame: true,
+        pending_throw: None,
+        pending_abrupt_return: None,
     };
 
     let result = crate::interpreter::run_vm_loop(&mut frame, ctx, runtime);
@@ -187,6 +189,96 @@ pub fn resume_generator(
         Ok(val) => {
             if let Some(yield_val) = frame.yielded.take() {
                 // Snapshot back.
+                saved.pc = frame.pc;
+                saved.stack = std::mem::take(&mut frame.stack);
+                saved.locals = std::mem::take(&mut frame.locals);
+                saved.catch_stack = std::mem::take(&mut frame.catch_stack);
+                saved.last_exception = frame.last_exception;
+                saved.last_pop = frame.last_pop;
+                saved.this_val = frame.this_val;
+                saved.with_stack = std::mem::take(&mut frame.with_stack);
+                saved.last_prop_receiver = frame.last_prop_receiver;
+                install_saved_frame(gen_obj_data, saved);
+                gen_obj_data.status = GenStatus::SuspendedYield;
+                Ok(ResumeOutcome::Yielded(yield_val))
+            } else {
+                gen_obj_data.status = GenStatus::Completed;
+                Ok(ResumeOutcome::Done(val))
+            }
+        }
+        Err(err) => {
+            gen_obj_data.status = GenStatus::Completed;
+            Err(err)
+        }
+    }
+}
+
+/// Resume a generator with an abrupt completion (throw or return).
+///
+/// `throw(e)` resumes the frame with a pending thrown value at the yield
+/// site so any surrounding try/catch unwinds normally. `return(v)` resumes
+/// with a pending abrupt-return signal that unwinds through pending
+/// finally handlers and completes the generator.
+///
+/// # Errors
+///
+/// Propagates uncaught exceptions raised by the resumed body.
+pub fn resume_generator_abrupt(
+    gen_obj_data: &mut GeneratorState,
+    kind: crate::interpreter::AbruptKind,
+    globals: *mut HashMap<String, JsValue>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<ResumeOutcome, JsError> {
+    if matches!(gen_obj_data.status, GenStatus::Completed) {
+        return Ok(ResumeOutcome::Done(JsValue::UNDEFINED));
+    }
+    if matches!(gen_obj_data.status, GenStatus::Executing) {
+        return Err(JsError::Type("generator is already running".to_owned()));
+    }
+    let Some(mut saved) = take_saved_frame(gen_obj_data) else {
+        gen_obj_data.status = GenStatus::Completed;
+        return Ok(ResumeOutcome::Done(JsValue::UNDEFINED));
+    };
+
+    gen_obj_data.status = GenStatus::Executing;
+
+    // SAFETY: see `resume_generator`.
+    let bytecode: &[u8] = unsafe { saved.bytecode.as_ref() };
+    let constants: &[JsValue] = unsafe { saved.constants.as_ref() };
+    let functions: &[ParsedFunction] = unsafe { saved.functions.as_ref() };
+
+    let (pending_throw, pending_abrupt_return) = match kind {
+        crate::interpreter::AbruptKind::Throw(v) => (Some(v), None),
+        crate::interpreter::AbruptKind::Return(v) => (None, Some(v)),
+    };
+
+    let mut frame = CallFrame {
+        pc: saved.pc,
+        stack: std::mem::take(&mut saved.stack),
+        locals: std::mem::take(&mut saved.locals),
+        bytecode,
+        constants,
+        catch_stack: std::mem::take(&mut saved.catch_stack),
+        last_exception: saved.last_exception,
+        last_pop: saved.last_pop,
+        functions,
+        globals,
+        this_val: saved.this_val,
+        with_stack: std::mem::take(&mut saved.with_stack),
+        last_prop_receiver: saved.last_prop_receiver,
+        kind: FrameKind::Generator,
+        suspended: false,
+        yielded: None,
+        is_generator_frame: true,
+        pending_throw,
+        pending_abrupt_return,
+    };
+
+    let result = crate::interpreter::run_vm_loop(&mut frame, ctx, runtime);
+    match result {
+        Ok(val) => {
+            if let Some(yield_val) = frame.yielded.take() {
                 saved.pc = frame.pc;
                 saved.stack = std::mem::take(&mut frame.stack);
                 saved.locals = std::mem::take(&mut frame.locals);

@@ -13,7 +13,7 @@ use rjs_core::{
 use rjs_parser::{Op, ParsedFunction, Parser};
 
 use crate::{
-    frame::{CallFrame, CatchHandler, FrameKind},
+    frame::{CallFrame, CatchHandler, FrameKind, HandlerKind},
     methods::{
         self, MethodId, array_join_impl, collect_array_elements, extract_method_id,
         get_array_length, resolve_array_static, resolve_math_static, resolve_number_static,
@@ -243,6 +243,8 @@ impl Interpreter {
             suspended: false,
             yielded: None,
             is_generator_frame: false,
+            pending_throw: None,
+            pending_abrupt_return: None,
         };
 
         let result = run_vm_loop(&mut state, ctx, runtime);
@@ -273,6 +275,28 @@ pub(crate) fn run_vm_loop(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    // If a generator resume pre-seeded a pending throw, raise it as a
+    // synthetic exception at the yield site so any surrounding try/catch
+    // unwinds normally.
+    if let Some(thrown) = state.pending_throw.take() {
+        ctx.throw_exception(thrown);
+        route_exception(state, ctx, runtime, JsError::Exception)?;
+    }
+    // If a generator resume pre-seeded a pending abrupt-return, either
+    // return immediately (no finalizer in flight) or unwind through any
+    // pure-finally handlers.
+    if state.pending_abrupt_return.is_some() && !has_finally_handler(&state.catch_stack) {
+        let v = state
+            .pending_abrupt_return
+            .take()
+            .unwrap_or(JsValue::UNDEFINED);
+        return Ok(v);
+    }
+    if state.pending_abrupt_return.is_some() {
+        // Synthesise an unwind through the nearest finally handler.
+        unwind_to_finally(state);
+    }
+
     loop {
         if state.pc >= state.bytecode.len() {
             break;
@@ -295,29 +319,72 @@ pub(crate) fn run_vm_loop(
             Ok(DispatchResult::Return(val)) => return Ok(val),
             Ok(DispatchResult::Halt) => break,
             Err(err) => {
-                // Try to route to a catch handler
-                let thrown_val = match &err {
-                    JsError::Exception => ctx.clear_exception().unwrap_or(JsValue::UNDEFINED),
-                    _ => js_error_to_value(runtime, &err),
-                };
-
-                if let Some(handler) = state.catch_stack.pop() {
-                    // Restore stack depth and jump to catch block
-                    state.stack.truncate(handler.stack_depth);
-                    state.last_exception = thrown_val;
-                    state.pc = handler.catch_pc;
-                } else {
-                    // No catch handler: re-throw
-                    if matches!(err, JsError::Exception) {
-                        ctx.throw_exception(thrown_val);
-                    }
-                    return Err(err);
-                }
+                route_exception(state, ctx, runtime, err)?;
             }
         }
     }
 
+    // If we fall off the end while an abrupt-return is pending (i.e. a
+    // finally block completed without rethrowing or yielding), honour the
+    // pending return value.
+    if let Some(v) = state.pending_abrupt_return.take() {
+        return Ok(v);
+    }
+
     Ok(state.stack.pop().unwrap_or(state.last_pop))
+}
+
+/// Route an error through the current frame's catch_stack, honouring
+/// `HandlerKind`. A `Catch` handler catches anything. A `Finally` handler
+/// runs its body and then rethrows whatever signal triggered it. Returns
+/// `Ok(())` when the error was routed to a handler (execution continues at
+/// the handler pc), `Err(err)` when no handler was available.
+fn route_exception(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+    err: JsError,
+) -> Result<(), JsError> {
+    let thrown_val = match &err {
+        JsError::Exception => ctx.clear_exception().unwrap_or(JsValue::UNDEFINED),
+        _ => js_error_to_value(runtime, &err),
+    };
+
+    if let Some(handler) = state.catch_stack.pop() {
+        state.stack.truncate(handler.stack_depth);
+        state.last_exception = thrown_val;
+        state.pc = handler.catch_pc;
+        // A finally handler runs its body with the exception pending on
+        // the frame so that `LeaveFinally` can rethrow it.
+        if matches!(handler.kind, HandlerKind::Finally) {
+            state.pending_throw = Some(thrown_val);
+        }
+        Ok(())
+    } else {
+        if matches!(err, JsError::Exception) {
+            ctx.throw_exception(thrown_val);
+        }
+        Err(err)
+    }
+}
+
+/// Returns true if the catch stack contains at least one pure-finally
+/// handler (used by abrupt-return routing).
+fn has_finally_handler(stack: &[CatchHandler]) -> bool {
+    stack.iter().any(|h| matches!(h.kind, HandlerKind::Finally))
+}
+
+/// Unwind the catch stack, discarding pure-catch handlers, until a
+/// pure-finally handler is found, then jump to it. The caller must have
+/// verified via [`has_finally_handler`] that one is present.
+fn unwind_to_finally(state: &mut VmState<'_>) {
+    while let Some(handler) = state.catch_stack.pop() {
+        if matches!(handler.kind, HandlerKind::Finally) {
+            state.stack.truncate(handler.stack_depth);
+            state.pc = handler.catch_pc;
+            return;
+        }
+    }
 }
 
 /// Result of dispatching a single opcode.
@@ -408,10 +475,24 @@ fn dispatch_op(
         Some(Op::ArrayAppend) => exec_array_append(state)?,
         Some(Op::ArrayAppendSpread) => exec_array_append_spread(state)?,
         Some(Op::DefineProperty) => exec_define_property(state)?,
-        Some(Op::PushCatch) => exec_push_catch(state)?,
+        Some(Op::PushCatch) => exec_push_catch(state, HandlerKind::Catch)?,
+        Some(Op::PushFinally) => exec_push_catch(state, HandlerKind::Finally)?,
         Some(Op::PopCatch) => exec_pop_catch(state)?,
         Some(Op::GetException) => exec_get_exception(state, ctx)?,
-        Some(Op::EnterFinally | Op::LeaveFinally) => {}
+        Some(Op::EnterFinally) => {}
+        Some(Op::LeaveFinally) => {
+            // If the finally block was entered due to a pending throw,
+            // rethrow now. If due to a pending abrupt-return, return.
+            // Normal fall-through (completion of the try body without
+            // exception and with no pending generator-return) is a no-op.
+            if let Some(v) = state.pending_abrupt_return.take() {
+                return Ok(DispatchResult::Return(v));
+            }
+            if let Some(thrown) = state.pending_throw.take() {
+                ctx.throw_exception(thrown);
+                return Err(JsError::Exception);
+            }
+        }
         Some(Op::MakeClosure) => exec_make_closure(state)?,
         Some(Op::ImportMeta) => {
             state.stack.push(JsValue::UNDEFINED);
@@ -537,6 +618,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         107 => Some(Op::InitialYield),
         108 => Some(Op::Yield),
         109 => Some(Op::GeneratorReturn),
+        110 => Some(Op::PushFinally),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -1562,6 +1644,8 @@ fn call_user_function_with_this(
         suspended: false,
         yielded: None,
         is_generator_frame: false,
+        pending_throw: None,
+        pending_abrupt_return: None,
     };
 
     run_vm_loop(&mut child_state, ctx, runtime)
@@ -2488,6 +2572,8 @@ fn call_user_function(
         suspended: false,
         yielded: None,
         is_generator_frame: false,
+        pending_throw: None,
+        pending_abrupt_return: None,
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -2578,7 +2664,7 @@ fn dispatch_method(
         MethodId::PromiseFinally => dispatch_promise_finally(receiver, args, state, ctx, runtime),
         MethodId::IteratorNext => dispatch_iterator_next(runtime, receiver),
         MethodId::GeneratorNext => dispatch_generator_next(runtime, ctx, state, receiver, args),
-        MethodId::GeneratorReturn => dispatch_generator_return(runtime, state, receiver, args),
+        MethodId::GeneratorReturn => dispatch_generator_return(runtime, ctx, state, receiver, args),
         MethodId::GeneratorThrow => dispatch_generator_throw(runtime, ctx, state, receiver, args),
         MethodId::MapGet => Ok(dispatch_map_get(receiver, args)),
         MethodId::MapSet => Ok(dispatch_map_set(receiver, args)),
@@ -3487,6 +3573,8 @@ fn call_eval(
         suspended: false,
         yielded: None,
         is_generator_frame: false,
+        pending_throw: None,
+        pending_abrupt_return: None,
     };
 
     run_vm_loop(&mut eval_state, ctx, runtime)
@@ -4252,6 +4340,8 @@ fn exec_call_new(
             suspended: false,
             yielded: None,
             is_generator_frame: false,
+            pending_throw: None,
+            pending_abrupt_return: None,
         };
 
         let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -4442,13 +4532,14 @@ fn exec_define_property(state: &mut VmState<'_>) -> Result<(), JsError> {
     Ok(())
 }
 
-fn exec_push_catch(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_push_catch(state: &mut VmState<'_>, kind: HandlerKind) -> Result<(), JsError> {
     let offset = read_i32(state)?;
     // The offset is relative to the current pc (after reading the i32).
     let catch_pc = (state.pc as i64 + i64::from(offset)) as usize;
     state.catch_stack.push(CatchHandler {
         catch_pc,
         stack_depth: state.stack.len(),
+        kind,
     });
     Ok(())
 }
@@ -5314,7 +5405,8 @@ fn dispatch_generator_next(
 
 fn dispatch_generator_return(
     runtime: &mut JsRuntime,
-    _state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    state: &mut VmState<'_>,
     receiver: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, JsError> {
@@ -5324,18 +5416,36 @@ fn dispatch_generator_return(
         ));
     };
     let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    // `return()` forces the generator to complete. Try/finally interaction
-    // is approximated by simply dropping the frame — full finalizer support
-    // is deferred with the rest of Phase B/0.
-    crate::generator::drop_saved_frame(gen_state);
-    gen_state.status = rjs_core::GenStatus::Completed;
-    Ok(make_iter_result(runtime, value, true))
+    // If the generator is already completed or hasn't started, just
+    // produce `{ value, done: true }`.
+    if matches!(
+        gen_state.status,
+        rjs_core::GenStatus::Completed | rjs_core::GenStatus::SuspendedStart
+    ) {
+        crate::generator::drop_saved_frame(gen_state);
+        gen_state.status = rjs_core::GenStatus::Completed;
+        return Ok(make_iter_result(runtime, value, true));
+    }
+    // Resume the suspended frame with a pending abrupt-return signal so
+    // any in-flight `finally` blocks execute before the generator
+    // completes. If a finally runs another `yield`, that overrides the
+    // return and we re-suspend.
+    match crate::generator::resume_generator_abrupt(
+        gen_state,
+        AbruptKind::Return(value),
+        state.globals,
+        ctx,
+        runtime,
+    )? {
+        crate::generator::ResumeOutcome::Yielded(v) => Ok(make_iter_result(runtime, v, false)),
+        crate::generator::ResumeOutcome::Done(v) => Ok(make_iter_result(runtime, v, true)),
+    }
 }
 
 fn dispatch_generator_throw(
-    _runtime: &mut JsRuntime,
+    runtime: &mut JsRuntime,
     ctx: &mut JsContext,
-    _state: &mut VmState<'_>,
+    state: &mut VmState<'_>,
     receiver: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, JsError> {
@@ -5354,17 +5464,28 @@ fn dispatch_generator_throw(
         ctx.throw_exception(err_val);
         return Err(JsError::Exception);
     }
-    // Surface the thrown value as the pending exception before resuming,
-    // then let the generator's catch/finally chain observe it by raising
-    // it immediately inside the frame's `run_vm_loop` iteration. A full
-    // implementation would inject the throw at the yield point; this
-    // minimal version re-enters the frame and throws on the next
-    // instruction via the context's exception slot.
-    ctx.throw_exception(err_val);
-    let _ = err_val;
-    crate::generator::drop_saved_frame(gen_state);
-    gen_state.status = rjs_core::GenStatus::Completed;
-    Err(JsError::Exception)
+    // Resume the frame with the thrown value pending as if it had been
+    // raised at the yield site. The frame's own `catch_stack` then handles
+    // it — a surrounding try/catch in the generator body catches it and
+    // execution continues.
+    match crate::generator::resume_generator_abrupt(
+        gen_state,
+        AbruptKind::Throw(err_val),
+        state.globals,
+        ctx,
+        runtime,
+    )? {
+        crate::generator::ResumeOutcome::Yielded(v) => Ok(make_iter_result(runtime, v, false)),
+        crate::generator::ResumeOutcome::Done(v) => Ok(make_iter_result(runtime, v, true)),
+    }
+}
+
+/// How to resume a generator: plain `next(v)`, abrupt `throw(e)`, or
+/// abrupt `return(v)`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AbruptKind {
+    Throw(JsValue),
+    Return(JsValue),
 }
 
 /// Helper: get a mutable JsObject reference from a JsValue.

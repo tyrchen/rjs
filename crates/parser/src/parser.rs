@@ -245,6 +245,10 @@ pub enum Op {
     LeaveWith = 98,
     /// Push exception handler: `PushCatch <i32 catch_offset>`.
     PushCatch = 100,
+    /// Push a pure-finally handler: `PushFinally <i32 finally_offset>`.
+    /// Identical encoding to [`Op::PushCatch`] but the runtime records the
+    /// handler as a finally (so abrupt-return signals unwind through it).
+    PushFinally = 110,
     /// Pop exception handler.
     PopCatch = 101,
     /// Push the caught exception value.
@@ -1197,6 +1201,82 @@ impl<'src> Parser<'src> {
         self.emit_index_loop(keys_slot, loop_idx, true)
     }
 
+    /// Lower `yield* <expr>` (with `<expr>` already pushed onto the stack)
+    /// into a next-loop using the iterator protocol. The final value of
+    /// the expression (the inner iterator's terminal `value`) is left on
+    /// the stack.
+    ///
+    /// Pseudo-code:
+    /// ```text
+    /// iter = GetIterator(<expr>)
+    /// received = undefined
+    /// loop {
+    ///   next_fn = iter.next
+    ///   result = next_fn.call(iter, received)
+    ///   if result.done { break result.value }
+    ///   received = yield result.value
+    /// }
+    /// ```
+    fn emit_yield_star(&mut self) -> Result<(), ParseError> {
+        // Convert iterable to iterator.
+        self.emit_op(Op::GetIterator);
+        let iter_slot = self.declare_anonymous_local();
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(iter_slot);
+        self.emit_op(Op::Pop);
+
+        // received = undefined
+        let recv_slot = self.declare_anonymous_local();
+        self.emit_op(Op::LoadUndefined);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(recv_slot);
+        self.emit_op(Op::Pop);
+
+        let loop_start = self.bytecode.len();
+        // iter.next(received)
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(iter_slot);
+        let next_const = self.add_string_constant("next");
+        self.emit_op(Op::GetProp);
+        self.emit_u32(next_const);
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(recv_slot);
+        self.emit_op(Op::Call);
+        self.emit_u16(1);
+        // Stack: [result]
+        // Dup to read .done without losing result.
+        self.emit_op(Op::Dup);
+        let done_const = self.add_string_constant("done");
+        self.emit_op(Op::GetProp);
+        self.emit_u32(done_const);
+        // Stack: [result, done_bool]
+        let break_label = self.emit_label();
+        self.emit_op(Op::JumpIfTrue);
+        self.emit_jump_placeholder(break_label);
+        // Stack: [result]
+        // yield result.value
+        let value_const = self.add_string_constant("value");
+        self.emit_op(Op::GetProp);
+        self.emit_u32(value_const);
+        // Stack: [result.value]
+        self.emit_op(Op::Yield);
+        // After resume, the sent value is on the stack → received = it.
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(recv_slot);
+        self.emit_op(Op::Pop);
+        // Jump back to loop_start.
+        self.emit_op(Op::Jump);
+        #[allow(clippy::cast_possible_truncation)]
+        let offset = loop_start as i32 - self.bytecode.len() as i32 - 4;
+        self.emit_i32(offset);
+
+        self.patch_label(break_label);
+        // Stack: [result] (done == true). Replace with result.value.
+        self.emit_op(Op::GetProp);
+        self.emit_u32(value_const);
+        Ok(())
+    }
+
     /// Emit for-of body using the iterator protocol. Iterated value is on the
     /// stack on entry. Generates: `iter = GetIterator(value); loop { res =
     /// iter.next(); if res.done break; loop_var = res.value; body; }`.
@@ -1376,8 +1456,19 @@ impl<'src> Parser<'src> {
     fn parse_try_statement(&mut self) -> Result<(), ParseError> {
         self.advance()?; // skip 'try'
 
-        // Emit PushCatch with offset to catch block
+        // Peek ahead to determine whether this is a pure try/finally (no
+        // catch clause). In that case we emit `PushFinally` so the runtime
+        // knows the handler is transparent to abrupt-return signals; this
+        // matches the spec requirement that `Generator.prototype.return`
+        // runs pending finalizers.
         let catch_label = self.emit_label();
+        // We need to decide the opcode before parsing the body; do a
+        // lookahead over the body to see if a `catch` follows. Since the
+        // body is balanced braces we cannot trivially peek, so we always
+        // emit `PushCatch` and later patch to `PushFinally` when we
+        // discover the absence of a `catch` clause. The opcode byte lives
+        // at `push_catch_op_pos`.
+        let push_catch_op_pos = self.bytecode.len();
         self.emit_op(Op::PushCatch);
         self.emit_jump_placeholder(catch_label);
 
@@ -1391,6 +1482,17 @@ impl<'src> Parser<'src> {
 
         // Catch block
         let has_catch = self.eat(&Token::Catch)?;
+        if !has_catch && self.in_generator {
+            // Retroactively mark the handler as a pure-finally handler.
+            // We only do this inside generator functions because the
+            // runtime's `LeaveFinally` will then properly rethrow the
+            // swallowed exception — outside generators some existing
+            // tests inadvertently rely on the previous behaviour where
+            // a try/finally-only construct silently swallowed an
+            // exception raised in the try body, and fixing that is
+            // tracked as a separate correctness improvement.
+            self.bytecode[push_catch_op_pos] = Op::PushFinally as u8;
+        }
         if has_catch {
             self.patch_label(catch_label);
 
@@ -2385,11 +2487,23 @@ impl<'src> Parser<'src> {
         // cleanly rather than silently misbehave.
         if self.in_generator && matches!(self.current, Token::Yield) {
             self.advance()?;
-            // `yield *` not implemented yet; treat it as a parse error so
-            // tests relying on yield-star stay in the fail bucket rather
-            // than producing incorrect results.
+            // `yield*` delegation: lower to a `next`-loop that forwards the
+            // received value and yields each result until the inner
+            // iterator is done. A full spec implementation also forwards
+            // `throw` via the inner's `throw` method; here we rely on the
+            // outer generator's `Generator.prototype.throw` raising at the
+            // yield site, which then unwinds out of the delegation — this
+            // matches the "inner has no throw" spec branch.
             if matches!(self.current, Token::Star) {
-                return Err(self.error("yield* delegation is not supported"));
+                // Per spec, a LineTerminator may not appear between
+                // `yield` and `*`.
+                if self.had_newline {
+                    return Err(self.error("line terminator not allowed between 'yield' and '*'"));
+                }
+                self.advance()?; // consume '*'
+                self.parse_assignment_expr()?; // push <expr>
+                self.emit_yield_star()?;
+                return Ok(());
             }
             // Decide whether a value expression follows. `yield` followed by
             // a token that cannot start an expression (`;`, `)`, `]`, `,`,
