@@ -353,6 +353,13 @@ fn run_vm_loop_inner(
 
         let result = dispatch_op(op_byte, state, ctx, runtime);
 
+        // Run GC when the allocation threshold is reached, but only at
+        // the outermost call depth. At deeper depths, parent VmState
+        // frames on the Rust stack hold roots invisible to our scan.
+        if runtime.gc_state.should_collect() && CALL_DEPTH.with(std::cell::Cell::get) <= 1 {
+            maybe_gc(state, ctx, runtime);
+        }
+
         match result {
             Ok(DispatchResult::Continue) => {
                 if state.yielded.is_some() {
@@ -4035,6 +4042,55 @@ fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<J
 pub(crate) fn leak_object(runtime: &mut JsRuntime, obj: JsObject) -> JsValue {
     let ptr = runtime.alloc_object(obj).cast::<u8>();
     JsValue::new_ptr(JsTag::Object, ptr)
+}
+
+/// Collect VM-visible roots from the current execution state and run GC.
+///
+/// This gathers every `JsValue` that the VM considers live — stack slots,
+/// locals, globals, `this`, the with-stack, exception values, and constants —
+/// then delegates to [`JsRuntime::run_gc`] for mark-and-sweep collection.
+fn maybe_gc(state: &VmState<'_>, ctx: &JsContext, runtime: &mut JsRuntime) {
+    let mut roots: Vec<JsValue> = Vec::with_capacity(
+        state.stack.len() + state.locals.len() + state.with_stack.len() + state.constants.len() + 8,
+    );
+
+    // Stack values
+    roots.extend_from_slice(&state.stack);
+    // Local variables
+    roots.extend_from_slice(&state.locals);
+    // `this`
+    roots.push(state.this_val);
+    // With-stack
+    roots.extend_from_slice(&state.with_stack);
+    // Last exception / last pop / last prop receiver
+    roots.push(state.last_exception);
+    roots.push(state.last_pop);
+    roots.push(state.last_prop_receiver);
+    // Constants (may hold object references)
+    roots.extend_from_slice(state.constants);
+    // Global variables
+    // SAFETY: globals pointer is valid for the lifetime of execute().
+    let globals_map = unsafe { &*state.globals };
+    roots.extend(globals_map.values());
+    // Context exception
+    if let Some(exc) = ctx.get_exception() {
+        roots.push(exc);
+    }
+    // Context global object
+    roots.push(ctx.global_obj);
+    // Yielded value (generator)
+    if let Some(y) = state.yielded {
+        roots.push(y);
+    }
+    // Pending throw / abrupt return
+    if let Some(t) = state.pending_throw {
+        roots.push(t);
+    }
+    if let Some(r) = state.pending_abrupt_return {
+        roots.push(r);
+    }
+
+    runtime.run_gc(&roots);
 }
 
 /// Construct a Date object from `new Date(...)` arguments.

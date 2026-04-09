@@ -18,7 +18,7 @@ use std::{
 
 use crate::{
     atom::{Atom, AtomTable},
-    gc::{GcState, GcThing},
+    gc::{GcHeader, GcObjType, GcState, GcThing},
     module::ModuleDef,
     object::{JsObject, PromiseReaction},
     value::JsValue,
@@ -202,6 +202,118 @@ impl JsRuntime {
         self.loaded_modules.insert(path, module);
     }
 
+    /// Collect GC-managed header pointers from a `JsValue` if it references
+    /// an object on the heap. Returns `None` for non-object values.
+    fn root_from_value(val: &JsValue) -> Option<NonNull<GcHeader>> {
+        if val.is_object()
+            && let Some(ptr) = val.as_ptr()
+        {
+            let obj = ptr.cast::<JsObject>();
+            if !obj.is_null() {
+                // SAFETY: The pointer was produced by `alloc_object`, so
+                // the object starts with a GcHeader and is still live.
+                let hdr = unsafe { (*obj).gc_header() };
+                return Some(NonNull::from(hdr));
+            }
+        }
+        None
+    }
+
+    /// Run mark-and-sweep garbage collection with the provided VM roots.
+    ///
+    /// `extra_roots` should include every `JsValue` that the VM currently
+    /// considers live (stack, locals, globals, `this`, exception, etc.).
+    /// Objects reachable from these roots (transitively through properties,
+    /// prototypes, and `ObjectData` internals) will be kept; everything else
+    /// is freed.
+    ///
+    /// Returns the number of objects freed.
+    pub fn run_gc(&mut self, extra_roots: &[JsValue]) -> usize {
+        // Collect root header pointers from the extra_roots values.
+        let mut roots: Vec<NonNull<GcHeader>> = Vec::with_capacity(extra_roots.len());
+        for val in extra_roots {
+            if let Some(hdr) = Self::root_from_value(val) {
+                roots.push(hdr);
+            }
+        }
+
+        // Also root any objects held in the job queue.
+        for job in &self.job_queue {
+            match job {
+                Job::PromiseReaction {
+                    reaction,
+                    value,
+                    is_fulfill: _,
+                } => {
+                    if let Some(h) = Self::root_from_value(&reaction.capability) {
+                        roots.push(h);
+                    }
+                    if let Some(h) = Self::root_from_value(&reaction.handler) {
+                        roots.push(h);
+                    }
+                    if let Some(h) = Self::root_from_value(value) {
+                        roots.push(h);
+                    }
+                }
+                Job::ResolveThenable {
+                    promise,
+                    thenable,
+                    then_fn,
+                } => {
+                    if let Some(h) = Self::root_from_value(promise) {
+                        roots.push(h);
+                    }
+                    if let Some(h) = Self::root_from_value(thenable) {
+                        roots.push(h);
+                    }
+                    if let Some(h) = Self::root_from_value(then_fn) {
+                        roots.push(h);
+                    }
+                }
+            }
+        }
+
+        // Root objects in the template object cache.
+        for val in self.template_object_cache.values() {
+            if let Some(h) = Self::root_from_value(val) {
+                roots.push(h);
+            }
+        }
+
+        // Build the tracer: given a header, enumerate children.
+        let tracer = |header_ptr: NonNull<GcHeader>, visitor: &mut dyn FnMut(&GcHeader)| {
+            // SAFETY: header_ptr points to the GcHeader at the start of a
+            // JsObject that was allocated via alloc_object. We only trace
+            // JsObject-typed headers (Shape headers have no tracing payload
+            // in the current implementation).
+            let obj_type = unsafe { header_ptr.as_ref() }.obj_type();
+            if obj_type == GcObjType::JsObject {
+                let obj_ptr: NonNull<JsObject> = header_ptr.cast();
+                let obj = unsafe { obj_ptr.as_ref() };
+                obj.trace(visitor);
+            }
+        };
+
+        let freed_headers = self.gc_state.mark_and_sweep(&roots, &tracer);
+        let freed_count = freed_headers.len();
+
+        // Actually deallocate the collected objects.
+        for hdr_ptr in freed_headers {
+            let obj_type = unsafe { hdr_ptr.as_ref() }.obj_type();
+            if obj_type == GcObjType::JsObject {
+                // SAFETY: This pointer was created by `Box::into_raw` inside
+                // `alloc_object`, and the GC has confirmed it is unreachable.
+                // Reconstructing the Box and dropping it properly deallocates
+                // the JsObject and all its owned data (properties, ObjectData,
+                // simple_props HashMap, buffer_bytes, etc.).
+                let obj_ptr: *mut JsObject = hdr_ptr.as_ptr().cast();
+                drop(unsafe { Box::from_raw(obj_ptr) });
+            }
+        }
+
+        freed_count
+    }
+
     /// Allocate a new [`JsObject`] on the heap and link it into the cycle
     /// collector's object list.
     ///
@@ -230,6 +342,37 @@ impl JsRuntime {
             self.gc_state.register(header_ptr);
         }
         ptr
+    }
+}
+
+/// Free all objects remaining in the GC list when the runtime is dropped.
+///
+/// Since every `JsObject` allocated through [`JsRuntime::alloc_object`] was
+/// created via `Box::into_raw`, we must reconstruct each `Box` here to avoid
+/// leaking memory. This is the "sweep everything" path that runs once, at
+/// shutdown.
+impl Drop for JsRuntime {
+    fn drop(&mut self) {
+        // Walk the GC list and free every object. We read the next pointer
+        // before freeing each object to avoid use-after-free on the list
+        // linkage.
+        let mut current = self.gc_state.obj_list_head();
+        while let Some(hdr_ptr) = current {
+            // Read the next pointer BEFORE freeing the current object.
+            let next = unsafe { hdr_ptr.as_ref() }.next();
+            let obj_type = unsafe { hdr_ptr.as_ref() }.obj_type();
+
+            if obj_type == GcObjType::JsObject {
+                // SAFETY: The pointer was created by `Box::into_raw` in
+                // `alloc_object`. `JsObject` has `#[repr(C)]` so the
+                // GcHeader is at offset 0, making the cast valid. We own
+                // all allocations at this point and free each exactly once.
+                let obj_ptr: *mut JsObject = hdr_ptr.as_ptr().cast();
+                drop(unsafe { Box::from_raw(obj_ptr) });
+            }
+
+            current = next;
+        }
     }
 }
 

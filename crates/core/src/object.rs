@@ -566,6 +566,12 @@ pub enum ObjectData {
 /// let mut obj = JsObject::new(shape, CLASS_OBJECT);
 /// assert!(obj.is_extensible());
 /// ```
+/// # Memory layout
+///
+/// `#[repr(C)]` is required so that the `GcHeader` is at offset 0, allowing
+/// safe round-trip casts between `*mut GcHeader` and `*mut JsObject` in the
+/// garbage collector.
+#[repr(C)]
 pub struct JsObject {
     header: GcHeader,
     shape: Shape,
@@ -829,18 +835,81 @@ impl JsObject {
     }
 }
 
+/// Visit a `JsValue` if it holds an object pointer, calling `visitor` on
+/// the object's `GcHeader`. Non-object values are silently ignored.
+///
+/// # Safety
+///
+/// The pointer inside `val` must have been produced by `alloc_object` (i.e.
+/// points to a `#[repr(C)] JsObject` whose first field is a `GcHeader`).
+fn trace_value(val: &JsValue, visitor: &mut dyn FnMut(&GcHeader)) {
+    if val.is_object()
+        && let Some(ptr) = val.as_ptr()
+    {
+        let obj = ptr.cast::<JsObject>();
+        if !obj.is_null() {
+            // SAFETY: caller guarantees the pointer came from alloc_object.
+            visitor(unsafe { (*obj).gc_header() });
+        }
+    }
+}
+
 impl GcThing for JsObject {
     fn gc_header(&self) -> &GcHeader {
         &self.header
     }
 
     fn trace(&self, visitor: &mut dyn FnMut(&GcHeader)) {
-        // Trace the shape
-        visitor(self.shape.gc_header());
+        // NOTE: Shape is an inline field of JsObject, not a separate
+        // GC allocation. We do NOT call visitor on it because the GC
+        // would try to cast its header back to a JsObject. The shape
+        // is kept alive by the owning JsObject and dropped with it.
 
-        // Trace property values that are GC-managed
-        // (Full tracing requires runtime pointer resolution, deferred)
-        let _ = visitor;
+        // Trace property values that hold object pointers.
+        for prop in &self.properties {
+            match prop {
+                Property::Value(v) => trace_value(v, visitor),
+                Property::GetSet { getter, setter } => {
+                    trace_value(getter, visitor);
+                    trace_value(setter, visitor);
+                }
+            }
+        }
+
+        // Trace simple_props values that hold object pointers.
+        for val in self.simple_props.values() {
+            trace_value(val, visitor);
+        }
+
+        // Trace prototype.
+        if let Some(proto_ptr) = self.proto
+            && !proto_ptr.is_null()
+        {
+            // SAFETY: proto points to a live JsObject with a GcHeader.
+            visitor(unsafe { (*proto_ptr).gc_header() });
+        }
+
+        // Trace ObjectData internals that hold JsValues.
+        match &self.data {
+            ObjectData::Promise(ps) => {
+                trace_value(&ps.value, visitor);
+                for reaction in ps
+                    .fulfill_reactions
+                    .iter()
+                    .chain(ps.reject_reactions.iter())
+                {
+                    trace_value(&reaction.capability, visitor);
+                    trace_value(&reaction.handler, visitor);
+                }
+            }
+            ObjectData::None
+            | ObjectData::Array { .. }
+            | ObjectData::Function { .. }
+            | ObjectData::Generator(_)
+            | ObjectData::Date(_)
+            | ObjectData::TypedArray(_)
+            | ObjectData::ClassBrand(_) => {}
+        }
     }
 }
 

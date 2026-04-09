@@ -1,17 +1,16 @@
-//! Garbage collector with reference counting and cycle detection.
+//! Garbage collector with mark-and-sweep collection.
 //!
-//! The GC uses reference counting for deterministic cleanup with a cycle-detecting
-//! collector for circular references, matching QuickJS-ng's approach.
+//! The GC maintains an intrusive linked list of all heap-allocated objects.
+//! Collection uses a two-phase mark-and-sweep algorithm:
 //!
-//! ## Algorithm
+//! 1. **Mark**: Starting from a set of root pointers, recursively mark all reachable objects as
+//!    `Black` via the tracer callback.
+//! 2. **Sweep**: Walk the full object list. Any object still `White` (unmarked) after marking is
+//!    unreachable and is collected for deallocation.
 //!
-//! The cycle collector runs in three phases:
-//!
-//! 1. **Decrement**: Walk all GC objects, decrement children's ref counts. Objects reaching zero
-//!    are suspected cycles.
-//! 2. **Scan**: Starting from objects still externally referenced (ref_count > 0 after decrement),
-//!    re-increment children. These are reachable.
-//! 3. **Sweep**: Free any object still at ref_count == 0 (unreachable cycles).
+//! The previous cycle-collector infrastructure (3-color decrement/scan/sweep)
+//! is retained for potential future ref-counting integration but the primary
+//! collection entry point is [`GcState::mark_and_sweep`].
 
 use std::{cell::Cell, fmt, ptr::NonNull};
 
@@ -285,6 +284,11 @@ impl GcState {
         self.obj_count
     }
 
+    /// Get the head of the GC object list (for iteration during shutdown).
+    pub fn obj_list_head(&self) -> Option<NonNull<GcHeader>> {
+        self.obj_list_head
+    }
+
     /// Register a new GC object. The object is prepended to the GC list.
     ///
     /// # Safety
@@ -336,25 +340,79 @@ impl GcState {
         self.allocs_since_gc >= self.gc_threshold
     }
 
-    /// Run the three-phase cycle collection algorithm.
+    /// Run a mark-and-sweep garbage collection pass.
     ///
-    /// Returns the number of objects freed.
+    /// `roots` is a slice of header pointers that are known to be live
+    /// (e.g. pointers reachable from the VM stack, locals, globals, and
+    /// the context's global object / exception). The `tracer` callback
+    /// enumerates children of a given object header so the mark phase can
+    /// follow references transitively.
     ///
-    /// # Phase 1: Decrement
+    /// Returns the list of now-unlinked header pointers whose backing
+    /// allocations must be dropped by the caller (since `GcState` does not
+    /// know the concrete type behind each header).
+    pub fn mark_and_sweep(
+        &mut self,
+        roots: &[NonNull<GcHeader>],
+        tracer: &GcTracer,
+    ) -> Vec<NonNull<GcHeader>> {
+        self.allocs_since_gc = 0;
+
+        // Phase 1: Mark — paint all reachable objects Black.
+        // Use an explicit worklist to avoid deep recursion.
+        let mut worklist: Vec<NonNull<GcHeader>> = Vec::with_capacity(roots.len());
+        for &root in roots {
+            // SAFETY: root pointers are guaranteed valid by the caller.
+            let hdr = unsafe { root.as_ref() };
+            if hdr.mark() != GcMark::Black {
+                hdr.set_mark(GcMark::Black);
+                worklist.push(root);
+            }
+        }
+
+        while let Some(ptr) = worklist.pop() {
+            tracer(ptr, &mut |child_hdr| {
+                if child_hdr.mark() != GcMark::Black {
+                    child_hdr.set_mark(GcMark::Black);
+                    worklist.push(NonNull::from(child_hdr));
+                }
+            });
+        }
+
+        // Phase 2: Sweep — collect all White (unmarked) objects.
+        let mut to_free = Vec::new();
+        let mut current = self.obj_list_head;
+
+        while let Some(header_ptr) = current {
+            // SAFETY: header_ptr is in the GC list and still allocated.
+            let header = unsafe { header_ptr.as_ref() };
+            current = header.next();
+
+            if header.mark() == GcMark::Black {
+                // Reachable — reset for next cycle.
+                header.set_mark(GcMark::White);
+            } else {
+                // Unreachable — collect.
+                to_free.push(header_ptr);
+            }
+        }
+
+        // Unlink collected objects from the intrusive list.
+        for &ptr in &to_free {
+            // SAFETY: ptr is still linked (we haven't freed it yet).
+            unsafe { self.unlink(ptr) };
+        }
+
+        to_free
+    }
+
+    /// Run the three-phase cycle collection algorithm (legacy).
     ///
-    /// Walk all objects and decrement ref counts of their children.
-    /// Objects whose ref count reaches zero are potential cycle members.
+    /// Returns the list of header pointers to free.
     ///
-    /// # Phase 2: Scan
-    ///
-    /// Starting from objects with ref_count > 0 (externally rooted),
-    /// re-increment their children. This restores correct ref counts
-    /// for reachable objects.
-    ///
-    /// # Phase 3: Sweep
-    ///
-    /// Any object still at ref_count == 0 is part of an unreachable cycle.
-    /// Collect them for deallocation.
+    /// This method relies on accurate reference counts, which the current
+    /// VM does not maintain at every value-copy site. Prefer
+    /// [`mark_and_sweep`](Self::mark_and_sweep) for actual collection.
     pub fn collect_cycles(&mut self, tracer: &GcTracer) -> Vec<NonNull<GcHeader>> {
         self.allocs_since_gc = 0;
 
@@ -619,5 +677,109 @@ mod tests {
 
         unsafe { gc.unlink(obj.cast()) };
         free_test_obj(obj);
+    }
+
+    #[test]
+    fn test_should_mark_and_sweep_unreachable() {
+        let mut gc = GcState::new();
+
+        let obj1 = alloc_test_obj(1);
+        let obj2 = alloc_test_obj(2);
+        let obj3 = alloc_test_obj(3);
+
+        unsafe {
+            gc.register(obj1.cast());
+            gc.register(obj2.cast());
+            gc.register(obj3.cast());
+        }
+        assert_eq!(gc.obj_count(), 3);
+
+        // obj1 is a root, obj2 is reachable from obj1, obj3 is unreachable
+        unsafe { (*obj1.as_ptr()).child = Some(obj2) };
+
+        let tracer = |header_ptr: NonNull<GcHeader>, visitor: &mut dyn FnMut(&GcHeader)| {
+            let obj_ptr: NonNull<TestObj> = header_ptr.cast();
+            let obj = unsafe { obj_ptr.as_ref() };
+            obj.trace(visitor);
+        };
+
+        let roots = vec![obj1.cast()];
+        let freed = gc.mark_and_sweep(&roots, &tracer);
+
+        assert_eq!(freed.len(), 1, "Should collect exactly obj3");
+        assert_eq!(gc.obj_count(), 2, "Two objects should remain");
+
+        // The freed pointer should be obj3's header
+        assert_eq!(freed[0], obj3.cast());
+
+        // Clean up
+        unsafe {
+            gc.unlink(obj1.cast());
+            gc.unlink(obj2.cast());
+        }
+        free_test_obj(obj1);
+        free_test_obj(obj2);
+        free_test_obj(obj3);
+    }
+
+    #[test]
+    fn test_should_mark_and_sweep_keep_all_rooted() {
+        let mut gc = GcState::new();
+
+        let obj1 = alloc_test_obj(1);
+        let obj2 = alloc_test_obj(2);
+
+        unsafe {
+            gc.register(obj1.cast());
+            gc.register(obj2.cast());
+        }
+
+        let tracer = |_header_ptr: NonNull<GcHeader>, _visitor: &mut dyn FnMut(&GcHeader)| {};
+
+        // Both objects are roots — none should be freed
+        let roots = vec![obj1.cast(), obj2.cast()];
+        let freed = gc.mark_and_sweep(&roots, &tracer);
+        assert!(freed.is_empty(), "All rooted objects should survive");
+        assert_eq!(gc.obj_count(), 2);
+
+        unsafe {
+            gc.unlink(obj1.cast());
+            gc.unlink(obj2.cast());
+        }
+        free_test_obj(obj1);
+        free_test_obj(obj2);
+    }
+
+    #[test]
+    fn test_should_mark_and_sweep_cycle_without_roots() {
+        let mut gc = GcState::new();
+
+        let obj_a = alloc_test_obj(1);
+        let obj_b = alloc_test_obj(2);
+
+        // Create a cycle: a -> b -> a
+        unsafe {
+            (*obj_a.as_ptr()).child = Some(obj_b);
+            (*obj_b.as_ptr()).child = Some(obj_a);
+        }
+
+        unsafe {
+            gc.register(obj_a.cast());
+            gc.register(obj_b.cast());
+        }
+
+        let tracer = |header_ptr: NonNull<GcHeader>, visitor: &mut dyn FnMut(&GcHeader)| {
+            let obj_ptr: NonNull<TestObj> = header_ptr.cast();
+            let obj = unsafe { obj_ptr.as_ref() };
+            obj.trace(visitor);
+        };
+
+        // No roots — the cycle should be collected
+        let freed = gc.mark_and_sweep(&[], &tracer);
+        assert_eq!(freed.len(), 2, "Both cycle members should be collected");
+        assert_eq!(gc.obj_count(), 0);
+
+        free_test_obj(obj_a);
+        free_test_obj(obj_b);
     }
 }
