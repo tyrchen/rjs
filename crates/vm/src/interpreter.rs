@@ -261,6 +261,8 @@ impl Interpreter {
             is_generator_frame: false,
             pending_throw: None,
             pending_abrupt_return: None,
+            template_entries: &func.template_entries,
+            func_identity: std::ptr::from_ref(func) as usize,
         };
 
         let result = run_vm_loop(&mut state, ctx, runtime);
@@ -580,6 +582,7 @@ fn dispatch_op(
         Some(Op::DefinePrivateField) => exec_define_private_field(state)?,
         Some(Op::AddBrand) => exec_add_brand(state)?,
         Some(Op::ClassFieldInit) => exec_class_field_init(state, ctx, runtime)?,
+        Some(Op::TemplateObject) => exec_template_object(state, runtime)?,
         None => {
             return Err(JsError::Internal(format!(
                 "unknown opcode: {op_byte} at pc {}",
@@ -686,6 +689,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         129 => Some(Op::DefinePrivateField),
         130 => Some(Op::AddBrand),
         131 => Some(Op::ClassFieldInit),
+        132 => Some(Op::TemplateObject),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -1730,6 +1734,8 @@ fn call_user_function_with_this(
         is_generator_frame: false,
         pending_throw: None,
         pending_abrupt_return: None,
+        template_entries: &child_func.template_entries,
+        func_identity: std::ptr::from_ref(child_func) as usize,
     };
 
     run_vm_loop(&mut child_state, ctx, runtime)
@@ -2680,6 +2686,8 @@ fn call_user_function(
         is_generator_frame: false,
         pending_throw: None,
         pending_abrupt_return: None,
+        template_entries: &child_func.template_entries,
+        func_identity: std::ptr::from_ref(child_func) as usize,
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -3738,6 +3746,8 @@ fn call_eval(
         is_generator_frame: false,
         pending_throw: None,
         pending_abrupt_return: None,
+        template_entries: &func.template_entries,
+        func_identity: std::ptr::from_ref(&func) as usize,
     };
 
     run_vm_loop(&mut eval_state, ctx, runtime)
@@ -5551,6 +5561,8 @@ fn exec_call_new(
             is_generator_frame: false,
             pending_throw: None,
             pending_abrupt_return: None,
+            template_entries: &child_func.template_entries,
+            func_identity: std::ptr::from_ref(child_func) as usize,
         };
 
         let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -7627,6 +7639,8 @@ fn call_parsed_function_with_this(
         is_generator_frame: false,
         pending_throw: None,
         pending_abrupt_return: None,
+        template_entries: &func.template_entries,
+        func_identity: std::ptr::from_ref(func) as usize,
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -7876,9 +7890,69 @@ fn exec_class_field_init(
             is_generator_frame: false,
             pending_throw: None,
             pending_abrupt_return: None,
+            template_entries: &init_func.template_entries,
+            func_identity: std::ptr::from_ref(init_func) as usize,
         };
         let _ = run_vm_loop(&mut init_state, ctx, runtime);
     }
+    Ok(())
+}
+
+/// Execute the `TemplateObject` opcode: create or retrieve a cached frozen
+/// array of cooked strings with a `.raw` property for tagged template literals.
+fn exec_template_object(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result<(), JsError> {
+    let template_idx = read_u32(state)?;
+    let cache_key = (state.func_identity, template_idx);
+
+    // Check cache first — spec requires same call site returns same object.
+    if let Some(&cached) = runtime.template_object_cache.get(&cache_key) {
+        state.stack.push(cached);
+        return Ok(());
+    }
+
+    // Look up the template entry from the current function.
+    let entry = state
+        .template_entries
+        .get(template_idx as usize)
+        .ok_or_else(|| {
+            JsError::Internal(format!(
+                "template index {template_idx} out of bounds (have {})",
+                state.template_entries.len()
+            ))
+        })?;
+
+    // Build the raw strings array.
+    let raw_values: Vec<JsValue> = entry.raw.iter().map(|s| make_string_value(s)).collect();
+    let raw_arr = create_array_from_values(runtime, &raw_values);
+    // Freeze the raw array.
+    if let Some(ptr) = raw_arr.as_ptr() {
+        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        obj.prevent_extensions();
+    }
+
+    // Build the cooked strings array.
+    let cooked_values: Vec<JsValue> = entry
+        .cooked
+        .iter()
+        .map(|opt| match opt {
+            Some(s) => make_string_value(s),
+            None => JsValue::UNDEFINED,
+        })
+        .collect();
+    let cooked_arr = create_array_from_values(runtime, &cooked_values);
+
+    // Set the `raw` property on the cooked array.
+    if let Some(ptr) = cooked_arr.as_ptr() {
+        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        obj.set_property_by_name("raw".to_owned(), raw_arr);
+        // Freeze the cooked array.
+        obj.prevent_extensions();
+    }
+
+    // Cache and push.
+    runtime.template_object_cache.insert(cache_key, cooked_arr);
+    state.stack.push(cooked_arr);
+
     Ok(())
 }
 

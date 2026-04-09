@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 
 use rjs_core::JsValue;
-use rjs_parser::ParsedFunction;
+use rjs_parser::{ParsedFunction, TemplateEntry};
 
 /// What kind of call a frame represents.
 ///
@@ -124,4 +124,10 @@ pub struct CallFrame<'a> {
     /// value immediately; otherwise it unwinds through finally handlers and
     /// the final `LeaveFinally` returns this value.
     pub pending_abrupt_return: Option<JsValue>,
+    /// Template entries for tagged template literal support.
+    pub template_entries: &'a [TemplateEntry],
+    /// Identity key for the current function definition, used as part of
+    /// the template object cache key. Set to the pointer address of the
+    /// `ParsedFunction` that owns this frame's bytecode.
+    pub func_identity: usize,
 }

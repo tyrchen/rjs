@@ -21,12 +21,36 @@ pub enum Token {
     BigInt(String),
     /// A string literal (single or double quoted).
     String(String),
-    /// A template literal with its parts and whether it contains expressions.
-    Template {
-        /// The string parts between expressions.
-        parts: Vec<String>,
-        /// Whether the template contains `${...}` expressions.
-        has_expr: bool,
+    /// A template literal with no substitutions: `` `text` ``.
+    /// `cooked` is the processed string, or `None` for invalid escapes
+    /// (only valid in tagged templates; untagged must raise a syntax error).
+    TemplateNoSub {
+        /// The escape-processed string, or `None` for invalid escapes.
+        cooked: Option<String>,
+        /// The raw source text (escapes preserved literally).
+        raw: String,
+    },
+    /// Head of a template literal with expressions: `` `text${ ``.
+    /// `cooked` is `None` when an invalid escape is present (tagged template revision).
+    TemplateHead {
+        /// The escape-processed string, or `None` for invalid escapes.
+        cooked: Option<String>,
+        /// The raw source text.
+        raw: String,
+    },
+    /// Middle part of a template literal: `}text${`.
+    TemplateMiddle {
+        /// The escape-processed string, or `None` for invalid escapes.
+        cooked: Option<String>,
+        /// The raw source text.
+        raw: String,
+    },
+    /// Tail of a template literal: `` }text` ``.
+    TemplateTail {
+        /// The escape-processed string, or `None` for invalid escapes.
+        cooked: Option<String>,
+        /// The raw source text.
+        raw: String,
     },
     /// A regular expression literal with pattern and flags.
     RegExp {
@@ -370,8 +394,17 @@ impl fmt::Debug for Token {
             Self::LegacyOctal(n) => write!(f, "LegacyOctal({n})"),
             Self::BigInt(s) => write!(f, "BigInt({s})"),
             Self::String(s) => write!(f, "String({s:?})"),
-            Self::Template { parts, has_expr } => {
-                write!(f, "Template({parts:?}, has_expr={has_expr})")
+            Self::TemplateNoSub { cooked, raw } => {
+                write!(f, "TemplateNoSub(cooked={cooked:?}, raw={raw:?})")
+            }
+            Self::TemplateHead { cooked, raw } => {
+                write!(f, "TemplateHead(cooked={cooked:?}, raw={raw:?})")
+            }
+            Self::TemplateMiddle { cooked, raw } => {
+                write!(f, "TemplateMiddle(cooked={cooked:?}, raw={raw:?})")
+            }
+            Self::TemplateTail { cooked, raw } => {
+                write!(f, "TemplateTail(cooked={cooked:?}, raw={raw:?})")
             }
             Self::RegExp { pattern, flags } => write!(f, "RegExp(/{pattern}/{flags})"),
             Self::Ident(s) => write!(f, "Ident({s})"),

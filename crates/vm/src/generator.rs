@@ -20,7 +20,7 @@
 use std::{collections::HashMap, ptr::NonNull};
 
 use rjs_core::{GenStatus, GeneratorState, JsContext, JsError, JsRuntime, JsValue, ObjectData};
-use rjs_parser::ParsedFunction;
+use rjs_parser::{ParsedFunction, TemplateEntry};
 
 use crate::frame::{CallFrame, CatchHandler, FrameKind};
 
@@ -56,6 +56,10 @@ pub struct SavedGeneratorFrame {
     pub constants: NonNull<[JsValue]>,
     /// Raw pointer to the nested-functions slice.
     pub functions: NonNull<[ParsedFunction]>,
+    /// Template entries for tagged template literal support.
+    pub template_entries: &'static [TemplateEntry],
+    /// Identity key for template object caching.
+    pub func_identity: usize,
 }
 
 impl SavedGeneratorFrame {
@@ -80,6 +84,15 @@ impl SavedGeneratorFrame {
             bytecode: NonNull::from(bytecode),
             constants: NonNull::from(constants),
             functions: NonNull::from(functions),
+            // Safety: template_entries is borrowed from the ParsedFunction which
+            // outlives the generator. We transmute the lifetime to 'static for
+            // storage in the heap-allocated SavedGeneratorFrame.
+            template_entries: unsafe {
+                std::mem::transmute::<&[TemplateEntry], &'static [TemplateEntry]>(
+                    &func.template_entries,
+                )
+            },
+            func_identity: std::ptr::from_ref(func) as usize,
         }
     }
 }
@@ -181,6 +194,8 @@ pub fn resume_generator(
         is_generator_frame: true,
         pending_throw: None,
         pending_abrupt_return: None,
+        template_entries: saved.template_entries,
+        func_identity: saved.func_identity,
     };
 
     let result = crate::interpreter::run_vm_loop(&mut frame, ctx, runtime);
@@ -273,6 +288,8 @@ pub fn resume_generator_abrupt(
         is_generator_frame: true,
         pending_throw,
         pending_abrupt_return,
+        template_entries: saved.template_entries,
+        func_identity: saved.func_identity,
     };
 
     let result = crate::interpreter::run_vm_loop(&mut frame, ctx, runtime);

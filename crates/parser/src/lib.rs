@@ -23,4 +23,4 @@ pub mod token;
 
 pub use error::{LexError, ParseError};
 pub use lexer::{Lexer, LexerPos};
-pub use parser::{Op, ParsedFunction, Parser};
+pub use parser::{Op, ParsedFunction, Parser, TemplateEntry};

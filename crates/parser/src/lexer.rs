@@ -898,15 +898,34 @@ impl<'src> Lexer<'src> {
 
     // -- Template literal scanning --
 
+    /// Scan a template literal starting from the opening backtick.
+    /// Produces `TemplateNoSub` or `TemplateHead` depending on whether
+    /// `${` is encountered before the closing backtick.
     fn scan_template(&mut self) -> Result<Token, LexError> {
-        let start_line = self.line;
-        let start_col = self.col;
         self.pos += 1; // skip backtick
         self.col += 1;
+        self.scan_template_body(true)
+    }
 
-        let mut parts = Vec::new();
-        let mut current = String::new();
-        let mut has_expr = false;
+    /// Resume scanning a template literal after a `}` that closes an
+    /// expression. Produces `TemplateMiddle` or `TemplateTail`.
+    ///
+    /// The caller must ensure that `self.pos` is positioned right after the
+    /// closing `}` of the template expression.
+    pub fn scan_template_continuation(&mut self) -> Result<Token, LexError> {
+        // pos should be right after the } already
+        self.scan_template_body(false)
+    }
+
+    /// Core template scanning. `is_head` is true when we started from a
+    /// backtick (head or no-sub), false when resuming after `}` (middle or
+    /// tail).
+    fn scan_template_body(&mut self, is_head: bool) -> Result<Token, LexError> {
+        let start_line = self.line;
+        let start_col = self.col;
+        let mut cooked = String::new();
+        let mut raw = String::new();
+        let mut cooked_valid = true;
 
         loop {
             if self.pos >= self.source.len() {
@@ -919,66 +938,248 @@ impl<'src> Lexer<'src> {
             let ch = self.source[self.pos];
             match ch {
                 b'`' => {
+                    // End of template
                     self.pos += 1;
                     self.col += 1;
-                    parts.push(current);
-                    return Ok(Token::Template { parts, has_expr });
-                }
-                b'\\' => {
-                    let esc = self.scan_escape_sequence()?;
-                    current.push_str(&esc);
+                    return Ok(if is_head {
+                        Token::TemplateNoSub {
+                            cooked: if cooked_valid { Some(cooked) } else { None },
+                            raw,
+                        }
+                    } else {
+                        Token::TemplateTail {
+                            cooked: if cooked_valid { Some(cooked) } else { None },
+                            raw,
+                        }
+                    });
                 }
                 b'$' if self.pos + 1 < self.source.len() && self.source[self.pos + 1] == b'{' => {
-                    has_expr = true;
-                    parts.push(std::mem::take(&mut current));
+                    // Start of expression
                     self.pos += 2; // skip ${
                     self.col += 2;
-                    // Skip over the expression (count braces)
-                    let mut depth: u32 = 1;
-                    while self.pos < self.source.len() && depth > 0 {
-                        match self.source[self.pos] {
-                            b'{' => depth += 1,
-                            b'}' => depth -= 1,
-                            b'\n' => {
-                                self.line += 1;
-                                self.col = 0;
-                            }
-                            _ => {}
+                    return Ok(if is_head {
+                        Token::TemplateHead {
+                            cooked: if cooked_valid { Some(cooked) } else { None },
+                            raw,
                         }
-                        if depth > 0 {
-                            self.pos += 1;
-                            self.col += 1;
+                    } else {
+                        Token::TemplateMiddle {
+                            cooked: if cooked_valid { Some(cooked) } else { None },
+                            raw,
+                        }
+                    });
+                }
+                b'\\' => {
+                    // Capture the raw escape text
+                    let esc_start = self.pos;
+                    match self.scan_escape_sequence_for_template() {
+                        Ok(esc) => {
+                            // Raw: the literal source bytes for the escape
+                            let esc_end = self.pos;
+                            let raw_slice = &self.source[esc_start..esc_end];
+                            let raw_str = String::from_utf8_lossy(raw_slice);
+                            raw.push_str(&raw_str);
+                            cooked.push_str(&esc);
+                        }
+                        Err(_) => {
+                            // Invalid escape in template: cooked becomes
+                            // undefined (per tagged template literal revision,
+                            // ES2018). We still consume the raw text.
+                            cooked_valid = false;
+                            // The escape scanner may have advanced pos partially;
+                            // capture whatever was consumed as raw text.
+                            let esc_end = self.pos;
+                            let raw_slice = &self.source[esc_start..esc_end];
+                            let raw_str = String::from_utf8_lossy(raw_slice);
+                            raw.push_str(&raw_str);
                         }
                     }
-                    if depth > 0 {
-                        return Err(LexError::Syntax {
-                            line: self.line,
-                            col: self.col,
-                            message: "unterminated template expression".into(),
-                        });
+                }
+                b'\r' => {
+                    // Normalize \r and \r\n to \n
+                    self.pos += 1;
+                    self.line += 1;
+                    self.col = 1;
+                    if self.pos < self.source.len() && self.source[self.pos] == b'\n' {
+                        self.pos += 1;
                     }
-                    self.pos += 1; // skip closing }
-                    self.col += 1;
+                    raw.push('\n');
+                    cooked.push('\n');
                 }
                 b'\n' => {
-                    current.push('\n');
+                    raw.push('\n');
+                    cooked.push('\n');
                     self.pos += 1;
                     self.line += 1;
                     self.col = 1;
                 }
                 _ if ch >= 0x80 => {
                     let (c, len) = decode_utf8_char(self.source, self.pos);
-                    current.push(c);
+                    raw.push(c);
+                    cooked.push(c);
                     self.pos += len;
                     self.col += 1;
                 }
                 _ => {
-                    current.push(ch as char);
+                    raw.push(ch as char);
+                    cooked.push(ch as char);
                     self.pos += 1;
                     self.col += 1;
                 }
             }
         }
+    }
+
+    /// Scan an escape sequence inside a template literal.
+    /// Unlike `scan_escape_sequence`, this returns an error on invalid
+    /// escapes rather than failing the whole parse (for tagged template
+    /// literal revision support).
+    fn scan_escape_sequence_for_template(&mut self) -> Result<String, LexError> {
+        let save_line = self.line;
+        let save_col = self.col;
+
+        self.pos += 1; // skip backslash
+        self.col += 1;
+
+        if self.pos >= self.source.len() {
+            return Err(LexError::UnexpectedEof);
+        }
+
+        let ch = self.source[self.pos];
+        self.pos += 1;
+        self.col += 1;
+
+        match ch {
+            b'n' => Ok("\n".into()),
+            b't' => Ok("\t".into()),
+            b'r' => Ok("\r".into()),
+            b'\\' => Ok("\\".into()),
+            b'\'' => Ok("'".into()),
+            b'"' => Ok("\"".into()),
+            b'`' => Ok("`".into()),
+            b'$' => Ok("$".into()),
+            b'b' => Ok("\u{0008}".into()),
+            b'f' => Ok("\u{000C}".into()),
+            b'v' => Ok("\u{000B}".into()),
+            b'0' => {
+                // \0 is null, but \0N (digit) is legacy octal — illegal in templates
+                if self.pos < self.source.len() && self.source[self.pos].is_ascii_digit() {
+                    // Restore position to cover the whole raw escape
+                    // but mark it as invalid
+                    while self.pos < self.source.len()
+                        && self.source[self.pos] >= b'0'
+                        && self.source[self.pos] <= b'9'
+                    {
+                        self.pos += 1;
+                        self.col += 1;
+                    }
+                    Err(LexError::Syntax {
+                        line: save_line,
+                        col: save_col,
+                        message: "octal escape sequences are not allowed in template literals"
+                            .into(),
+                    })
+                } else {
+                    Ok("\0".into())
+                }
+            }
+            b'1'..=b'9' => {
+                // Legacy octal / \8 \9 — not allowed in templates
+                // Consume remaining digits for raw capture
+                while self.pos < self.source.len()
+                    && self.source[self.pos] >= b'0'
+                    && self.source[self.pos] <= b'9'
+                {
+                    self.pos += 1;
+                    self.col += 1;
+                }
+                Err(LexError::Syntax {
+                    line: save_line,
+                    col: save_col,
+                    message: "octal escape sequences are not allowed in template literals".into(),
+                })
+            }
+            b'x' => {
+                // Must have exactly 2 hex digits
+                let hi = self.hex_digit_or_err()?;
+                let lo = self.hex_digit_or_err()?;
+                let code = (hi << 4) | lo;
+                let mut buf = String::new();
+                buf.push(code as u8 as char);
+                Ok(buf)
+            }
+            b'u' => self.scan_unicode_escape(),
+            b'\n' => {
+                self.line += 1;
+                self.col = 1;
+                Ok(String::new())
+            }
+            b'\r' => {
+                self.line += 1;
+                self.col = 1;
+                if self.pos < self.source.len() && self.source[self.pos] == b'\n' {
+                    self.pos += 1;
+                }
+                Ok(String::new())
+            }
+            // Line separator / paragraph separator
+            0xE2 if self.pos + 1 < self.source.len()
+                && self.source[self.pos] == 0x80
+                && (self.source[self.pos + 1] == 0xA8 || self.source[self.pos + 1] == 0xA9) =>
+            {
+                self.pos += 2;
+                self.line += 1;
+                self.col = 1;
+                Ok(String::new())
+            }
+            _ if ch >= 0x80 => {
+                // Non-ASCII character after backslash — the escape is the
+                // character itself in a template context.
+                // Back up one byte (we already consumed it) and decode the
+                // full UTF-8 codepoint.
+                self.pos -= 1;
+                self.col -= 1;
+                let (c, len) = decode_utf8_char(self.source, self.pos);
+                self.pos += len;
+                self.col += 1;
+                let mut s = String::new();
+                s.push(c);
+                Ok(s)
+            }
+            _ => {
+                // Identity escape (any other character)
+                let mut s = String::new();
+                s.push(ch as char);
+                Ok(s)
+            }
+        }
+    }
+
+    /// Try to read a hex digit; return an error on failure (does not panic).
+    fn hex_digit_or_err(&mut self) -> Result<u32, LexError> {
+        if self.pos >= self.source.len() {
+            return Err(LexError::Syntax {
+                line: self.line,
+                col: self.col,
+                message: "expected hex digit".into(),
+            });
+        }
+        let ch = self.source[self.pos];
+        let val = match ch {
+            b'0'..=b'9' => u32::from(ch - b'0'),
+            b'a'..=b'f' => u32::from(ch - b'a') + 10,
+            b'A'..=b'F' => u32::from(ch - b'A') + 10,
+            _ => {
+                return Err(LexError::Syntax {
+                    line: self.line,
+                    col: self.col,
+                    message: "expected hex digit".into(),
+                });
+            }
+        };
+        self.pos += 1;
+        self.col += 1;
+        Ok(val)
     }
 
     // -- Identifier scanning --
@@ -1614,23 +1815,33 @@ mod tests {
         let tokens = tokenize("`hello world`").unwrap();
         assert_eq!(
             tokens,
-            vec![Token::Template {
-                parts: vec!["hello world".into()],
-                has_expr: false,
+            vec![Token::TemplateNoSub {
+                cooked: Some("hello world".into()),
+                raw: "hello world".into(),
             }]
         );
     }
 
     #[test]
-    fn test_should_tokenize_template_with_expression() {
-        let tokens = tokenize("`a${x}b`").unwrap();
+    fn test_should_tokenize_template_head() {
+        // When the lexer encounters `a${, it produces TemplateHead and stops
+        // before the expression. The expression tokens and continuation are
+        // handled by the parser calling scan_template_continuation.
+        let mut lexer = Lexer::new(b"`a${x}b`");
+        let head = lexer.next_token().unwrap();
         assert_eq!(
-            tokens,
-            vec![Token::Template {
-                parts: vec!["a".into(), "b".into()],
-                has_expr: true,
-            }]
+            head,
+            Token::TemplateHead {
+                cooked: Some("a".into()),
+                raw: "a".into(),
+            }
         );
+        // Next token should be the identifier inside the expression
+        let ident = lexer.next_token().unwrap();
+        assert_eq!(ident, Token::Ident("x".into()));
+        // After parsing the expression, the parser would call
+        // scan_template_continuation after consuming the `}`
+        // For now just verify the head works.
     }
 
     #[test]

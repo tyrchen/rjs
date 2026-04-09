@@ -326,8 +326,28 @@ pub enum Op {
     /// Operand: `[u32 init_func_idx]`
     ClassFieldInit = 131,
 
+    /// Push a template strings object for tagged templates.
+    /// The operand is an index into the function's `template_entries` table.
+    /// On first execution at a given call site the VM creates a frozen array
+    /// of cooked strings with a frozen `raw` property and caches it; on
+    /// subsequent executions the cached object is returned.
+    /// Stack: ... -> ... template_object
+    /// Operand: `[u32 template_idx]`
+    TemplateObject = 132,
+
     /// Halt execution (end of script).
     Halt = 255,
+}
+
+/// A single entry in the template-strings table, representing the cooked and
+/// raw strings for one tagged-template call site.
+#[derive(Debug, Clone)]
+pub struct TemplateEntry {
+    /// The cooked strings (escape-processed). `None` entries mean the cooked
+    /// value is `undefined` (invalid escape in tagged template).
+    pub cooked: Vec<Option<String>>,
+    /// The raw strings (escape text preserved literally).
+    pub raw: Vec<String>,
 }
 
 /// Output of parsing a function or script.
@@ -364,6 +384,10 @@ pub struct ParsedFunction {
     pub is_derived_ctor: bool,
     /// Whether this function uses `super` property access (needs home object).
     pub has_super_access: bool,
+    /// Template-strings table for tagged template literals. Each entry holds
+    /// the cooked and raw strings for one call site, indexed by
+    /// `Op::TemplateObject` operands.
+    pub template_entries: Vec<TemplateEntry>,
 }
 
 /// Information about a declared local variable.
@@ -540,6 +564,9 @@ pub struct Parser<'src> {
     /// `#name` to a unique constant-pool atom used as the internal property
     /// key for that private field/method.
     private_name_scopes: Vec<Vec<(String, u32)>>,
+    /// Template-strings table populated during parsing, transferred to
+    /// `ParsedFunction::template_entries`.
+    template_entries: Vec<TemplateEntry>,
 }
 
 impl<'src> Parser<'src> {
@@ -577,6 +604,7 @@ impl<'src> Parser<'src> {
             in_derived_ctor: false,
             in_class_method: false,
             private_name_scopes: Vec::new(),
+            template_entries: Vec::new(),
         })
     }
 
@@ -639,6 +667,7 @@ impl<'src> Parser<'src> {
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
+            template_entries: std::mem::take(&mut self.template_entries),
         })
     }
 
@@ -2257,6 +2286,7 @@ impl<'src> Parser<'src> {
         // Save outer parser state
         let outer_bytecode = std::mem::take(&mut self.bytecode);
         let outer_constants = std::mem::take(&mut self.constants);
+        let outer_template_entries = std::mem::take(&mut self.template_entries);
         let outer_locals = std::mem::take(&mut self.locals);
         let outer_next_local = self.next_local;
         let outer_label_count = self.label_count;
@@ -2308,11 +2338,13 @@ impl<'src> Parser<'src> {
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
+            template_entries: std::mem::take(&mut self.template_entries),
         };
 
         // Restore outer state
         self.bytecode = outer_bytecode;
         self.constants = outer_constants;
+        self.template_entries = outer_template_entries;
         self.locals = outer_locals;
         self.next_local = outer_next_local;
         self.label_count = outer_label_count;
@@ -2342,6 +2374,7 @@ impl<'src> Parser<'src> {
         // Save outer parser state
         let outer_bytecode = std::mem::take(&mut self.bytecode);
         let outer_constants = std::mem::take(&mut self.constants);
+        let outer_template_entries = std::mem::take(&mut self.template_entries);
         let outer_locals = std::mem::take(&mut self.locals);
         let outer_next_local = self.next_local;
         let outer_label_count = self.label_count;
@@ -2512,11 +2545,13 @@ impl<'src> Parser<'src> {
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
+            template_entries: std::mem::take(&mut self.template_entries),
         };
 
         // Restore outer state
         self.bytecode = outer_bytecode;
         self.constants = outer_constants;
+        self.template_entries = outer_template_entries;
         self.locals = outer_locals;
         self.next_local = outer_next_local;
         self.label_count = outer_label_count;
@@ -3183,6 +3218,7 @@ impl<'src> Parser<'src> {
         // Save outer state
         let outer_bytecode = std::mem::take(&mut self.bytecode);
         let outer_constants = std::mem::take(&mut self.constants);
+        let outer_template_entries = std::mem::take(&mut self.template_entries);
         let outer_locals = std::mem::take(&mut self.locals);
         let outer_next_local = self.next_local;
         let outer_label_count = self.label_count;
@@ -3224,11 +3260,13 @@ impl<'src> Parser<'src> {
             is_class_ctor: true,
             is_derived_ctor: is_derived,
             has_super_access: false,
+            template_entries: std::mem::take(&mut self.template_entries),
         };
 
         // Restore outer state
         self.bytecode = outer_bytecode;
         self.constants = outer_constants;
+        self.template_entries = outer_template_entries;
         self.locals = outer_locals;
         self.next_local = outer_next_local;
         self.label_count = outer_label_count;
@@ -3249,6 +3287,7 @@ impl<'src> Parser<'src> {
         // Save outer state
         let outer_bytecode = std::mem::take(&mut self.bytecode);
         let outer_constants = std::mem::take(&mut self.constants);
+        let outer_template_entries = std::mem::take(&mut self.template_entries);
         let outer_locals = std::mem::take(&mut self.locals);
         let outer_next_local = self.next_local;
         let outer_label_count = self.label_count;
@@ -3291,11 +3330,13 @@ impl<'src> Parser<'src> {
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
+            template_entries: std::mem::take(&mut self.template_entries),
         };
 
         // Restore outer state
         self.bytecode = outer_bytecode;
         self.constants = outer_constants;
+        self.template_entries = outer_template_entries;
         self.locals = outer_locals;
         self.next_local = outer_next_local;
         self.label_count = outer_label_count;
@@ -3316,6 +3357,7 @@ impl<'src> Parser<'src> {
     ) -> Result<usize, ParseError> {
         let outer_bytecode = std::mem::take(&mut self.bytecode);
         let outer_constants = std::mem::take(&mut self.constants);
+        let outer_template_entries = std::mem::take(&mut self.template_entries);
         let outer_locals = std::mem::take(&mut self.locals);
         let outer_next_local = self.next_local;
         let outer_label_count = self.label_count;
@@ -3381,10 +3423,12 @@ impl<'src> Parser<'src> {
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
+            template_entries: std::mem::take(&mut self.template_entries),
         };
 
         self.bytecode = outer_bytecode;
         self.constants = outer_constants;
+        self.template_entries = outer_template_entries;
         self.locals = outer_locals;
         self.next_local = outer_next_local;
         self.label_count = outer_label_count;
@@ -3402,6 +3446,7 @@ impl<'src> Parser<'src> {
     fn synthesize_static_init(&mut self, elements: &[&ClassElement]) -> Result<usize, ParseError> {
         let outer_bytecode = std::mem::take(&mut self.bytecode);
         let outer_constants = std::mem::take(&mut self.constants);
+        let outer_template_entries = std::mem::take(&mut self.template_entries);
         let outer_locals = std::mem::take(&mut self.locals);
         let outer_next_local = self.next_local;
         let outer_label_count = self.label_count;
@@ -3475,10 +3520,12 @@ impl<'src> Parser<'src> {
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
+            template_entries: std::mem::take(&mut self.template_entries),
         };
 
         self.bytecode = outer_bytecode;
         self.constants = outer_constants;
+        self.template_entries = outer_template_entries;
         self.locals = outer_locals;
         self.next_local = outer_next_local;
         self.label_count = outer_label_count;
@@ -4164,6 +4211,226 @@ impl<'src> Parser<'src> {
         }
     }
 
+    // -- Template literal parsing --
+
+    /// Parse an untagged template literal with expressions:
+    /// `` `head${expr}middle${expr}tail` ``
+    ///
+    /// Lowers to a chain of string concatenation: `"head" + String(expr) + "middle" + ...`
+    ///
+    /// The current token must be `TemplateHead`.
+    fn parse_untagged_template(&mut self) -> Result<(), ParseError> {
+        // Extract the head cooked string.
+        // Invalid escapes in untagged templates are syntax errors.
+        let head_cooked = if let Token::TemplateHead { cooked, .. } = &self.current {
+            match cooked {
+                Some(c) => c.clone(),
+                None => {
+                    return Err(self.error("invalid escape sequence in template literal"));
+                }
+            }
+        } else {
+            return Err(self.error("expected template head"));
+        };
+        self.advance()?; // consume TemplateHead; now lexer is inside the expression
+
+        // In untagged templates, invalid escapes are a syntax error
+        // (the ES2018 tagged template literal revision only applies to tagged templates)
+
+        // Emit the head string
+        let head_idx = self.add_string_constant(&head_cooked);
+        self.emit_op(Op::LoadConst);
+        self.emit_u32(head_idx);
+
+        // Parse the first expression
+        self.parse_expression()?;
+
+        // Convert expression result to string via Add with the head
+        // The Add op with a string LHS does ToString on the RHS
+        self.emit_op(Op::Add);
+
+        // Now we expect either TemplateMiddle or TemplateTail
+        // The `}` has been consumed by parse_expression stopping at it.
+        // We need to tell the lexer to resume template scanning.
+        self.resume_template_and_continue()?;
+
+        Ok(())
+    }
+
+    /// After parsing an expression inside a template, resume the template lexer
+    /// and handle middle/tail parts.
+    fn resume_template_and_continue(&mut self) -> Result<(), ParseError> {
+        // The parser should be at `}` (closing the template expression).
+        // We tell the lexer to resume scanning the template from current position.
+        if !self.check(&Token::RBrace) {
+            return Err(self.error("expected '}' in template literal"));
+        }
+
+        // Resume template scanning: the lexer reads from the position after `}`
+        // to produce the next template part.
+        let template_tok = self.lexer.scan_template_continuation()?;
+        self.current = template_tok;
+        self.had_newline = self.lexer.had_newline();
+
+        match &self.current {
+            Token::TemplateTail { cooked, .. } => {
+                // Final part - emit the tail string and concatenate
+                let tail_str = match cooked {
+                    Some(c) => c.clone(),
+                    None => {
+                        return Err(self.error("invalid escape sequence in template literal"));
+                    }
+                };
+                self.advance()?;
+                if !tail_str.is_empty() {
+                    let tail_idx = self.add_string_constant(&tail_str);
+                    self.emit_op(Op::LoadConst);
+                    self.emit_u32(tail_idx);
+                    self.emit_op(Op::Add);
+                }
+                Ok(())
+            }
+            Token::TemplateMiddle { cooked, .. } => {
+                // Middle part - emit string, parse next expression, concatenate
+                let mid_str = match cooked {
+                    Some(c) => c.clone(),
+                    None => {
+                        return Err(self.error("invalid escape sequence in template literal"));
+                    }
+                };
+                self.advance()?; // consume TemplateMiddle
+
+                if !mid_str.is_empty() {
+                    let mid_idx = self.add_string_constant(&mid_str);
+                    self.emit_op(Op::LoadConst);
+                    self.emit_u32(mid_idx);
+                    self.emit_op(Op::Add);
+                }
+
+                // Parse next expression
+                self.parse_expression()?;
+                self.emit_op(Op::Add);
+
+                // Recurse for more parts
+                self.resume_template_and_continue()
+            }
+            _ => Err(self.error("expected template middle or tail")),
+        }
+    }
+
+    /// Parse a tagged template literal.
+    ///
+    /// The function/expression is already on the stack. We emit:
+    /// 1. `TemplateObject` (first arg — the frozen strings array)
+    /// 2. Each expression argument
+    /// 3. `Call` with `1 + expr_count` arguments
+    ///
+    /// For templates with expressions, we record the bytecode position
+    /// before expressions, emit them, then splice the `TemplateObject`
+    /// instruction in front so the stack order is correct.
+    fn parse_tagged_template(&mut self) -> Result<(), ParseError> {
+        let mut cooked_strings: Vec<Option<String>> = Vec::new();
+        let mut raw_strings: Vec<String> = Vec::new();
+        let mut expr_count: u16 = 0;
+
+        match &self.current {
+            Token::TemplateNoSub { .. } => {
+                if let Token::TemplateNoSub { cooked, raw } =
+                    std::mem::replace(&mut self.current, Token::Eof)
+                {
+                    cooked_strings.push(cooked);
+                    raw_strings.push(raw);
+                    self.advance()?;
+                }
+            }
+            Token::TemplateHead { .. } => {
+                if let Token::TemplateHead { cooked, raw } =
+                    std::mem::replace(&mut self.current, Token::Eof)
+                {
+                    cooked_strings.push(cooked);
+                    raw_strings.push(raw);
+                    self.advance()?;
+                }
+
+                // Record bytecode position — we will splice TemplateObject here
+                let splice_pos = self.bytecode.len();
+
+                loop {
+                    self.parse_expression()?;
+                    expr_count += 1;
+
+                    if !self.check(&Token::RBrace) {
+                        return Err(self.error("expected '}' in template literal"));
+                    }
+                    let template_tok = self.lexer.scan_template_continuation()?;
+                    self.current = template_tok;
+                    self.had_newline = self.lexer.had_newline();
+
+                    match std::mem::replace(&mut self.current, Token::Eof) {
+                        Token::TemplateTail { cooked, raw } => {
+                            cooked_strings.push(cooked);
+                            raw_strings.push(raw);
+                            self.advance()?;
+                            break;
+                        }
+                        Token::TemplateMiddle { cooked, raw } => {
+                            cooked_strings.push(cooked);
+                            raw_strings.push(raw);
+                            self.advance()?;
+                        }
+                        _ => return Err(self.error("expected template middle or tail")),
+                    }
+                }
+
+                let template_idx = self.template_entries.len();
+                self.template_entries.push(TemplateEntry {
+                    cooked: cooked_strings,
+                    raw: raw_strings,
+                });
+
+                // Build TemplateObject instruction to splice before expressions.
+                // The instruction is 5 bytes (1 opcode + 4-byte u32 index).
+                let mut tmpl_bytes: Vec<u8> = Vec::with_capacity(5);
+                tmpl_bytes.push(Op::TemplateObject as u8);
+                #[allow(clippy::cast_possible_truncation)]
+                tmpl_bytes.extend_from_slice(&(template_idx as u32).to_le_bytes());
+                let insert_len = tmpl_bytes.len();
+                self.bytecode.splice(splice_pos..splice_pos, tmpl_bytes);
+
+                // Adjust label offsets that reference positions at or after the
+                // splice point, since we just shifted bytecode by `insert_len`.
+                for entry in &mut self.label_offsets {
+                    if entry.1 >= splice_pos {
+                        entry.1 += insert_len;
+                    }
+                }
+
+                self.emit_op(Op::Call);
+                self.emit_u16(expr_count + 1);
+
+                return Ok(());
+            }
+            _ => return Err(self.error("expected template literal")),
+        }
+
+        // No-substitution tagged template
+        let template_idx = self.template_entries.len();
+        self.template_entries.push(TemplateEntry {
+            cooked: cooked_strings,
+            raw: raw_strings,
+        });
+
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.emit_op(Op::TemplateObject);
+            self.emit_u32(template_idx as u32);
+            self.emit_op(Op::Call);
+            self.emit_u16(1);
+        }
+
+        Ok(())
+    }
+
     fn parse_postfix_expr(&mut self) -> Result<(), ParseError> {
         let bc_start = self.bytecode.len();
         self.parse_call_expr()?;
@@ -4248,6 +4515,10 @@ impl<'src> Parser<'src> {
                         self.emit_op(Op::GetProp);
                         self.emit_u32(atom_idx);
                     }
+                }
+                // Tagged template: expr`...` or expr`...${...}...`
+                Token::TemplateNoSub { .. } | Token::TemplateHead { .. } => {
+                    self.parse_tagged_template()?;
                 }
                 _ => break,
             }
@@ -4364,21 +4635,27 @@ impl<'src> Parser<'src> {
                 self.emit_u32(idx);
                 Ok(())
             }
-            Token::Template { .. } => {
-                // Emit as a string constant for simple templates
-                if let Token::Template { parts, has_expr } = &self.current
-                    && !has_expr
-                {
-                    let s = parts.first().cloned().unwrap_or_default();
+            Token::TemplateNoSub { .. } => {
+                // Simple template with no substitutions — emit as string.
+                // Invalid escapes in untagged templates are syntax errors.
+                if let Token::TemplateNoSub { cooked, .. } = &self.current {
+                    let s = match cooked {
+                        Some(c) => c.clone(),
+                        None => {
+                            return Err(self.error("invalid escape sequence in template literal"));
+                        }
+                    };
                     self.advance()?;
                     let idx = self.add_string_constant(&s);
                     self.emit_op(Op::LoadConst);
                     self.emit_u32(idx);
                     return Ok(());
                 }
-                // Templates with expressions are complex; emit parts as strings
-                self.advance()?;
-                self.emit_op(Op::LoadUndefined);
+                unreachable!()
+            }
+            Token::TemplateHead { .. } => {
+                // Untagged template with expressions: lower to string concat
+                self.parse_untagged_template()?;
                 Ok(())
             }
             Token::True => {

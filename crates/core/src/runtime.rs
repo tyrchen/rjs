@@ -90,6 +90,10 @@ pub struct JsRuntime {
     pub loaded_modules: HashMap<String, ModuleDef>,
     /// Pending microtask jobs (Promise reactions and resolve-thenable jobs).
     pub job_queue: VecDeque<Job>,
+    /// Cache for tagged template string objects. Keyed by
+    /// `(function_ptr_as_usize, template_index)` — per spec, the same call
+    /// site must return the same frozen array object across invocations.
+    pub template_object_cache: HashMap<(usize, u32), JsValue>,
 }
 
 impl JsRuntime {
@@ -113,6 +117,7 @@ impl JsRuntime {
             classes: Vec::new(),
             loaded_modules: HashMap::new(),
             job_queue: VecDeque::new(),
+            template_object_cache: HashMap::new(),
         }
     }
 
