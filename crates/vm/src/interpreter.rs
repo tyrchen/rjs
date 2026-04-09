@@ -2773,7 +2773,30 @@ fn dispatch_method(
         MethodId::MathMax => dispatch_math_max_min(args, true),
         MethodId::MathMin => dispatch_math_max_min(args, false),
         MethodId::MathPow => dispatch_math_pow(args),
-        MethodId::MathRandom => Ok(JsValue::new_float64(0.5)),
+        MethodId::MathCbrt => dispatch_math_unary(args, f64::cbrt),
+        MethodId::MathLog2 => dispatch_math_unary(args, f64::log2),
+        MethodId::MathLog10 => dispatch_math_unary(args, f64::log10),
+        MethodId::MathLog1p => dispatch_math_unary(args, f64::ln_1p),
+        MethodId::MathExp => dispatch_math_unary(args, f64::exp),
+        MethodId::MathExpm1 => dispatch_math_unary(args, f64::exp_m1),
+        MethodId::MathSin => dispatch_math_unary(args, f64::sin),
+        MethodId::MathCos => dispatch_math_unary(args, f64::cos),
+        MethodId::MathTan => dispatch_math_unary(args, f64::tan),
+        MethodId::MathAsin => dispatch_math_unary(args, f64::asin),
+        MethodId::MathAcos => dispatch_math_unary(args, f64::acos),
+        MethodId::MathAtan => dispatch_math_unary(args, f64::atan),
+        MethodId::MathAtan2 => dispatch_math_binary(args, f64::atan2),
+        MethodId::MathSinh => dispatch_math_unary(args, f64::sinh),
+        MethodId::MathCosh => dispatch_math_unary(args, f64::cosh),
+        MethodId::MathTanh => dispatch_math_unary(args, f64::tanh),
+        MethodId::MathAsinh => dispatch_math_unary(args, f64::asinh),
+        MethodId::MathAcosh => dispatch_math_unary(args, f64::acosh),
+        MethodId::MathAtanh => dispatch_math_unary(args, f64::atanh),
+        MethodId::MathHypot => dispatch_math_hypot(args),
+        MethodId::MathClz32 => dispatch_math_clz32(args),
+        MethodId::MathImul => dispatch_math_imul(args),
+        MethodId::MathFround => dispatch_math_fround(args),
+        MethodId::MathRandom => dispatch_math_random(),
         MethodId::NumberIsNaN => dispatch_number_is_nan(args),
         MethodId::NumberIsFinite => dispatch_number_is_finite(args),
         MethodId::NumberIsInteger => dispatch_number_is_integer(args),
@@ -3678,6 +3701,86 @@ fn dispatch_math_pow(args: &[JsValue]) -> Result<JsValue, JsError> {
     let base = args.first().copied().map_or(f64::NAN, value_to_number);
     let exp = args.get(1).copied().map_or(f64::NAN, value_to_number);
     Ok(number_value(base.powf(exp)))
+}
+
+fn dispatch_math_binary(args: &[JsValue], f: fn(f64, f64) -> f64) -> Result<JsValue, JsError> {
+    let a = args.first().copied().map_or(f64::NAN, value_to_number);
+    let b = args.get(1).copied().map_or(f64::NAN, value_to_number);
+    Ok(number_value(f(a, b)))
+}
+
+fn dispatch_math_hypot(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let nums: Vec<f64> = args.iter().map(|v| value_to_number(*v)).collect();
+    if nums.is_empty() {
+        return Ok(number_value(0.0));
+    }
+    if nums.iter().any(|x| x.is_infinite()) {
+        return Ok(JsValue::new_float64(f64::INFINITY));
+    }
+    if nums.iter().any(|x| x.is_nan()) {
+        return Ok(JsValue::new_float64(f64::NAN));
+    }
+    if nums.len() == 2 {
+        return Ok(number_value(nums[0].hypot(nums[1])));
+    }
+    let max_abs = nums.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+    if max_abs == 0.0 {
+        return Ok(number_value(0.0));
+    }
+    let sum: f64 = nums.iter().map(|x| (x / max_abs).powi(2)).sum();
+    Ok(number_value(max_abs * sum.sqrt()))
+}
+
+fn dispatch_math_clz32(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let n = args.first().copied().map_or(0.0, value_to_number);
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let i = f64_to_int32(n) as u32;
+    Ok(number_value(f64::from(i.leading_zeros())))
+}
+
+fn dispatch_math_imul(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let a = args.first().copied().map_or(0.0, value_to_number);
+    let b = args.get(1).copied().map_or(0.0, value_to_number);
+    Ok(number_value(f64::from(
+        f64_to_int32(a).wrapping_mul(f64_to_int32(b)),
+    )))
+}
+
+fn dispatch_math_fround(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let n = args.first().copied().map_or(f64::NAN, value_to_number);
+    #[allow(clippy::cast_possible_truncation)]
+    let f = n as f32;
+    Ok(number_value(f64::from(f)))
+}
+
+fn dispatch_math_random() -> Result<JsValue, JsError> {
+    use std::cell::Cell;
+
+    thread_local! {
+        static STATE: Cell<u64> = const { Cell::new(0xDEAD_BEEF_CAFE_BABE) };
+    }
+
+    let r = STATE.with(|cell| {
+        let mut s = cell.get();
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        cell.set(s);
+        (s >> 11) as f64 / (1u64 << 53) as f64
+    });
+    Ok(JsValue::new_float64(r))
+}
+
+/// Convert an f64 to i32 per the ECMAScript `ToInt32` abstract operation.
+fn f64_to_int32(n: f64) -> i32 {
+    if n.is_nan() || n.is_infinite() || n == 0.0 {
+        return 0;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let int_val = n.trunc() as i64;
+    #[allow(clippy::cast_possible_truncation)]
+    let result = (int_val & 0xFFFF_FFFF) as i32;
+    result
 }
 
 // -- Number static methods --
