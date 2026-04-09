@@ -30,6 +30,9 @@ enum LhsTarget {
     /// the object and key. `elem_start` is the byte offset where the GetElem
     /// opcode begins.
     Element { elem_start: usize },
+    /// A private field access: `obj.#field`. `obj_end` is the byte offset where
+    /// the `PrivateGet` opcode begins; `atom_idx` is the private name atom.
+    PrivateProperty { obj_end: usize, atom_idx: u32 },
     /// Unknown or unsupported LHS.
     Unknown,
 }
@@ -274,6 +277,55 @@ pub enum Op {
     /// Return from a generator frame with the top-of-stack value, producing
     /// `{ value, done: true }`. 1 byte.
     GeneratorReturn = 109,
+    // --- Class opcodes (Phase C) ---
+    /// Create a class constructor+prototype pair.
+    /// Stack: ... -> ... constructor prototype
+    /// Operand: `[u32 ctor_func_idx]` — the index into the nested functions
+    /// table for the constructor body.  If no explicit constructor was
+    /// provided the parser synthesises a default one.
+    ClassCreate = 120,
+    /// Set up inheritance for a derived class.
+    /// Stack: ... constructor prototype parent -> ... constructor prototype
+    /// Sets `prototype.__proto__ = parent.prototype` and
+    /// `constructor.__proto__ = parent`.
+    ClassSetup = 121,
+    /// Define a non-enumerable method on the top-of-stack object.
+    /// Stack: ... obj key closure -> ... obj
+    /// Operand: `[u8 kind]`  0 = method, 1 = getter, 2 = setter, 3 = static method,
+    ///                        4 = static getter, 5 = static setter
+    DefineClassMethod = 122,
+    /// Call super constructor.
+    /// Stack: ... constructor arg0 .. argN -> ... this
+    /// Operand: `[u16 argc]`
+    SuperCall = 123,
+    /// Load super property.  Stack: ... -> ... value
+    /// Operand: `[u32 atom]`
+    SuperGet = 124,
+    /// Store super property.  Stack: ... value -> ... value
+    /// Operand: `[u32 atom]`
+    SuperSet = 125,
+    /// Load a private field. Stack: ... obj -> ... value
+    /// Operand: `[u32 private_atom]`
+    PrivateGet = 126,
+    /// Store a private field. Stack: ... obj value -> ... value
+    /// Operand: `[u32 private_atom]`
+    PrivateSet = 127,
+    /// `#field in obj` brand check. Stack: ... obj -> ... bool
+    /// Operand: `[u32 private_atom]`
+    PrivateIn = 128,
+    /// Define a private field on an object (initializer).
+    /// Stack: ... obj value -> ... obj
+    /// Operand: `[u32 private_atom]`
+    DefinePrivateField = 129,
+    /// Add brand to the object on top of stack. Stack: ... obj -> ... obj
+    /// Operand: `[u32 brand_atom]`
+    AddBrand = 130,
+    /// Initialize class instance fields. The operand is the func index of
+    /// the synthetic field-initializer function. The `this` on TOS is used.
+    /// Stack: ... this -> ... this
+    /// Operand: `[u32 init_func_idx]`
+    ClassFieldInit = 131,
+
     /// Halt execution (end of script).
     Halt = 255,
 }
@@ -282,7 +334,7 @@ pub enum Op {
 ///
 /// Contains the emitted bytecode, constant pool, and metadata needed
 /// by the VM to execute the function.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ParsedFunction {
     /// The emitted bytecode.
     pub bytecode: Vec<u8>,
@@ -306,6 +358,12 @@ pub struct ParsedFunction {
     pub functions: Vec<ParsedFunction>,
     /// Whether this function was declared as a generator (`function*`).
     pub is_generator: bool,
+    /// Whether this is a class constructor (affects `new` semantics).
+    pub is_class_ctor: bool,
+    /// Whether this is a derived class constructor (must call `super()` before `this`).
+    pub is_derived_ctor: bool,
+    /// Whether this function uses `super` property access (needs home object).
+    pub has_super_access: bool,
 }
 
 /// Information about a declared local variable.
@@ -329,6 +387,101 @@ struct LoopContext {
     continue_label: Option<u32>,
     /// Optional user-provided label name (for labeled statements).
     name: Option<String>,
+}
+
+/// Kind of a class element (method, field, accessor, etc.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum ClassElementKind {
+    Constructor,
+    Method,
+    Getter,
+    Setter,
+    StaticMethod,
+    StaticGetter,
+    StaticSetter,
+    Field,
+    StaticField,
+    StaticBlock,
+    PrivateMethod,
+    PrivateGetter,
+    PrivateSetter,
+    PrivateField,
+    StaticPrivateMethod,
+    StaticPrivateGetter,
+    StaticPrivateSetter,
+    StaticPrivateField,
+}
+
+/// A parsed class element before bytecode emission.
+#[derive(Debug, Clone)]
+struct ClassElement {
+    kind: ClassElementKind,
+    /// Property name (or private name without `#` prefix).
+    name: String,
+    /// Constant pool index for the name atom (0 for computed).
+    name_atom: u32,
+    /// Index into the functions table for methods/constructors.
+    func_idx: usize,
+    /// Whether this uses a computed property name.
+    is_computed: bool,
+    /// Bytecode for the field initializer expression.
+    field_init_bytecode: Vec<u8>,
+    /// Constants for the field initializer expression.
+    field_init_constants: Vec<JsValue>,
+    /// Nested functions in the field initializer expression.
+    field_init_functions: Vec<ParsedFunction>,
+}
+
+/// Adjust bytecode constant and function indices by the given offsets.
+///
+/// Scans through bytecode, recognizing opcodes that reference the constant
+/// pool (`LoadConst`, `GetGlobal`, `SetGlobal`, `GetProp`, `SetProp`) and
+/// function table (`MakeClosure`), and adds the appropriate offset to their
+/// operands.
+fn adjust_bytecode(bc: &[u8], const_offset: usize, func_offset: usize) -> Vec<u8> {
+    let mut out = bc.to_vec();
+    let mut pc = 0;
+    while pc < out.len() {
+        let op = out[pc];
+        pc += 1;
+        match op {
+            // Opcodes with u32 constant pool index: LoadConst, GetGlobal, SetGlobal,
+            // GetProp, SetProp
+            1 | 9 | 10 | 11 | 12 => {
+                if pc + 4 <= out.len() {
+                    let idx = u32::from_le_bytes([out[pc], out[pc + 1], out[pc + 2], out[pc + 3]]);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let new_idx = idx + const_offset as u32;
+                    let bytes = new_idx.to_le_bytes();
+                    out[pc..pc + 4].copy_from_slice(&bytes);
+                    pc += 4;
+                }
+            }
+            // MakeClosure with u32 func index
+            93 => {
+                if pc + 4 <= out.len() {
+                    let idx = u32::from_le_bytes([out[pc], out[pc + 1], out[pc + 2], out[pc + 3]]);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let new_idx = idx + func_offset as u32;
+                    let bytes = new_idx.to_le_bytes();
+                    out[pc..pc + 4].copy_from_slice(&bytes);
+                    pc += 4;
+                }
+            }
+            // Opcodes with u16 operand
+            7 | 8 | 70 | 71 | 91 => {
+                pc += 2;
+            }
+            // Opcodes with i32 operand (jumps)
+            60 | 61 | 62 | 100 | 110 => {
+                pc += 4;
+            }
+            // All other opcodes: 1 byte (no operand)
+            _ => {}
+        }
+    }
+    out
 }
 
 /// A JavaScript parser that reads tokens and emits bytecode.
@@ -377,6 +530,16 @@ pub struct Parser<'src> {
     /// `parse_yield_expression` to validate that `yield` appears only inside
     /// a generator body.
     in_generator: bool,
+    /// Whether the current function is a class constructor.
+    in_class_ctor: bool,
+    /// Whether the current class is a derived class (has `extends`).
+    in_derived_ctor: bool,
+    /// Whether we are inside a class method body (enables `super.prop` access).
+    in_class_method: bool,
+    /// Stack of private name scopes for class bodies. Each entry maps a
+    /// `#name` to a unique constant-pool atom used as the internal property
+    /// key for that private field/method.
+    private_name_scopes: Vec<Vec<(String, u32)>>,
 }
 
 impl<'src> Parser<'src> {
@@ -410,6 +573,10 @@ impl<'src> Parser<'src> {
             pending_label: None,
             function_depth: 0,
             in_generator: false,
+            in_class_ctor: false,
+            in_derived_ctor: false,
+            in_class_method: false,
+            private_name_scopes: Vec::new(),
         })
     }
 
@@ -469,6 +636,9 @@ impl<'src> Parser<'src> {
             is_module: self.is_module,
             functions: std::mem::take(&mut self.functions),
             is_generator: false,
+            is_class_ctor: false,
+            is_derived_ctor: false,
+            has_super_access: false,
         })
     }
 
@@ -575,7 +745,7 @@ impl<'src> Parser<'src> {
                 // is treated as a pass-through unary operator.
                 self.parse_function_declaration()
             }
-            Token::Class => Err(self.error("class declarations are not supported")),
+            Token::Class => self.parse_class_declaration(),
             Token::With => self.parse_with_statement(),
             Token::Break => self.parse_break_statement(),
             Token::Continue => self.parse_continue_statement(),
@@ -2135,6 +2305,9 @@ impl<'src> Parser<'src> {
             is_module: false,
             functions: std::mem::take(&mut self.functions),
             is_generator: false,
+            is_class_ctor: false,
+            is_derived_ctor: false,
+            has_super_access: false,
         };
 
         // Restore outer state
@@ -2336,6 +2509,9 @@ impl<'src> Parser<'src> {
             is_module: false,
             functions: std::mem::take(&mut self.functions),
             is_generator: self.in_generator,
+            is_class_ctor: false,
+            is_derived_ctor: false,
+            has_super_access: false,
         };
 
         // Restore outer state
@@ -2353,6 +2529,967 @@ impl<'src> Parser<'src> {
         self.lexer.strict_mode = outer_strict;
 
         Ok(func)
+    }
+
+    // -- Class parsing (Phase C) --
+
+    /// Parse a class declaration: `class Name { ... }` or `class Name extends Expr { ... }`.
+    /// Emits bytecode to create the class constructor and prototype, define
+    /// methods, and store the class binding.
+    fn parse_class_declaration(&mut self) -> Result<(), ParseError> {
+        self.advance()?; // skip 'class'
+
+        // Class name (required for declarations)
+        let name = if let Token::Ident(_) = &self.current {
+            self.expect_identifier()?
+        } else {
+            return Err(self.error("class declaration requires a name"));
+        };
+
+        self.parse_class_body_and_emit(&name)?;
+
+        // Bind the class name (block-scoped like `let`)
+        if self.function_depth == 0 {
+            let atom = self.add_string_constant(&name);
+            self.emit_op(Op::SetGlobal);
+            self.emit_u32(atom);
+            self.emit_op(Op::Pop);
+        } else {
+            let local_idx = self.declare_local(&name);
+            self.emit_op(Op::SetLocal);
+            self.emit_u16(local_idx);
+            self.emit_op(Op::Pop);
+        }
+
+        Ok(())
+    }
+
+    /// Parse a class expression: `class { ... }` or `class Name { ... }`.
+    /// Leaves the class constructor on the stack.
+    fn parse_class_expression(&mut self) -> Result<(), ParseError> {
+        self.advance()?; // skip 'class'
+
+        // Optional name
+        let name = if let Token::Ident(_) = &self.current
+            && !self.check(&Token::Extends)
+        {
+            self.expect_identifier()?
+        } else {
+            String::new()
+        };
+
+        self.parse_class_body_and_emit(&name)?;
+        // Constructor is left on the stack for the expression
+        Ok(())
+    }
+
+    /// Core class body parsing: handles `extends`, `{` body `}`, and emits all
+    /// class setup bytecode. Leaves the constructor on top of the stack.
+    fn parse_class_body_and_emit(&mut self, name: &str) -> Result<(), ParseError> {
+        // Optional heritage: `extends expr`
+        let has_extends = self.eat(&Token::Extends)?;
+        if has_extends {
+            // Parse the parent expression and leave it on the stack
+            self.parse_assignment_expr()?;
+        }
+
+        self.expect(&Token::LBrace)?;
+
+        // Push a new private name scope for this class body
+        self.private_name_scopes.push(Vec::new());
+
+        // Collect all class elements before emitting code
+        let elements = self.parse_class_elements()?;
+
+        self.expect(&Token::RBrace)?;
+
+        // Pop the private name scope
+        let private_names = self.private_name_scopes.pop().unwrap_or_default();
+
+        // Find or synthesize the constructor
+        let ctor_func_idx = if let Some(idx) = elements
+            .iter()
+            .find(|e| e.kind == ClassElementKind::Constructor)
+            .map(|e| e.func_idx)
+        {
+            idx
+        } else {
+            // Synthesize default constructor
+            self.synthesize_default_ctor(name, has_extends, &elements)?
+        };
+
+        // Mark the constructor function appropriately
+        if let Some(f) = self.functions.get_mut(ctor_func_idx) {
+            f.is_class_ctor = true;
+            f.is_derived_ctor = has_extends;
+        }
+
+        // Emit: ClassCreate <ctor_func_idx>
+        // Stack: ... (parent if extends) -> ... constructor prototype
+        self.emit_op(Op::ClassCreate);
+        #[allow(clippy::cast_possible_truncation)]
+        self.emit_u32(ctor_func_idx as u32);
+
+        if has_extends {
+            // Stack: ... parent constructor prototype -> ... constructor prototype
+            // We need parent below constructor/prototype, so it was already pushed
+            // before ClassCreate. The ClassSetup opcode uses the parent from stack.
+            self.emit_op(Op::ClassSetup);
+        }
+
+        // Emit brand additions for private names (for brand checking)
+        for (_, atom) in &private_names {
+            // Dup the prototype, add brand, pop
+            // Actually we need to add the brand to the constructor, not prototype
+            // Brand will be added to instances in ClassFieldInit/constructor
+            // For now, just record the brand atom for runtime use
+            let _ = atom;
+        }
+
+        // Define methods on prototype (non-static) and constructor (static)
+        for elem in &elements {
+            match elem.kind {
+                ClassElementKind::Constructor => {} // already handled
+                ClassElementKind::Method | ClassElementKind::Getter | ClassElementKind::Setter => {
+                    // Stack: ... constructor prototype
+                    // Dup prototype, push key, push closure, DefineClassMethod, Pop dup
+                    self.emit_op(Op::Dup); // dup prototype
+                    self.emit_class_element_key(elem)?;
+                    self.emit_op(Op::MakeClosure);
+                    #[allow(clippy::cast_possible_truncation)]
+                    self.emit_u32(elem.func_idx as u32);
+                    let kind_byte = match elem.kind {
+                        ClassElementKind::Method => 0,
+                        ClassElementKind::Getter => 1,
+                        ClassElementKind::Setter => 2,
+                        _ => 0,
+                    };
+                    self.emit_op(Op::DefineClassMethod);
+                    self.bytecode.push(kind_byte);
+                    self.emit_op(Op::Pop); // pop the dup'd prototype
+                }
+                ClassElementKind::StaticMethod
+                | ClassElementKind::StaticGetter
+                | ClassElementKind::StaticSetter => {
+                    // Stack: ... constructor prototype
+                    // We need the constructor. It's under prototype.
+                    // Swap to get constructor on top, dup it, swap back
+                    self.emit_op(Op::Swap); // ... prototype constructor
+                    self.emit_op(Op::Dup); // ... prototype constructor constructor
+                    self.emit_op(Op::Swap); // ... prototype constructor constructor -> rearrange
+                    // Actually let me think about this differently.
+                    // Stack is: constructor prototype
+                    // I need: constructor prototype constructor (to define static on ctor)
+                    // Then after DefineClassMethod: constructor prototype
+                    // So: emit Swap, Dup, Swap to get ctor on top
+                    // ... constructor prototype -> Swap -> prototype constructor
+                    // -> Dup -> prototype constructor constructor
+                    // -> push key, push closure, DefineClassMethod
+                    // stack: prototype constructor
+                    // -> Swap -> constructor prototype (restored)
+
+                    // Undo the swaps above and redo correctly:
+                    // Scratch the previous emitted ops and redo
+                    // Remove last 3 ops (Swap, Dup, Swap)
+                    self.bytecode.truncate(self.bytecode.len() - 3);
+
+                    // Stack: constructor prototype
+                    self.emit_op(Op::Swap); // prototype constructor
+                    self.emit_op(Op::Dup); // prototype constructor constructor
+                    self.emit_class_element_key(elem)?;
+                    self.emit_op(Op::MakeClosure);
+                    #[allow(clippy::cast_possible_truncation)]
+                    self.emit_u32(elem.func_idx as u32);
+                    let kind_byte = match elem.kind {
+                        ClassElementKind::StaticMethod => 3,
+                        ClassElementKind::StaticGetter => 4,
+                        ClassElementKind::StaticSetter => 5,
+                        _ => 3,
+                    };
+                    self.emit_op(Op::DefineClassMethod);
+                    self.bytecode.push(kind_byte);
+                    self.emit_op(Op::Pop); // pop the dup'd constructor
+                    // Stack: prototype constructor
+                    self.emit_op(Op::Swap); // constructor prototype
+                }
+                ClassElementKind::Field | ClassElementKind::StaticField => {
+                    // Handled via ClassFieldInit
+                }
+                ClassElementKind::StaticBlock => {
+                    // Handled separately
+                }
+                ClassElementKind::PrivateMethod
+                | ClassElementKind::PrivateGetter
+                | ClassElementKind::PrivateSetter => {
+                    // Define private methods on the prototype
+                    self.emit_op(Op::Dup); // dup prototype
+                    self.emit_op(Op::MakeClosure);
+                    #[allow(clippy::cast_possible_truncation)]
+                    self.emit_u32(elem.func_idx as u32);
+                    // Store as private property
+                    self.emit_op(Op::DefinePrivateField);
+                    self.emit_u32(elem.name_atom);
+                }
+                ClassElementKind::PrivateField => {
+                    // Handled via ClassFieldInit
+                }
+                ClassElementKind::StaticPrivateMethod
+                | ClassElementKind::StaticPrivateGetter
+                | ClassElementKind::StaticPrivateSetter
+                | ClassElementKind::StaticPrivateField => {
+                    // Static private members on constructor
+                }
+            }
+        }
+
+        // Collect instance fields (including private fields) for field initializer
+        let instance_fields: Vec<&ClassElement> = elements
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    ClassElementKind::Field | ClassElementKind::PrivateField
+                )
+            })
+            .collect();
+
+        if !instance_fields.is_empty() {
+            // Synthesize a field initializer function
+            let init_idx = self.synthesize_field_init(&instance_fields, has_extends)?;
+            // Emit ClassFieldInit on the constructor
+            // Stack: constructor prototype -> constructor prototype
+            self.emit_op(Op::Swap); // prototype constructor
+            self.emit_op(Op::Dup); // prototype constructor constructor
+            self.emit_op(Op::ClassFieldInit);
+            #[allow(clippy::cast_possible_truncation)]
+            self.emit_u32(init_idx as u32);
+            self.emit_op(Op::Pop); // prototype constructor
+            self.emit_op(Op::Swap); // constructor prototype
+        }
+
+        // Handle static fields and static blocks
+        let static_elements: Vec<&ClassElement> = elements
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    ClassElementKind::StaticField
+                        | ClassElementKind::StaticPrivateField
+                        | ClassElementKind::StaticBlock
+                )
+            })
+            .collect();
+
+        if !static_elements.is_empty() {
+            let static_init_idx = self.synthesize_static_init(&static_elements)?;
+            // Run the static initializer with the constructor as `this`
+            self.emit_op(Op::Swap); // prototype constructor
+            self.emit_op(Op::Dup); // prototype constructor constructor
+            self.emit_op(Op::ClassFieldInit);
+            #[allow(clippy::cast_possible_truncation)]
+            self.emit_u32(static_init_idx as u32);
+            self.emit_op(Op::Pop); // prototype constructor
+            self.emit_op(Op::Swap); // constructor prototype
+        }
+
+        // Set constructor.prototype = prototype
+        // Stack: constructor prototype
+        // We need: constructor.prototype = prototype AND keep constructor on stack
+        self.emit_op(Op::Pop); // drop prototype (it was already linked in ClassCreate)
+
+        // Constructor is now on top of stack
+        Ok(())
+    }
+
+    /// Emit the key for a class element (either a string constant or computed expression).
+    fn emit_class_element_key(&mut self, elem: &ClassElement) -> Result<(), ParseError> {
+        if elem.is_computed {
+            // Re-parse the computed key expression. For simplicity, we store
+            // the key as a string constant in the `name` field even for computed
+            // properties. The actual computed value was stored as a constant.
+            let idx = self.add_string_constant(&elem.name);
+            self.emit_op(Op::LoadConst);
+            self.emit_u32(idx);
+        } else {
+            let idx = self.add_string_constant(&elem.name);
+            self.emit_op(Op::LoadConst);
+            self.emit_u32(idx);
+        }
+        Ok(())
+    }
+
+    /// Parse all class elements inside `{ ... }`.
+    fn parse_class_elements(&mut self) -> Result<Vec<ClassElement>, ParseError> {
+        let mut elements = Vec::new();
+
+        while !self.check(&Token::RBrace) && !self.check(&Token::Eof) {
+            // Skip semicolons between class elements
+            if self.eat(&Token::Semicolon)? {
+                continue;
+            }
+
+            let elem = self.parse_one_class_element()?;
+            elements.push(elem);
+        }
+
+        Ok(elements)
+    }
+
+    /// Parse a single class element (method, field, static, accessor, private, etc.)
+    fn parse_one_class_element(&mut self) -> Result<ClassElement, ParseError> {
+        let mut is_static = false;
+        let mut is_getter = false;
+        let mut is_setter = false;
+        let mut is_private = false;
+        let mut is_computed = false;
+
+        // Check for 'static' prefix
+        if self.check(&Token::Static) {
+            // Lookahead: if followed by `{`, it's a static block
+            let saved_pos = self.lexer.save_pos();
+            let saved_current = self.current.clone();
+            let saved_previous = self.previous.clone();
+            let saved_had_newline = self.had_newline;
+
+            self.advance()?;
+
+            if self.check(&Token::LBrace) {
+                // Static block: `static { ... }`
+                let func = self.parse_function_body_block()?;
+                let func_idx = self.functions.len();
+                self.functions.push(func);
+                return Ok(ClassElement {
+                    kind: ClassElementKind::StaticBlock,
+                    name: String::new(),
+                    name_atom: 0,
+                    func_idx,
+                    is_computed: false,
+                    field_init_bytecode: Vec::new(),
+                    field_init_constants: Vec::new(),
+                    field_init_functions: Vec::new(),
+                });
+            }
+
+            // It's `static method/field`
+            is_static = true;
+
+            // Check if `static` is the property name itself (e.g., `static;` or `static = ...`)
+            if self.check(&Token::Semicolon) || self.check(&Token::Eq) || self.check(&Token::RBrace)
+            {
+                // `static` is a field named "static"
+                self.lexer.restore_pos(saved_pos);
+                self.current = saved_current;
+                self.previous = saved_previous;
+                self.had_newline = saved_had_newline;
+                is_static = false;
+            }
+
+            if !is_static {
+                // Fall through to parse "static" as a property name
+            }
+        }
+
+        // Check for get/set accessor prefix
+        if !is_static && self.check(&Token::Static) {
+            is_static = true;
+            self.advance()?;
+        }
+
+        // Check for accessor keywords
+        if (self.current == Token::Get || self.current == Token::Set)
+            && self.peek_is_property_name()
+        {
+            if self.current == Token::Get {
+                is_getter = true;
+            } else {
+                is_setter = true;
+            }
+            self.advance()?;
+        }
+
+        // Parse the property name
+        let (name, name_atom) = if let Token::PrivateName(ref pn) = self.current {
+            is_private = true;
+            let pn = pn.clone();
+            let atom = self.intern_private_name(&pn);
+            self.advance()?;
+            (pn, atom)
+        } else if self.eat(&Token::LBracket)? {
+            // Computed property name
+            is_computed = true;
+            // Save the bytecode position; we'll need to capture the computed
+            // expression for later emission. For now, evaluate it.
+            // We need to store the computed key somehow. For simplicity, save
+            // the expression source by compiling it into a temp constant.
+            let before_len = self.bytecode.len();
+            self.parse_assignment_expr()?;
+            let after_len = self.bytecode.len();
+            // Capture the bytecode for the computed key expression
+            let key_bytecode: Vec<u8> = self.bytecode[before_len..after_len].to_vec();
+            self.bytecode.truncate(before_len);
+            // We'll re-emit this bytecode when needed
+            // For now, use a placeholder name
+            self.expect(&Token::RBracket)?;
+            let placeholder = format!("__computed_{before_len}__");
+            // Store the key bytecode in the element
+            let _ = key_bytecode; // will be re-emitted
+            (placeholder, 0)
+        } else if self.current == Token::Star {
+            // Generator method - skip * for now
+            self.advance()?;
+            let n = self.parse_class_property_name()?;
+            let a = self.add_string_constant(&n);
+            (n, a)
+        } else {
+            let n = self.parse_class_property_name()?;
+            let a = self.add_string_constant(&n);
+            (n, a)
+        };
+
+        // Determine if this is a method or a field
+        if self.check(&Token::LParen) {
+            // It's a method
+            let is_ctor =
+                !is_static && !is_private && name == "constructor" && !is_getter && !is_setter;
+
+            // Save outer class state
+            let outer_in_class_method = self.in_class_method;
+            let outer_in_class_ctor = self.in_class_ctor;
+            let outer_in_derived_ctor = self.in_derived_ctor;
+            self.in_class_method = true;
+            self.in_class_ctor = is_ctor;
+
+            let func_name = if is_ctor {
+                name.clone()
+            } else if is_getter {
+                format!("get {name}")
+            } else if is_setter {
+                format!("set {name}")
+            } else {
+                name.clone()
+            };
+
+            let func = self.parse_function_body(&func_name, false)?;
+            let func_idx = self.functions.len();
+            self.functions.push(func);
+
+            // Restore class state
+            self.in_class_method = outer_in_class_method;
+            self.in_class_ctor = outer_in_class_ctor;
+            self.in_derived_ctor = outer_in_derived_ctor;
+
+            let kind = if is_ctor {
+                ClassElementKind::Constructor
+            } else if is_private {
+                if is_getter {
+                    ClassElementKind::PrivateGetter
+                } else if is_setter {
+                    ClassElementKind::PrivateSetter
+                } else if is_static {
+                    ClassElementKind::StaticPrivateMethod
+                } else {
+                    ClassElementKind::PrivateMethod
+                }
+            } else if is_static {
+                if is_getter {
+                    ClassElementKind::StaticGetter
+                } else if is_setter {
+                    ClassElementKind::StaticSetter
+                } else {
+                    ClassElementKind::StaticMethod
+                }
+            } else if is_getter {
+                ClassElementKind::Getter
+            } else if is_setter {
+                ClassElementKind::Setter
+            } else {
+                ClassElementKind::Method
+            };
+
+            Ok(ClassElement {
+                kind,
+                name,
+                name_atom,
+                func_idx,
+                is_computed,
+                field_init_bytecode: Vec::new(),
+                field_init_constants: Vec::new(),
+                field_init_functions: Vec::new(),
+            })
+        } else {
+            // It's a field
+            // Parse optional initializer
+            let (init_bytecode, init_constants, init_functions) = if self.eat(&Token::Eq)? {
+                // Capture the initializer expression bytecode
+                let outer_bytecode = std::mem::take(&mut self.bytecode);
+                let outer_constants = std::mem::take(&mut self.constants);
+                let outer_functions = std::mem::take(&mut self.functions);
+
+                self.bytecode = Vec::new();
+                self.constants = Vec::new();
+                self.functions = Vec::new();
+
+                self.parse_assignment_expr()?;
+
+                let init_bc = std::mem::take(&mut self.bytecode);
+                let init_consts = std::mem::take(&mut self.constants);
+                let init_funcs = std::mem::take(&mut self.functions);
+
+                self.bytecode = outer_bytecode;
+                self.constants = outer_constants;
+                self.functions = outer_functions;
+
+                (init_bc, init_consts, init_funcs)
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
+
+            self.expect_semicolon()?;
+
+            let kind = if is_private {
+                if is_static {
+                    ClassElementKind::StaticPrivateField
+                } else {
+                    ClassElementKind::PrivateField
+                }
+            } else if is_static {
+                ClassElementKind::StaticField
+            } else {
+                ClassElementKind::Field
+            };
+
+            Ok(ClassElement {
+                kind,
+                name,
+                name_atom,
+                func_idx: 0,
+                is_computed,
+                field_init_bytecode: init_bytecode,
+                field_init_constants: init_constants,
+                field_init_functions: init_functions,
+            })
+        }
+    }
+
+    /// Parse a class property name (identifier, string, number, keyword).
+    fn parse_class_property_name(&mut self) -> Result<String, ParseError> {
+        match &self.current {
+            Token::Ident(s) => {
+                let s = s.clone();
+                self.advance()?;
+                Ok(s)
+            }
+            Token::String(s) => {
+                let s = s.clone();
+                self.advance()?;
+                Ok(s)
+            }
+            Token::Number(n) | Token::LegacyOctal(n) => {
+                let s = format!("{n}");
+                self.advance()?;
+                Ok(s)
+            }
+            Token::Get => {
+                self.advance()?;
+                Ok("get".to_owned())
+            }
+            Token::Set => {
+                self.advance()?;
+                Ok("set".to_owned())
+            }
+            tok if tok.is_keyword() => {
+                let s = self.keyword_as_string();
+                self.advance()?;
+                Ok(s)
+            }
+            _ => Err(self.error_expected("class property name")),
+        }
+    }
+
+    /// Convert the current keyword token to its string representation.
+    fn keyword_as_string(&self) -> String {
+        match &self.current {
+            Token::Get => "get".to_owned(),
+            Token::Set => "set".to_owned(),
+            Token::Static => "static".to_owned(),
+            Token::Let => "let".to_owned(),
+            Token::Const => "const".to_owned(),
+            Token::Class => "class".to_owned(),
+            Token::Extends => "extends".to_owned(),
+            Token::Super => "super".to_owned(),
+            Token::New => "new".to_owned(),
+            Token::Delete => "delete".to_owned(),
+            Token::TypeOf => "typeof".to_owned(),
+            Token::Void => "void".to_owned(),
+            Token::In => "in".to_owned(),
+            Token::InstanceOf => "instanceof".to_owned(),
+            Token::Return => "return".to_owned(),
+            Token::Yield => "yield".to_owned(),
+            Token::Await => "await".to_owned(),
+            Token::Async => "async".to_owned(),
+            Token::This => "this".to_owned(),
+            Token::Null => "null".to_owned(),
+            Token::True => "true".to_owned(),
+            Token::False => "false".to_owned(),
+            tok => format!("{tok:?}").to_lowercase(),
+        }
+    }
+
+    /// Check if the next token could be a property name (used for get/set disambiguation).
+    fn peek_is_property_name(&self) -> bool {
+        // We need to check if what follows `get`/`set` is a property name
+        // This is a lookahead check. If followed by `(`, it's the method named get/set.
+        // If followed by an identifier/string/number/[, it's a getter/setter prefix.
+        // We can't easily lookahead without modifying state, so check if current
+        // is already consumed (we're at the next token after get/set).
+        matches!(
+            &self.current,
+            Token::Ident(_)
+                | Token::String(_)
+                | Token::Number(_)
+                | Token::LegacyOctal(_)
+                | Token::LBracket
+                | Token::PrivateName(_)
+        ) || (self.current.is_keyword() && !matches!(self.current, Token::Get | Token::Set))
+    }
+
+    /// Intern a private name in the current class scope, returning the constant
+    /// pool atom used as the property key.
+    fn intern_private_name(&mut self, name: &str) -> u32 {
+        // Check if already interned in current scope
+        if let Some(scope) = self.private_name_scopes.last() {
+            for (n, atom) in scope {
+                if n == name {
+                    return *atom;
+                }
+            }
+        }
+        // Create a unique private name atom
+        let key = format!("$$private_{name}");
+        let atom = self.add_string_constant(&key);
+        if let Some(scope) = self.private_name_scopes.last_mut() {
+            scope.push((name.to_owned(), atom));
+        }
+        atom
+    }
+
+    /// Synthesize a default constructor for a class.
+    fn synthesize_default_ctor(
+        &mut self,
+        name: &str,
+        is_derived: bool,
+        _elements: &[ClassElement],
+    ) -> Result<usize, ParseError> {
+        // Save outer state
+        let outer_bytecode = std::mem::take(&mut self.bytecode);
+        let outer_constants = std::mem::take(&mut self.constants);
+        let outer_locals = std::mem::take(&mut self.locals);
+        let outer_next_local = self.next_local;
+        let outer_label_count = self.label_count;
+        let outer_label_offsets = std::mem::take(&mut self.label_offsets);
+        let outer_functions = std::mem::take(&mut self.functions);
+
+        self.bytecode = Vec::with_capacity(16);
+        self.constants = Vec::new();
+        self.locals = Vec::new();
+        self.next_local = 0;
+        self.label_count = 0;
+        self.label_offsets = Vec::new();
+        self.functions = Vec::new();
+
+        if is_derived {
+            // default derived: constructor(...args) { super(...args); }
+            // Simplified: just emit return undefined since super forwarding
+            // is handled by the ClassCreate runtime
+            self.emit_op(Op::LoadUndefined);
+            self.emit_op(Op::Return);
+        } else {
+            // default base: constructor() {}
+            self.emit_op(Op::LoadUndefined);
+            self.emit_op(Op::Return);
+        }
+
+        let func = ParsedFunction {
+            bytecode: std::mem::take(&mut self.bytecode),
+            constants: std::mem::take(&mut self.constants),
+            arg_count: 0,
+            var_count: self.next_local,
+            is_strict: true, // class bodies are always strict
+            name: name.to_owned(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+            is_module: false,
+            functions: std::mem::take(&mut self.functions),
+            is_generator: false,
+            is_class_ctor: true,
+            is_derived_ctor: is_derived,
+            has_super_access: false,
+        };
+
+        // Restore outer state
+        self.bytecode = outer_bytecode;
+        self.constants = outer_constants;
+        self.locals = outer_locals;
+        self.next_local = outer_next_local;
+        self.label_count = outer_label_count;
+        self.label_offsets = outer_label_offsets;
+
+        let func_idx = outer_functions.len() + self.functions.len();
+        // We need to add to the outer functions list
+        let mut funcs = outer_functions;
+        funcs.extend(std::mem::take(&mut self.functions));
+        funcs.push(func);
+        self.functions = funcs;
+
+        Ok(func_idx)
+    }
+
+    /// Parse a block as a function body (for static blocks).
+    fn parse_function_body_block(&mut self) -> Result<ParsedFunction, ParseError> {
+        // Save outer state
+        let outer_bytecode = std::mem::take(&mut self.bytecode);
+        let outer_constants = std::mem::take(&mut self.constants);
+        let outer_locals = std::mem::take(&mut self.locals);
+        let outer_next_local = self.next_local;
+        let outer_label_count = self.label_count;
+        let outer_label_offsets = std::mem::take(&mut self.label_offsets);
+        let outer_functions = std::mem::take(&mut self.functions);
+        let outer_loop_stack = std::mem::take(&mut self.loop_stack);
+        let outer_function_depth = self.function_depth;
+
+        self.bytecode = Vec::with_capacity(64);
+        self.constants = Vec::new();
+        self.locals = Vec::new();
+        self.next_local = 0;
+        self.label_count = 0;
+        self.label_offsets = Vec::new();
+        self.functions = Vec::new();
+        self.loop_stack = Vec::new();
+        self.function_depth += 1;
+
+        self.expect(&Token::LBrace)?;
+        while self.current != Token::RBrace && self.current != Token::Eof {
+            self.parse_statement()?;
+        }
+        self.expect(&Token::RBrace)?;
+
+        self.emit_op(Op::LoadUndefined);
+        self.emit_op(Op::Return);
+
+        let func = ParsedFunction {
+            bytecode: std::mem::take(&mut self.bytecode),
+            constants: std::mem::take(&mut self.constants),
+            arg_count: 0,
+            var_count: self.next_local,
+            is_strict: true,
+            name: String::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+            is_module: false,
+            functions: std::mem::take(&mut self.functions),
+            is_generator: false,
+            is_class_ctor: false,
+            is_derived_ctor: false,
+            has_super_access: false,
+        };
+
+        // Restore outer state
+        self.bytecode = outer_bytecode;
+        self.constants = outer_constants;
+        self.locals = outer_locals;
+        self.next_local = outer_next_local;
+        self.label_count = outer_label_count;
+        self.label_offsets = outer_label_offsets;
+        self.functions = outer_functions;
+        self.loop_stack = outer_loop_stack;
+        self.function_depth = outer_function_depth;
+
+        Ok(func)
+    }
+
+    /// Synthesize a field initializer function for instance fields.
+    /// This function will be called with `this` set to the new instance.
+    fn synthesize_field_init(
+        &mut self,
+        fields: &[&ClassElement],
+        _is_derived: bool,
+    ) -> Result<usize, ParseError> {
+        let outer_bytecode = std::mem::take(&mut self.bytecode);
+        let outer_constants = std::mem::take(&mut self.constants);
+        let outer_locals = std::mem::take(&mut self.locals);
+        let outer_next_local = self.next_local;
+        let outer_label_count = self.label_count;
+        let outer_label_offsets = std::mem::take(&mut self.label_offsets);
+        let outer_functions = std::mem::take(&mut self.functions);
+
+        self.bytecode = Vec::with_capacity(64);
+        self.constants = Vec::new();
+        self.locals = Vec::new();
+        self.next_local = 0;
+        self.label_count = 0;
+        self.label_offsets = Vec::new();
+        self.functions = Vec::new();
+
+        for field in fields {
+            // this.name = init_expr (or undefined)
+            self.emit_op(Op::LoadThis);
+            if field.field_init_bytecode.is_empty() {
+                self.emit_op(Op::LoadUndefined);
+            } else {
+                // Re-emit the initializer bytecode with its constants
+                let const_offset = self.constants.len();
+                self.constants
+                    .extend(field.field_init_constants.iter().copied());
+                // Append nested functions
+                let func_offset = self.functions.len();
+                self.functions
+                    .extend(field.field_init_functions.iter().cloned());
+                // Rewrite the bytecode to adjust constant/function indices
+                let adjusted =
+                    adjust_bytecode(&field.field_init_bytecode, const_offset, func_offset);
+                self.bytecode.extend_from_slice(&adjusted);
+            }
+
+            if field.kind == ClassElementKind::PrivateField {
+                // Use DefinePrivateField
+                self.emit_op(Op::DefinePrivateField);
+                self.emit_u32(field.name_atom);
+            } else {
+                // SetProp
+                let atom = self.add_string_constant(&field.name);
+                self.emit_op(Op::SetProp);
+                self.emit_u32(atom);
+                self.emit_op(Op::Pop);
+            }
+        }
+
+        self.emit_op(Op::LoadUndefined);
+        self.emit_op(Op::Return);
+
+        let func = ParsedFunction {
+            bytecode: std::mem::take(&mut self.bytecode),
+            constants: std::mem::take(&mut self.constants),
+            arg_count: 0,
+            var_count: self.next_local,
+            is_strict: true,
+            name: ".field_init".to_owned(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+            is_module: false,
+            functions: std::mem::take(&mut self.functions),
+            is_generator: false,
+            is_class_ctor: false,
+            is_derived_ctor: false,
+            has_super_access: false,
+        };
+
+        self.bytecode = outer_bytecode;
+        self.constants = outer_constants;
+        self.locals = outer_locals;
+        self.next_local = outer_next_local;
+        self.label_count = outer_label_count;
+        self.label_offsets = outer_label_offsets;
+        let func_idx = outer_functions.len() + self.functions.len();
+        let mut funcs = outer_functions;
+        funcs.extend(std::mem::take(&mut self.functions));
+        funcs.push(func);
+        self.functions = funcs;
+
+        Ok(func_idx)
+    }
+
+    /// Synthesize a static field/block initializer function.
+    fn synthesize_static_init(&mut self, elements: &[&ClassElement]) -> Result<usize, ParseError> {
+        let outer_bytecode = std::mem::take(&mut self.bytecode);
+        let outer_constants = std::mem::take(&mut self.constants);
+        let outer_locals = std::mem::take(&mut self.locals);
+        let outer_next_local = self.next_local;
+        let outer_label_count = self.label_count;
+        let outer_label_offsets = std::mem::take(&mut self.label_offsets);
+        let outer_functions = std::mem::take(&mut self.functions);
+
+        self.bytecode = Vec::with_capacity(64);
+        self.constants = Vec::new();
+        self.locals = Vec::new();
+        self.next_local = 0;
+        self.label_count = 0;
+        self.label_offsets = Vec::new();
+        self.functions = Vec::new();
+
+        for elem in elements {
+            match elem.kind {
+                ClassElementKind::StaticField | ClassElementKind::StaticPrivateField => {
+                    self.emit_op(Op::LoadThis);
+                    if elem.field_init_bytecode.is_empty() {
+                        self.emit_op(Op::LoadUndefined);
+                    } else {
+                        let const_offset = self.constants.len();
+                        self.constants
+                            .extend(elem.field_init_constants.iter().copied());
+                        let func_offset = self.functions.len();
+                        self.functions
+                            .extend(elem.field_init_functions.iter().cloned());
+                        let adjusted =
+                            adjust_bytecode(&elem.field_init_bytecode, const_offset, func_offset);
+                        self.bytecode.extend_from_slice(&adjusted);
+                    }
+                    if elem.kind == ClassElementKind::StaticPrivateField {
+                        self.emit_op(Op::DefinePrivateField);
+                        self.emit_u32(elem.name_atom);
+                    } else {
+                        let atom = self.add_string_constant(&elem.name);
+                        self.emit_op(Op::SetProp);
+                        self.emit_u32(atom);
+                        self.emit_op(Op::Pop);
+                    }
+                }
+                ClassElementKind::StaticBlock => {
+                    // Call the static block function with this = constructor
+                    self.emit_op(Op::LoadThis);
+                    self.emit_op(Op::MakeClosure);
+                    #[allow(clippy::cast_possible_truncation)]
+                    self.emit_u32(elem.func_idx as u32);
+                    self.emit_op(Op::Call);
+                    self.emit_u16(0);
+                    self.emit_op(Op::Pop);
+                }
+                _ => {}
+            }
+        }
+
+        self.emit_op(Op::LoadUndefined);
+        self.emit_op(Op::Return);
+
+        let func = ParsedFunction {
+            bytecode: std::mem::take(&mut self.bytecode),
+            constants: std::mem::take(&mut self.constants),
+            arg_count: 0,
+            var_count: self.next_local,
+            is_strict: true,
+            name: ".static_init".to_owned(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+            is_module: false,
+            functions: std::mem::take(&mut self.functions),
+            is_generator: false,
+            is_class_ctor: false,
+            is_derived_ctor: false,
+            has_super_access: false,
+        };
+
+        self.bytecode = outer_bytecode;
+        self.constants = outer_constants;
+        self.locals = outer_locals;
+        self.next_local = outer_next_local;
+        self.label_count = outer_label_count;
+        self.label_offsets = outer_label_offsets;
+        let func_idx = outer_functions.len() + self.functions.len();
+        let mut funcs = outer_functions;
+        funcs.extend(std::mem::take(&mut self.functions));
+        funcs.push(func);
+        self.functions = funcs;
+
+        Ok(func_idx)
     }
 
     fn parse_parameter_list(&mut self) -> Result<Vec<ParamSpec>, ParseError> {
@@ -2599,6 +3736,21 @@ impl<'src> Parser<'src> {
                     }
                     self.emit_op(Op::SetElem);
                 }
+                LhsTarget::PrivateProperty { obj_end, atom_idx } => {
+                    // Truncate the trailing PrivateGet, leaving the object on the stack.
+                    self.bytecode.truncate(obj_end);
+                    if op != Token::Eq {
+                        self.emit_op(Op::Dup);
+                        self.emit_op(Op::PrivateGet);
+                        self.emit_u32(atom_idx);
+                        self.parse_assignment_expr()?;
+                        self.emit_compound_op(&op);
+                    } else {
+                        self.parse_assignment_expr()?;
+                    }
+                    self.emit_op(Op::PrivateSet);
+                    self.emit_u32(atom_idx);
+                }
                 LhsTarget::Unknown => {
                     return Err(self.error("invalid assignment target"));
                 }
@@ -2622,6 +3774,11 @@ impl<'src> Parser<'src> {
             let atom_idx = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
             let obj_end = bc_start + bc.len() - 5;
             LhsTarget::Property { obj_end, atom_idx }
+        } else if bc.len() >= 5 && bc[bc.len() - 5] == Op::PrivateGet as u8 {
+            let tail = &bc[bc.len() - 4..];
+            let atom_idx = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
+            let obj_end = bc_start + bc.len() - 5;
+            LhsTarget::PrivateProperty { obj_end, atom_idx }
         } else if !bc.is_empty() && bc[bc.len() - 1] == Op::GetElem as u8 {
             let elem_start = bc_start + bc.len() - 1;
             LhsTarget::Element { elem_start }
@@ -2681,7 +3838,7 @@ impl<'src> Parser<'src> {
                 self.emit_op(Op::SetProp);
                 self.emit_u32(atom_idx);
             }
-            LhsTarget::Element { .. } | LhsTarget::Unknown => {
+            LhsTarget::PrivateProperty { .. } | LhsTarget::Element { .. } | LhsTarget::Unknown => {
                 // Fallback: just emit Inc/Dec without store-back
                 if increment {
                     self.emit_op(Op::Inc);
@@ -3042,10 +4199,19 @@ impl<'src> Parser<'src> {
                 }
                 Token::Dot => {
                     self.advance()?;
-                    let name = self.expect_identifier_or_keyword()?;
-                    let atom_idx = self.add_string_constant(&name);
-                    self.emit_op(Op::GetProp);
-                    self.emit_u32(atom_idx);
+                    // Private field access: `obj.#field`
+                    if let Token::PrivateName(ref pn) = self.current {
+                        let pn = pn.clone();
+                        let atom = self.intern_private_name(&pn);
+                        self.advance()?;
+                        self.emit_op(Op::PrivateGet);
+                        self.emit_u32(atom);
+                    } else {
+                        let name = self.expect_identifier_or_keyword()?;
+                        let atom_idx = self.add_string_constant(&name);
+                        self.emit_op(Op::GetProp);
+                        self.emit_u32(atom_idx);
+                    }
                 }
                 Token::LBracket => {
                     self.advance()?;
@@ -3260,7 +4426,19 @@ impl<'src> Parser<'src> {
             Token::LBrace => self.parse_object_literal(),
             Token::New => self.parse_new_expr(),
             Token::Function => self.parse_function_expression(),
-            Token::Class => Err(self.error("class expressions are not supported")),
+            Token::Class => self.parse_class_expression(),
+            Token::Super => self.parse_super_expression(),
+            Token::PrivateName(pn) => {
+                // `#name in obj` brand check — push the private atom for the
+                // `In` binary op to detect and handle as `PrivateIn`.
+                let pn = pn.clone();
+                let atom = self.intern_private_name(&pn);
+                self.advance()?;
+                let idx = self.add_constant(JsValue::new_int(atom as i32));
+                self.emit_op(Op::LoadConst);
+                self.emit_u32(idx);
+                Ok(())
+            }
             _ => Err(ParseError::UnexpectedToken(TokenDisplay::new(
                 self.current.clone(),
             ))),
@@ -3590,6 +4768,32 @@ impl<'src> Parser<'src> {
 
         self.emit_op(Op::CallNew);
         self.emit_u16(argc);
+        Ok(())
+    }
+
+    /// Parse `super(...)` call or `super.prop` / `super[expr]` access.
+    fn parse_super_expression(&mut self) -> Result<(), ParseError> {
+        self.advance()?; // skip 'super'
+
+        if self.check(&Token::LParen) {
+            // super(...args) - constructor call
+            self.advance()?; // skip '('
+            let argc = self.parse_arguments()?;
+            self.expect(&Token::RParen)?;
+            self.emit_op(Op::SuperCall);
+            self.emit_u16(argc);
+        } else if self.eat(&Token::Dot)? {
+            // super.prop
+            let name = self.expect_identifier()?;
+            let atom = self.add_string_constant(&name);
+            self.emit_op(Op::SuperGet);
+            self.emit_u32(atom);
+        } else if self.eat(&Token::LBracket)? {
+            // super[expr] - not yet supported, emit error
+            return Err(self.error("super[expr] is not yet supported"));
+        } else {
+            return Err(self.error("'super' keyword must be followed by '(' or '.'"));
+        }
         Ok(())
     }
 

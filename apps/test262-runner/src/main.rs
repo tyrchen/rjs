@@ -384,11 +384,14 @@ fn run_test(test_base: &Path, rel_path: &str) -> TestResult {
 fn run_with_timeout(source: String, meta: TestMetadata) -> TestResult {
     let (tx, rx) = mpsc::channel();
 
-    thread::spawn(move || {
-        let result = run_positive_test(&source, &meta);
-        // Ignore send error -- receiver may have timed out.
-        let _ = tx.send(result);
-    });
+    thread::Builder::new()
+        .stack_size(16 * 1024 * 1024) // 16 MB stack to handle deep recursion
+        .spawn(move || {
+            let result = run_positive_test(&source, &meta);
+            // Ignore send error -- receiver may have timed out.
+            let _ = tx.send(result);
+        })
+        .expect("failed to spawn test thread");
 
     match rx.recv_timeout(TEST_TIMEOUT) {
         Ok(result) => result,
@@ -577,6 +580,8 @@ fn curated_test_dirs() -> Vec<&'static str> {
         "built-ins/DataView",
         "built-ins/TypedArray",
         "built-ins/TypedArrayConstructors",
+        "language/statements/class",
+        "language/expressions/class",
     ]
 }
 

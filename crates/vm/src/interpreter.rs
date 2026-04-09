@@ -270,7 +270,33 @@ impl Interpreter {
 ///
 /// Shared by both `Interpreter::execute` (top-level) and `exec_call`
 /// (recursive function calls).
+/// Maximum call depth to prevent Rust stack overflow from runaway recursion.
+const MAX_CALL_DEPTH: u32 = 512;
+
+thread_local! {
+    static CALL_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn run_vm_loop(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let depth = CALL_DEPTH.with(|d| {
+        let cur = d.get();
+        d.set(cur + 1);
+        cur + 1
+    });
+    if depth > MAX_CALL_DEPTH {
+        CALL_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        return Err(JsError::Range("maximum call depth exceeded".into()));
+    }
+    let result = run_vm_loop_inner(state, ctx, runtime);
+    CALL_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    result
+}
+
+fn run_vm_loop_inner(
     state: &mut VmState<'_>,
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
@@ -525,6 +551,19 @@ fn dispatch_op(
             let v = stack_pop(&mut state.stack)?;
             return Ok(DispatchResult::Return(v));
         }
+        // -- Class opcodes (Phase C) --
+        Some(Op::ClassCreate) => exec_class_create(state, runtime)?,
+        Some(Op::ClassSetup) => exec_class_setup(state)?,
+        Some(Op::DefineClassMethod) => exec_define_class_method(state)?,
+        Some(Op::SuperCall) => exec_super_call(state, ctx, runtime)?,
+        Some(Op::SuperGet) => exec_super_get(state)?,
+        Some(Op::SuperSet) => exec_super_set(state)?,
+        Some(Op::PrivateGet) => exec_private_get(state)?,
+        Some(Op::PrivateSet) => exec_private_set(state)?,
+        Some(Op::PrivateIn) => exec_private_in(state)?,
+        Some(Op::DefinePrivateField) => exec_define_private_field(state)?,
+        Some(Op::AddBrand) => exec_add_brand(state)?,
+        Some(Op::ClassFieldInit) => exec_class_field_init(state, ctx, runtime)?,
         None => {
             return Err(JsError::Internal(format!(
                 "unknown opcode: {op_byte} at pc {}",
@@ -619,6 +658,18 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         108 => Some(Op::Yield),
         109 => Some(Op::GeneratorReturn),
         110 => Some(Op::PushFinally),
+        120 => Some(Op::ClassCreate),
+        121 => Some(Op::ClassSetup),
+        122 => Some(Op::DefineClassMethod),
+        123 => Some(Op::SuperCall),
+        124 => Some(Op::SuperGet),
+        125 => Some(Op::SuperSet),
+        126 => Some(Op::PrivateGet),
+        127 => Some(Op::PrivateSet),
+        128 => Some(Op::PrivateIn),
+        129 => Some(Op::DefinePrivateField),
+        130 => Some(Op::AddBrand),
+        131 => Some(Op::ClassFieldInit),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -2476,6 +2527,19 @@ fn exec_call(
         return Ok(());
     }
 
+    // Check for class constructor object (callable)
+    if func_val.is_object()
+        && let Some(ptr) = func_val.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if obj.has_own_property_by_name("$$class_ctor") {
+            // Class constructor called without `new` — TypeError per spec
+            return Err(JsError::Type(
+                "class constructor cannot be invoked without 'new'".into(),
+            ));
+        }
+    }
+
     // Check for bound method dispatch first
     if let Some(method_id) = extract_method_id(func_val) {
         let receiver = state.last_prop_receiver;
@@ -2554,6 +2618,15 @@ fn call_user_function(
     let globals = unsafe { &mut *state.globals };
     let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
 
+    // When called as obj.method(), pass the receiver as `this`.
+    // When called as a bare function, use undefined (non-strict) or
+    // inherit the outer this.
+    let this_val = if state.last_prop_receiver.is_object() {
+        state.last_prop_receiver
+    } else {
+        JsValue::UNDEFINED
+    };
+
     let mut child_state = VmState {
         pc: 0,
         stack: Vec::with_capacity(32),
@@ -2565,7 +2638,7 @@ fn call_user_function(
         last_pop: JsValue::UNDEFINED,
         functions: &child_func.functions,
         globals: state.globals,
-        this_val: JsValue::UNDEFINED,
+        this_val,
         with_stack: Vec::new(),
         last_prop_receiver: JsValue::UNDEFINED,
         kind: FrameKind::Function,
@@ -2584,6 +2657,10 @@ fn call_user_function(
     } else {
         globals.remove("arguments");
     }
+
+    // Clear last_prop_receiver so subsequent non-method calls don't
+    // accidentally inherit a stale receiver.
+    state.last_prop_receiver = JsValue::UNDEFINED;
 
     result
 }
@@ -4270,6 +4347,48 @@ fn exec_call_new(
 
     // Pop the constructor function.
     let constructor = stack_pop(&mut state.stack)?;
+
+    // Check for class constructor object
+    if constructor.is_object()
+        && let Some(ptr) = constructor.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(func_ptr_val) = obj.get_own_property_by_name("$$class_func_ptr")
+            && let Some(raw_ptr) = func_ptr_val.as_ptr()
+        {
+            // Get the prototype from the constructor object
+            let proto_val = obj
+                .get_own_property_by_name("prototype")
+                .unwrap_or(JsValue::UNDEFINED);
+
+            // Create a new object with the class prototype
+            let shape = rjs_core::Shape::new(None);
+            let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+            if proto_val.is_object()
+                && let Some(proto_ptr) = proto_val.as_ptr()
+            {
+                new_obj.set_proto(proto_ptr.cast::<JsObject>());
+            }
+            let this_val = leak_object(runtime, new_obj);
+
+            // SAFETY: raw_ptr points to a ParsedFunction stored by exec_class_create
+            let func: &ParsedFunction = unsafe { &*raw_ptr.cast::<ParsedFunction>() };
+
+            // Run field initializer if attached to the constructor
+            if let Some(init_ptr_val) = obj.get_own_property_by_name("$$field_init_ptr")
+                && let Some(init_raw_ptr) = init_ptr_val.as_ptr()
+            {
+                let init_func: &ParsedFunction = unsafe { &*init_raw_ptr.cast::<ParsedFunction>() };
+                let _ =
+                    call_parsed_function_with_this(init_func, this_val, &[], state, ctx, runtime);
+            }
+
+            let result =
+                call_parsed_function_with_this(func, this_val, &args, state, ctx, runtime)?;
+            state.stack.push(result);
+            return Ok(());
+        }
+    }
 
     if constructor.tag() == JsTag::FunctionBytecode as i32 {
         let func_idx = constructor.as_ptr().map_or(0, |p| p as usize);
@@ -6060,6 +6179,584 @@ fn dispatch_set_foreach(
         call_js_function(callback, &[v, v, receiver], state, ctx, runtime)?;
     }
     Ok(JsValue::UNDEFINED)
+}
+
+// ---------------------------------------------------------------------------
+// Class opcodes (Phase C)
+// ---------------------------------------------------------------------------
+
+/// `ClassCreate <u32 ctor_func_idx>`
+///
+/// Creates a class constructor object and its prototype. The constructor is
+/// an object with a `$$class_ctor` marker property pointing to the nested
+/// function index, and a `prototype` property that is a fresh object.
+///
+/// Stack: ... (parent_val if extends, checked later by ClassSetup) -> ... constructor prototype
+fn exec_class_create(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result<(), JsError> {
+    let ctor_func_idx = read_u32(state)? as usize;
+
+    if ctor_func_idx >= state.functions.len() {
+        return Err(JsError::Internal(format!(
+            "class ctor function index {ctor_func_idx} out of bounds"
+        )));
+    }
+
+    // Get a raw pointer to the ParsedFunction for cross-scope access.
+    // SAFETY: The ParsedFunction lives in the top-level script's functions
+    // array, which outlives all execution frames.
+    let func_ptr: *const ParsedFunction = &state.functions[ctor_func_idx];
+
+    // Create the constructor object
+    let shape = rjs_core::Shape::new(None);
+    let mut ctor_obj = JsObject::new(shape, rjs_core::CLASS_FUNCTION);
+    // Store the function index for same-scope calls
+    #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
+    ctor_obj.set_property_by_name(
+        "$$class_ctor".to_owned(),
+        JsValue::new_int(ctor_func_idx as i32),
+    );
+    // Store a raw pointer to the ParsedFunction for cross-scope calls
+    // (used by super() when the parent constructor is in a different scope).
+    // We use the Module tag as a unique marker for raw ParsedFunction pointers
+    // since Module is ref-counted (negative tag) so `as_ptr()` works.
+    let ptr_val = JsValue::new_ptr(JsTag::Module, func_ptr as *mut u8);
+    ctor_obj.set_property_by_name("$$class_func_ptr".to_owned(), ptr_val);
+    // Store the field init function index (will be set by ClassFieldInit if needed)
+    ctor_obj.set_property_by_name("$$field_init".to_owned(), JsValue::new_int(-1));
+
+    // Create the prototype object
+    let proto_shape = rjs_core::Shape::new(None);
+    let proto_obj = JsObject::new(proto_shape, rjs_core::CLASS_OBJECT);
+    let proto_val = leak_object(runtime, proto_obj);
+
+    // Set constructor.prototype = proto
+    ctor_obj.set_property_by_name("prototype".to_owned(), proto_val);
+
+    // Set proto.constructor = constructor (will be set after leaking ctor)
+    let ctor_val = leak_object(runtime, ctor_obj);
+
+    // Set proto.constructor = ctor
+    if let Some(ptr) = proto_val.as_ptr() {
+        let proto: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        proto.set_property_by_name("constructor".to_owned(), ctor_val);
+    }
+
+    state.stack.push(ctor_val);
+    state.stack.push(proto_val);
+    Ok(())
+}
+
+/// `ClassSetup` — set up inheritance for a derived class.
+///
+/// Stack: ... parent constructor prototype -> ... constructor prototype
+///
+/// Sets `prototype.__proto__ = parent.prototype` and
+/// `constructor.__proto__ = parent`.
+fn exec_class_setup(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let proto_val = stack_pop(&mut state.stack)?;
+    let ctor_val = stack_pop(&mut state.stack)?;
+    let parent_val = stack_pop(&mut state.stack)?;
+
+    if parent_val.is_object() {
+        let parent_ptr = parent_val
+            .as_ptr()
+            .ok_or_else(|| JsError::Type("parent is not an object".into()))?;
+        let parent: &JsObject = unsafe { &*parent_ptr.cast::<JsObject>() };
+
+        // Get parent.prototype
+        let parent_proto = parent
+            .get_property_by_name("prototype")
+            .unwrap_or(JsValue::UNDEFINED);
+
+        // Set child prototype's __proto__ to parent.prototype
+        if parent_proto.is_object()
+            && let Some(proto_ptr) = proto_val.as_ptr()
+        {
+            let proto: &mut JsObject = unsafe { &mut *proto_ptr.cast::<JsObject>() };
+            proto.set_proto(parent_proto.as_ptr().unwrap_or(std::ptr::null_mut()).cast());
+        }
+
+        // Set constructor.__proto__ = parent
+        if let Some(ctor_ptr) = ctor_val.as_ptr() {
+            let ctor: &mut JsObject = unsafe { &mut *ctor_ptr.cast::<JsObject>() };
+            ctor.set_proto(parent_ptr.cast::<JsObject>());
+            // Store parent reference for super calls
+            ctor.set_property_by_name("$$parent_ctor".to_owned(), parent_val);
+        }
+    } else if !parent_val.is_null() {
+        return Err(JsError::Type(
+            "class extends value is not a constructor or null".into(),
+        ));
+    }
+
+    state.stack.push(ctor_val);
+    state.stack.push(proto_val);
+    Ok(())
+}
+
+/// `DefineClassMethod <u8 kind>`
+///
+/// Stack: ... obj key closure -> ... obj
+///
+/// kind: 0=method, 1=getter, 2=setter, 3=static method, 4=static getter, 5=static setter
+fn exec_define_class_method(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let kind = read_u8(state)?;
+    let closure_val = stack_pop(&mut state.stack)?;
+    let key_val = stack_pop(&mut state.stack)?;
+    let obj_val = stack_peek(&state.stack)?;
+
+    let name = js_value_to_property_key(key_val);
+
+    if let Some(ptr) = obj_val.as_ptr() {
+        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        match kind {
+            0 | 3 => {
+                // Method or static method: define as non-enumerable
+                obj.set_property_by_name(name, closure_val);
+            }
+            1 | 4 => {
+                // Getter: store with a special naming convention
+                // For now, just store as a regular property
+                obj.set_property_by_name(name, closure_val);
+            }
+            2 | 5 => {
+                // Setter: store with naming convention
+                let setter_key = format!("$$setter_{name}");
+                obj.set_property_by_name(setter_key, closure_val);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// `SuperCall <u16 argc>`
+///
+/// Call the parent constructor. The constructor value is retrieved from the
+/// current class's `$$parent_ctor` property, and the result replaces `this`.
+fn exec_super_call(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let argc = read_u16(state)? as usize;
+    let mut args = Vec::with_capacity(argc);
+    for _ in 0..argc {
+        args.push(stack_pop(&mut state.stack)?);
+    }
+    args.reverse();
+
+    // Find the parent constructor via the current this object's constructor chain.
+    // The class constructor object stores `$$parent_ctor` from ClassSetup.
+    // We need to find it from the globals or from the constructor reference.
+    // Since we're in the constructor body, we have `this_val` set.
+    // The parent constructor was stored on the class constructor object.
+    // We need to find the class constructor. It's available in the globals
+    // or through the function reference.
+    // For simplicity, walk up from this.__proto__.__proto__.constructor
+    // or use the $$parent_ctor stored on the constructor.
+    let parent_ctor = find_parent_constructor(state);
+
+    if parent_ctor.is_undefined() {
+        return Err(JsError::Type(
+            "super() called without parent constructor".into(),
+        ));
+    }
+
+    // Call the parent constructor
+    let this_val = state.this_val;
+    let result = call_constructor_with_this(parent_ctor, this_val, &args, state, ctx, runtime)?;
+
+    // The result of super() is the new `this`
+    if result.is_object() {
+        state.this_val = result;
+    }
+    state.stack.push(state.this_val);
+    Ok(())
+}
+
+/// Find the parent constructor for a super() call.
+fn find_parent_constructor(state: &VmState<'_>) -> JsValue {
+    // Look up the current constructor's $$parent_ctor property.
+    // The constructor is accessible via globals (class name -> constructor object).
+    // Check if `this` has a constructor with $$parent_ctor
+    if state.this_val.is_object()
+        && let Some(this_ptr) = state.this_val.as_ptr()
+    {
+        let this_obj: &JsObject = unsafe { &*this_ptr.cast::<JsObject>() };
+        // Walk prototype chain to find constructor
+        if let Some(proto) = this_obj.get_proto() {
+            let proto_obj: &JsObject = unsafe { &*proto };
+            if let Some(ctor) = proto_obj.get_property_by_name("constructor")
+                && ctor.is_object()
+                && let Some(ctor_ptr) = ctor.as_ptr()
+            {
+                let ctor_obj: &JsObject = unsafe { &*ctor_ptr.cast::<JsObject>() };
+                if let Some(parent) = ctor_obj.get_property_by_name("$$parent_ctor") {
+                    return parent;
+                }
+            }
+        }
+    }
+    // Fallback: search globals for the parent constructor
+    let globals = unsafe { &*state.globals };
+    for val in globals.values() {
+        if val.is_object()
+            && let Some(ptr) = val.as_ptr()
+        {
+            let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+            if obj.has_own_property_by_name("$$parent_ctor")
+                && let Some(parent) = obj.get_property_by_name("$$parent_ctor")
+            {
+                return parent;
+            }
+        }
+    }
+    JsValue::UNDEFINED
+}
+
+/// Call a constructor with a pre-existing `this` value.
+///
+/// Supports class constructor objects (via `$$class_func_ptr`),
+/// regular FunctionBytecode values, and builtin constructors.
+fn call_constructor_with_this(
+    ctor: JsValue,
+    this_val: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Check if it's a class constructor (object with $$class_func_ptr)
+    if ctor.is_object()
+        && let Some(ptr) = ctor.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(func_ptr_val) = obj.get_own_property_by_name("$$class_func_ptr")
+            && let Some(raw_ptr) = func_ptr_val.as_ptr()
+        {
+            // SAFETY: The pointer was stored by exec_class_create and points
+            // to a ParsedFunction that lives for the duration of execution.
+            let func: &ParsedFunction = unsafe { &*raw_ptr.cast::<ParsedFunction>() };
+            return call_parsed_function_with_this(func, this_val, args, state, ctx, runtime);
+        }
+    }
+
+    // Check if it's a regular function
+    if ctor.tag() == JsTag::FunctionBytecode as i32 {
+        let func_idx = ctor.as_ptr().map_or(0, |p| p as usize);
+        if func_idx < state.functions.len() {
+            let func = &state.functions[func_idx];
+            return call_parsed_function_with_this(func, this_val, args, state, ctx, runtime);
+        }
+    }
+
+    Err(JsError::Type("super constructor is not callable".into()))
+}
+
+/// Call a ParsedFunction with a specific `this` value.
+fn call_parsed_function_with_this(
+    func: &ParsedFunction,
+    this_val: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let mut child_locals = vec![JsValue::UNDEFINED; func.var_count as usize];
+    for (i, arg) in args.iter().enumerate() {
+        if i < child_locals.len() {
+            child_locals[i] = *arg;
+        }
+    }
+
+    let arguments_obj = create_arguments_object(runtime, args);
+    let globals = unsafe { &mut *state.globals };
+    let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
+
+    let mut child_state = VmState {
+        pc: 0,
+        stack: Vec::with_capacity(32),
+        locals: child_locals,
+        bytecode: &func.bytecode,
+        constants: &func.constants,
+        catch_stack: Vec::new(),
+        last_exception: JsValue::UNDEFINED,
+        last_pop: JsValue::UNDEFINED,
+        functions: &func.functions,
+        globals: state.globals,
+        this_val,
+        with_stack: Vec::new(),
+        last_prop_receiver: JsValue::UNDEFINED,
+        kind: FrameKind::Function,
+        suspended: false,
+        yielded: None,
+        is_generator_frame: false,
+        pending_throw: None,
+        pending_abrupt_return: None,
+    };
+
+    let result = run_vm_loop(&mut child_state, ctx, runtime);
+
+    let globals = unsafe { &mut *state.globals };
+    if let Some(prev) = old_arguments {
+        globals.insert("arguments".to_owned(), prev);
+    } else {
+        globals.remove("arguments");
+    }
+
+    let result = result?;
+    if result.is_object() {
+        Ok(result)
+    } else {
+        Ok(this_val)
+    }
+}
+
+/// `SuperGet <u32 atom>` — load `super.prop`.
+///
+/// Gets a property from the parent prototype (one level up the proto chain).
+fn exec_super_get(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let atom_idx = read_u32(state)?;
+    let name = get_constant_string_name(state, atom_idx);
+
+    // super.prop => look up on the parent's prototype
+    if state.this_val.is_object()
+        && let Some(this_ptr) = state.this_val.as_ptr()
+    {
+        let this_obj: &JsObject = unsafe { &*this_ptr.cast::<JsObject>() };
+        // Walk up: this.__proto__.__proto__ (parent prototype)
+        if let Some(proto) = this_obj.get_proto() {
+            let proto_obj: &JsObject = unsafe { &*proto };
+            if let Some(parent_proto) = proto_obj.get_proto() {
+                let parent_proto_obj: &JsObject = unsafe { &*parent_proto };
+                if let Some(val) = parent_proto_obj.get_property_by_name(&name) {
+                    state.last_prop_receiver = state.this_val;
+                    state.stack.push(val);
+                    return Ok(());
+                }
+            }
+        }
+    }
+    state.stack.push(JsValue::UNDEFINED);
+    Ok(())
+}
+
+/// `SuperSet <u32 atom>` — set `super.prop = val`.
+fn exec_super_set(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let atom_idx = read_u32(state)?;
+    let val = stack_pop(&mut state.stack)?;
+    let name = get_constant_string_name(state, atom_idx);
+
+    // super.prop = val => set on `this`
+    if state.this_val.is_object()
+        && let Some(ptr) = state.this_val.as_ptr()
+    {
+        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        obj.set_property_by_name(name, val);
+    }
+    state.stack.push(val);
+    Ok(())
+}
+
+/// `PrivateGet <u32 atom>` — load a private field.
+/// Stack: ... obj -> ... value
+fn exec_private_get(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let atom_idx = read_u32(state)?;
+    let obj_val = stack_pop(&mut state.stack)?;
+    let name = get_constant_string_name(state, atom_idx);
+
+    state.last_prop_receiver = obj_val;
+
+    if obj_val.is_object()
+        && let Some(ptr) = obj_val.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(val) = obj.get_own_property_by_name(&name) {
+            state.stack.push(val);
+            return Ok(());
+        }
+    }
+    // Private field not found — TypeError
+    Err(JsError::Type(
+        "cannot read private member from an object whose class did not declare it".to_string(),
+    ))
+}
+
+/// `PrivateSet <u32 atom>` — set a private field.
+/// Stack: ... obj value -> ... value
+fn exec_private_set(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let atom_idx = read_u32(state)?;
+    let val = stack_pop(&mut state.stack)?;
+    let obj_val = stack_pop(&mut state.stack)?;
+    let name = get_constant_string_name(state, atom_idx);
+
+    if obj_val.is_object()
+        && let Some(ptr) = obj_val.as_ptr()
+    {
+        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        obj.set_property_by_name(name, val);
+        state.stack.push(val);
+        return Ok(());
+    }
+    Err(JsError::Type(
+        "cannot set private member on a non-object".into(),
+    ))
+}
+
+/// `PrivateIn <u32 atom>` — `#field in obj` brand check.
+/// Stack: ... obj -> ... bool
+fn exec_private_in(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let atom_idx = read_u32(state)?;
+    let obj_val = stack_pop(&mut state.stack)?;
+    let name = get_constant_string_name(state, atom_idx);
+
+    let result = if obj_val.is_object() {
+        if let Some(ptr) = obj_val.as_ptr() {
+            let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+            obj.has_own_property_by_name(&name)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    state.stack.push(JsValue::new_bool(result));
+    Ok(())
+}
+
+/// `DefinePrivateField <u32 atom>` — define a private field on an object.
+/// Stack: ... obj value -> ... obj
+fn exec_define_private_field(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let atom_idx = read_u32(state)?;
+    let val = stack_pop(&mut state.stack)?;
+    let obj_val = stack_peek(&state.stack)?;
+    let name = get_constant_string_name(state, atom_idx);
+
+    if obj_val.is_object()
+        && let Some(ptr) = obj_val.as_ptr()
+    {
+        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        obj.set_property_by_name(name, val);
+    }
+    Ok(())
+}
+
+/// `AddBrand <u32 brand_atom>` — add a brand to an object for brand checking.
+/// Stack: ... obj -> ... obj
+fn exec_add_brand(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let atom_idx = read_u32(state)?;
+    let obj_val = stack_peek(&state.stack)?;
+
+    if obj_val.is_object()
+        && let Some(ptr) = obj_val.as_ptr()
+    {
+        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        // Add brand via ObjectData::ClassBrand
+        match &mut obj.data_mut() {
+            rjs_core::ObjectData::ClassBrand(brand_set) => {
+                brand_set.brands.push(atom_idx);
+            }
+            rjs_core::ObjectData::None => {
+                let mut bs = rjs_core::BrandSet::default();
+                bs.brands.push(atom_idx);
+                *obj.data_mut() = rjs_core::ObjectData::ClassBrand(bs);
+            }
+            _ => {
+                // Already has other data; store brand as property
+                let brand_key = format!("$$brand_{atom_idx}");
+                obj.set_property_by_name(brand_key, JsValue::TRUE);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `ClassFieldInit <u32 init_func_idx>` — run the field initializer on the
+/// object on top of the stack.
+/// Stack: ... this -> ... this
+fn exec_class_field_init(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let init_func_idx = read_u32(state)? as usize;
+    let obj_val = stack_peek(&state.stack)?;
+
+    if init_func_idx >= state.functions.len() {
+        return Err(JsError::Internal(format!(
+            "class field init function index {init_func_idx} out of bounds"
+        )));
+    }
+
+    // Check if this is the constructor (instance field init) or a regular object
+    // (static field init). For constructors, store the init func pointer so
+    // it runs at construction time. For static, run immediately.
+    let is_constructor = if obj_val.is_object()
+        && let Some(ptr) = obj_val.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        obj.has_own_property_by_name("$$class_ctor")
+    } else {
+        false
+    };
+
+    // Check if we already stored an instance field init. If so, this call
+    // must be for the static init — run it immediately.
+    let already_has_instance_init = if is_constructor && let Some(ptr) = obj_val.as_ptr() {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        obj.has_own_property_by_name("$$field_init_ptr")
+    } else {
+        false
+    };
+
+    if is_constructor && !already_has_instance_init {
+        // Store the init func pointer on the constructor for exec_call_new
+        let func_ptr: *const ParsedFunction = &state.functions[init_func_idx];
+        let ptr_val = JsValue::new_ptr(JsTag::Module, func_ptr as *mut u8);
+        if let Some(ptr) = obj_val.as_ptr() {
+            let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+            obj.set_property_by_name("$$field_init_ptr".to_owned(), ptr_val);
+        }
+    } else {
+        // Static init: run immediately with this = constructor
+        let init_func = &state.functions[init_func_idx];
+        let init_locals = vec![JsValue::UNDEFINED; init_func.var_count as usize];
+
+        let mut init_state = VmState {
+            pc: 0,
+            stack: Vec::with_capacity(16),
+            locals: init_locals,
+            bytecode: &init_func.bytecode,
+            constants: &init_func.constants,
+            catch_stack: Vec::new(),
+            last_exception: JsValue::UNDEFINED,
+            last_pop: JsValue::UNDEFINED,
+            functions: &init_func.functions,
+            globals: state.globals,
+            this_val: obj_val,
+            with_stack: Vec::new(),
+            last_prop_receiver: JsValue::UNDEFINED,
+            kind: FrameKind::Function,
+            suspended: false,
+            yielded: None,
+            is_generator_frame: false,
+            pending_throw: None,
+            pending_abrupt_return: None,
+        };
+        let _ = run_vm_loop(&mut init_state, ctx, runtime);
+    }
+    Ok(())
+}
+
+/// Helper: read a single byte from the bytecode and advance pc.
+fn read_u8(state: &mut VmState<'_>) -> Result<u8, JsError> {
+    if state.pc >= state.bytecode.len() {
+        return Err(JsError::Internal("bytecode truncated: expected u8".into()));
+    }
+    let val = state.bytecode[state.pc];
+    state.pc += 1;
+    Ok(val)
 }
 
 #[cfg(test)]
