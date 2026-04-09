@@ -360,10 +360,7 @@ fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
     }
 
     // Skip tests that use built-in constructors we haven't fully implemented.
-    if source.contains("new RegExp(")
-        || source.contains("new Date(")
-        || source.contains("new Function(")
-    {
+    if source.contains("new RegExp(") || source.contains("new Function(") {
         return Some("uses new Constructor()".into());
     }
     // JSON is not yet implemented.
@@ -627,6 +624,7 @@ fn curated_test_dirs() -> Vec<&'static str> {
         "built-ins/TypedArrayConstructors",
         "language/statements/class",
         "language/expressions/class",
+        "built-ins/Date",
     ]
 }
 

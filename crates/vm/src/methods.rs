@@ -5,7 +5,7 @@
 //! interpreter stores a method receiver when `GetProp` resolves to a
 //! built-in method, then `Call` dispatches to the Rust implementation.
 
-use rjs_core::{CLASS_ARRAY, CLASS_ERROR, JsObject, JsString, JsTag, JsValue};
+use rjs_core::{CLASS_ARRAY, CLASS_DATE, CLASS_ERROR, JsObject, JsString, JsTag, JsValue};
 
 /// Marker base for bound method values. Methods are encoded as
 /// `FunctionBytecode` pointers with value `BOUND_METHOD_MARKER + method_id`.
@@ -143,6 +143,61 @@ pub enum MethodId {
     // TypedArray static methods
     TypedArrayFrom = 220,
     TypedArrayOf = 221,
+    // Date static methods
+    DateNow = 300,
+    DateParse = 301,
+    DateUTC = 302,
+    // Date instance methods — getters (local)
+    DateGetFullYear = 310,
+    DateGetMonth = 311,
+    DateGetDate = 312,
+    DateGetDay = 313,
+    DateGetHours = 314,
+    DateGetMinutes = 315,
+    DateGetSeconds = 316,
+    DateGetMilliseconds = 317,
+    // Date instance methods — getters (UTC)
+    DateGetUTCFullYear = 320,
+    DateGetUTCMonth = 321,
+    DateGetUTCDate = 322,
+    DateGetUTCDay = 323,
+    DateGetUTCHours = 324,
+    DateGetUTCMinutes = 325,
+    DateGetUTCSeconds = 326,
+    DateGetUTCMilliseconds = 327,
+    // Date instance methods — setters (local)
+    DateSetFullYear = 330,
+    DateSetMonth = 331,
+    DateSetDate = 332,
+    DateSetHours = 333,
+    DateSetMinutes = 334,
+    DateSetSeconds = 335,
+    DateSetMilliseconds = 336,
+    // Date instance methods — setters (UTC)
+    DateSetUTCFullYear = 340,
+    DateSetUTCMonth = 341,
+    DateSetUTCDate = 342,
+    DateSetUTCHours = 343,
+    DateSetUTCMinutes = 344,
+    DateSetUTCSeconds = 345,
+    DateSetUTCMilliseconds = 346,
+    // Date instance methods — other
+    DateGetTime = 350,
+    DateSetTime = 351,
+    DateGetTimezoneOffset = 352,
+    DateValueOf = 353,
+    // Date instance methods — string conversion
+    DateToString = 360,
+    DateToDateString = 361,
+    DateToTimeString = 362,
+    DateToISOString = 363,
+    DateToUTCString = 364,
+    DateToJSON = 365,
+    DateToLocaleDateString = 366,
+    DateToLocaleString = 367,
+    DateToLocaleTimeString = 368,
+    // Date [Symbol.toPrimitive]
+    DateToPrimitive = 369,
 }
 
 /// Create a `JsValue` representing a bound built-in method.
@@ -278,6 +333,53 @@ fn method_id_from_u16(id: u16) -> Option<MethodId> {
         210 => Some(MethodId::TypedArrayToLocaleString),
         220 => Some(MethodId::TypedArrayFrom),
         221 => Some(MethodId::TypedArrayOf),
+        300 => Some(MethodId::DateNow),
+        301 => Some(MethodId::DateParse),
+        302 => Some(MethodId::DateUTC),
+        310 => Some(MethodId::DateGetFullYear),
+        311 => Some(MethodId::DateGetMonth),
+        312 => Some(MethodId::DateGetDate),
+        313 => Some(MethodId::DateGetDay),
+        314 => Some(MethodId::DateGetHours),
+        315 => Some(MethodId::DateGetMinutes),
+        316 => Some(MethodId::DateGetSeconds),
+        317 => Some(MethodId::DateGetMilliseconds),
+        320 => Some(MethodId::DateGetUTCFullYear),
+        321 => Some(MethodId::DateGetUTCMonth),
+        322 => Some(MethodId::DateGetUTCDate),
+        323 => Some(MethodId::DateGetUTCDay),
+        324 => Some(MethodId::DateGetUTCHours),
+        325 => Some(MethodId::DateGetUTCMinutes),
+        326 => Some(MethodId::DateGetUTCSeconds),
+        327 => Some(MethodId::DateGetUTCMilliseconds),
+        330 => Some(MethodId::DateSetFullYear),
+        331 => Some(MethodId::DateSetMonth),
+        332 => Some(MethodId::DateSetDate),
+        333 => Some(MethodId::DateSetHours),
+        334 => Some(MethodId::DateSetMinutes),
+        335 => Some(MethodId::DateSetSeconds),
+        336 => Some(MethodId::DateSetMilliseconds),
+        340 => Some(MethodId::DateSetUTCFullYear),
+        341 => Some(MethodId::DateSetUTCMonth),
+        342 => Some(MethodId::DateSetUTCDate),
+        343 => Some(MethodId::DateSetUTCHours),
+        344 => Some(MethodId::DateSetUTCMinutes),
+        345 => Some(MethodId::DateSetUTCSeconds),
+        346 => Some(MethodId::DateSetUTCMilliseconds),
+        350 => Some(MethodId::DateGetTime),
+        351 => Some(MethodId::DateSetTime),
+        352 => Some(MethodId::DateGetTimezoneOffset),
+        353 => Some(MethodId::DateValueOf),
+        360 => Some(MethodId::DateToString),
+        361 => Some(MethodId::DateToDateString),
+        362 => Some(MethodId::DateToTimeString),
+        363 => Some(MethodId::DateToISOString),
+        364 => Some(MethodId::DateToUTCString),
+        365 => Some(MethodId::DateToJSON),
+        366 => Some(MethodId::DateToLocaleDateString),
+        367 => Some(MethodId::DateToLocaleString),
+        368 => Some(MethodId::DateToLocaleTimeString),
+        369 => Some(MethodId::DateToPrimitive),
         _ => None,
     }
 }
@@ -394,6 +496,13 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
             "throw" => return Some(make_method_value(MethodId::GeneratorThrow)),
             _ => {}
         }
+    }
+
+    // Date instance methods (detected via CLASS_DATE)
+    if obj.class_id() == CLASS_DATE
+        && let Some(v) = resolve_date_method(name)
+    {
+        return Some(v);
     }
 
     // Common methods on all objects
@@ -543,6 +652,74 @@ pub fn resolve_typed_array_static(name: &str) -> Option<JsValue> {
     }
 }
 
+/// Resolve a property access on the `Date` builtin namespace (e.g., `Date.now`).
+pub fn resolve_date_static(name: &str) -> Option<JsValue> {
+    match name {
+        "now" => Some(make_method_value(MethodId::DateNow)),
+        "parse" => Some(make_method_value(MethodId::DateParse)),
+        "UTC" => Some(make_method_value(MethodId::DateUTC)),
+        "prototype" => None,
+        _ => None,
+    }
+}
+
+/// Resolve a property name on a Date instance to a built-in method.
+pub fn resolve_date_method(name: &str) -> Option<JsValue> {
+    match name {
+        // Getters (local)
+        "getFullYear" => Some(make_method_value(MethodId::DateGetFullYear)),
+        "getMonth" => Some(make_method_value(MethodId::DateGetMonth)),
+        "getDate" => Some(make_method_value(MethodId::DateGetDate)),
+        "getDay" => Some(make_method_value(MethodId::DateGetDay)),
+        "getHours" => Some(make_method_value(MethodId::DateGetHours)),
+        "getMinutes" => Some(make_method_value(MethodId::DateGetMinutes)),
+        "getSeconds" => Some(make_method_value(MethodId::DateGetSeconds)),
+        "getMilliseconds" => Some(make_method_value(MethodId::DateGetMilliseconds)),
+        // Getters (UTC)
+        "getUTCFullYear" => Some(make_method_value(MethodId::DateGetUTCFullYear)),
+        "getUTCMonth" => Some(make_method_value(MethodId::DateGetUTCMonth)),
+        "getUTCDate" => Some(make_method_value(MethodId::DateGetUTCDate)),
+        "getUTCDay" => Some(make_method_value(MethodId::DateGetUTCDay)),
+        "getUTCHours" => Some(make_method_value(MethodId::DateGetUTCHours)),
+        "getUTCMinutes" => Some(make_method_value(MethodId::DateGetUTCMinutes)),
+        "getUTCSeconds" => Some(make_method_value(MethodId::DateGetUTCSeconds)),
+        "getUTCMilliseconds" => Some(make_method_value(MethodId::DateGetUTCMilliseconds)),
+        // Setters (local)
+        "setFullYear" => Some(make_method_value(MethodId::DateSetFullYear)),
+        "setMonth" => Some(make_method_value(MethodId::DateSetMonth)),
+        "setDate" => Some(make_method_value(MethodId::DateSetDate)),
+        "setHours" => Some(make_method_value(MethodId::DateSetHours)),
+        "setMinutes" => Some(make_method_value(MethodId::DateSetMinutes)),
+        "setSeconds" => Some(make_method_value(MethodId::DateSetSeconds)),
+        "setMilliseconds" => Some(make_method_value(MethodId::DateSetMilliseconds)),
+        // Setters (UTC)
+        "setUTCFullYear" => Some(make_method_value(MethodId::DateSetUTCFullYear)),
+        "setUTCMonth" => Some(make_method_value(MethodId::DateSetUTCMonth)),
+        "setUTCDate" => Some(make_method_value(MethodId::DateSetUTCDate)),
+        "setUTCHours" => Some(make_method_value(MethodId::DateSetUTCHours)),
+        "setUTCMinutes" => Some(make_method_value(MethodId::DateSetUTCMinutes)),
+        "setUTCSeconds" => Some(make_method_value(MethodId::DateSetUTCSeconds)),
+        "setUTCMilliseconds" => Some(make_method_value(MethodId::DateSetUTCMilliseconds)),
+        // Other
+        "getTime" => Some(make_method_value(MethodId::DateGetTime)),
+        "setTime" => Some(make_method_value(MethodId::DateSetTime)),
+        "getTimezoneOffset" => Some(make_method_value(MethodId::DateGetTimezoneOffset)),
+        "valueOf" => Some(make_method_value(MethodId::DateValueOf)),
+        // String conversion
+        "toString" => Some(make_method_value(MethodId::DateToString)),
+        "toDateString" => Some(make_method_value(MethodId::DateToDateString)),
+        "toTimeString" => Some(make_method_value(MethodId::DateToTimeString)),
+        "toISOString" => Some(make_method_value(MethodId::DateToISOString)),
+        "toUTCString" | "toGMTString" => Some(make_method_value(MethodId::DateToUTCString)),
+        "toJSON" => Some(make_method_value(MethodId::DateToJSON)),
+        "toLocaleDateString" => Some(make_method_value(MethodId::DateToLocaleDateString)),
+        "toLocaleString" => Some(make_method_value(MethodId::DateToLocaleString)),
+        "toLocaleTimeString" => Some(make_method_value(MethodId::DateToLocaleTimeString)),
+        // Symbol.toPrimitive would need special handling
+        _ => None,
+    }
+}
+
 /// Resolve a property access on the `String` builtin namespace.
 pub fn resolve_string_static(name: &str) -> Option<JsValue> {
     match name {
@@ -638,6 +815,17 @@ fn object_to_string(val: JsValue) -> String {
         // Error: "ErrorType: message"
         if obj.class_id() == CLASS_ERROR {
             return error_to_string(obj);
+        }
+        // Date: toString()
+        if obj.class_id() == CLASS_DATE
+            && let rjs_core::ObjectData::Date(tv) = obj.data()
+        {
+            return crate::date::format_date(
+                *tv,
+                crate::date::DateFmt::Local,
+                crate::date::DatePart::Both,
+            )
+            .unwrap_or_else(|| "Invalid Date".to_owned());
         }
     }
     "[object Object]".to_owned()

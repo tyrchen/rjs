@@ -7,6 +7,7 @@
 #![warn(missing_docs, missing_debug_implementations)]
 
 mod bytecode;
+pub mod date;
 mod frame;
 mod generator;
 mod interpreter;

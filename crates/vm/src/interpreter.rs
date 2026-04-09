@@ -77,6 +77,8 @@ enum BuiltinFn {
     BigInt = 32,
     // Promise constructor / namespace (stubbed; throws at runtime)
     Promise = 33,
+    // Date constructor
+    Date = 36,
     // Map / Set constructors
     Map = 34,
     Set = 35,
@@ -1058,6 +1060,7 @@ fn resolve_builtin_global(name: &str) -> Option<JsValue> {
         "Test262Error" => Some(make_builtin_fn_value(BuiltinFn::Test262Error)),
         "Symbol" => Some(make_builtin_fn_value(BuiltinFn::Symbol)),
         "BigInt" => Some(make_builtin_fn_value(BuiltinFn::BigInt)),
+        "Date" => Some(make_builtin_fn_value(BuiltinFn::Date)),
         "Map" => Some(make_builtin_fn_value(BuiltinFn::Map)),
         "Set" => Some(make_builtin_fn_value(BuiltinFn::Set)),
         "Promise" => Some(make_builtin_fn_value(BuiltinFn::Promise)),
@@ -1363,6 +1366,9 @@ fn resolve_builtin_object_prop(builtin_id: usize, name: &str) -> Option<JsValue>
     }
     if builtin_id == BuiltinFn::Promise as usize {
         return resolve_promise_static(name);
+    }
+    if builtin_id == BuiltinFn::Date as usize {
+        return methods::resolve_date_static(name);
     }
     // TypedArray constructor properties
     if let Some(kind) = TypedArrayKind::from_builtin(builtin_id) {
@@ -2873,6 +2879,199 @@ fn dispatch_method(
         // TypedArray static methods
         MethodId::TypedArrayFrom => dispatch_ta_from(runtime, receiver, args, state, ctx),
         MethodId::TypedArrayOf => dispatch_ta_of(runtime, receiver, args),
+        // Date static methods
+        MethodId::DateNow => Ok(JsValue::new_float64(crate::date::date_now())),
+        MethodId::DateParse => {
+            let s = to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+            Ok(JsValue::new_float64(crate::date::parse_date_string(&s)))
+        }
+        MethodId::DateUTC => {
+            let nums: Vec<f64> = args.iter().map(|a| to_number(*a)).collect();
+            Ok(JsValue::new_float64(crate::date::construct_utc(&nums)))
+        }
+        // Date instance getters (local)
+        MethodId::DateGetFullYear => dispatch_date_getter(receiver, 0, true),
+        MethodId::DateGetMonth => dispatch_date_getter(receiver, 1, true),
+        MethodId::DateGetDate => dispatch_date_getter(receiver, 2, true),
+        MethodId::DateGetDay => dispatch_date_getter(receiver, 7, true),
+        MethodId::DateGetHours => dispatch_date_getter(receiver, 3, true),
+        MethodId::DateGetMinutes => dispatch_date_getter(receiver, 4, true),
+        MethodId::DateGetSeconds => dispatch_date_getter(receiver, 5, true),
+        MethodId::DateGetMilliseconds => dispatch_date_getter(receiver, 6, true),
+        // Date instance getters (UTC)
+        MethodId::DateGetUTCFullYear => dispatch_date_getter(receiver, 0, false),
+        MethodId::DateGetUTCMonth => dispatch_date_getter(receiver, 1, false),
+        MethodId::DateGetUTCDate => dispatch_date_getter(receiver, 2, false),
+        MethodId::DateGetUTCDay => dispatch_date_getter(receiver, 7, false),
+        MethodId::DateGetUTCHours => dispatch_date_getter(receiver, 3, false),
+        MethodId::DateGetUTCMinutes => dispatch_date_getter(receiver, 4, false),
+        MethodId::DateGetUTCSeconds => dispatch_date_getter(receiver, 5, false),
+        MethodId::DateGetUTCMilliseconds => dispatch_date_getter(receiver, 6, false),
+        // Date instance setters (local)
+        MethodId::DateSetFullYear => dispatch_date_setter(receiver, 0, 3, true, args),
+        MethodId::DateSetMonth => dispatch_date_setter(receiver, 1, 3, true, args),
+        MethodId::DateSetDate => dispatch_date_setter(receiver, 2, 3, true, args),
+        MethodId::DateSetHours => dispatch_date_setter(receiver, 3, 7, true, args),
+        MethodId::DateSetMinutes => dispatch_date_setter(receiver, 4, 7, true, args),
+        MethodId::DateSetSeconds => dispatch_date_setter(receiver, 5, 7, true, args),
+        MethodId::DateSetMilliseconds => dispatch_date_setter(receiver, 6, 7, true, args),
+        // Date instance setters (UTC)
+        MethodId::DateSetUTCFullYear => dispatch_date_setter(receiver, 0, 3, false, args),
+        MethodId::DateSetUTCMonth => dispatch_date_setter(receiver, 1, 3, false, args),
+        MethodId::DateSetUTCDate => dispatch_date_setter(receiver, 2, 3, false, args),
+        MethodId::DateSetUTCHours => dispatch_date_setter(receiver, 3, 7, false, args),
+        MethodId::DateSetUTCMinutes => dispatch_date_setter(receiver, 4, 7, false, args),
+        MethodId::DateSetUTCSeconds => dispatch_date_setter(receiver, 5, 7, false, args),
+        MethodId::DateSetUTCMilliseconds => dispatch_date_setter(receiver, 6, 7, false, args),
+        // Date other
+        MethodId::DateGetTime => {
+            let tv = get_date_time_value(receiver)?;
+            Ok(JsValue::new_float64(tv))
+        }
+        MethodId::DateSetTime => {
+            let v = to_number(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+            let clipped = crate::date::time_clip(v);
+            set_date_time_value(receiver, clipped)?;
+            Ok(JsValue::new_float64(clipped))
+        }
+        MethodId::DateGetTimezoneOffset => {
+            let tv = get_date_time_value(receiver)?;
+            if tv.is_nan() {
+                Ok(JsValue::new_float64(f64::NAN))
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                let offset = crate::date::get_timezone_offset(tv as i64);
+                Ok(JsValue::new_float64(f64::from(offset)))
+            }
+        }
+        MethodId::DateValueOf => {
+            let tv = get_date_time_value(receiver)?;
+            Ok(JsValue::new_float64(tv))
+        }
+        // Date string conversion
+        MethodId::DateToString => dispatch_date_format(
+            receiver,
+            crate::date::DateFmt::Local,
+            crate::date::DatePart::Both,
+            false,
+        ),
+        MethodId::DateToDateString => dispatch_date_format(
+            receiver,
+            crate::date::DateFmt::Local,
+            crate::date::DatePart::Date,
+            false,
+        ),
+        MethodId::DateToTimeString => dispatch_date_format(
+            receiver,
+            crate::date::DateFmt::Local,
+            crate::date::DatePart::Time,
+            false,
+        ),
+        MethodId::DateToISOString => dispatch_date_format(
+            receiver,
+            crate::date::DateFmt::Iso,
+            crate::date::DatePart::Both,
+            true,
+        ),
+        MethodId::DateToUTCString => dispatch_date_format(
+            receiver,
+            crate::date::DateFmt::Utc,
+            crate::date::DatePart::Both,
+            false,
+        ),
+        MethodId::DateToJSON => dispatch_date_to_json(receiver),
+        MethodId::DateToLocaleDateString => dispatch_date_format(
+            receiver,
+            crate::date::DateFmt::Locale,
+            crate::date::DatePart::Date,
+            false,
+        ),
+        MethodId::DateToLocaleString => dispatch_date_format(
+            receiver,
+            crate::date::DateFmt::Locale,
+            crate::date::DatePart::Both,
+            false,
+        ),
+        MethodId::DateToLocaleTimeString => dispatch_date_format(
+            receiver,
+            crate::date::DateFmt::Locale,
+            crate::date::DatePart::Time,
+            false,
+        ),
+        MethodId::DateToPrimitive => {
+            // [Symbol.toPrimitive](hint): "default"/"string" → toString, "number" → valueOf
+            let hint = to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+            match hint.as_str() {
+                "number" | "integer" => {
+                    let tv = get_date_time_value(receiver)?;
+                    Ok(JsValue::new_float64(tv))
+                }
+                "string" | "default" => dispatch_date_format(
+                    receiver,
+                    crate::date::DateFmt::Local,
+                    crate::date::DatePart::Both,
+                    false,
+                ),
+                _ => Err(JsError::Type("invalid hint".into())),
+            }
+        }
+    }
+}
+
+fn dispatch_date_getter(
+    receiver: JsValue,
+    field_index: usize,
+    is_local: bool,
+) -> Result<JsValue, JsError> {
+    let tv = get_date_time_value(receiver)?;
+    Ok(JsValue::new_float64(crate::date::get_field(
+        tv,
+        field_index,
+        is_local,
+    )))
+}
+
+fn dispatch_date_setter(
+    receiver: JsValue,
+    first_field: usize,
+    end_field: usize,
+    is_local: bool,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let tv = get_date_time_value(receiver)?;
+    let nums: Vec<f64> = args.iter().map(|a| to_number(*a)).collect();
+    let new_tv = crate::date::set_fields(tv, first_field, end_field, is_local, &nums);
+    set_date_time_value(receiver, new_tv)?;
+    Ok(JsValue::new_float64(new_tv))
+}
+
+fn dispatch_date_format(
+    receiver: JsValue,
+    fmt: crate::date::DateFmt,
+    part: crate::date::DatePart,
+    throw_on_nan: bool,
+) -> Result<JsValue, JsError> {
+    let tv = get_date_time_value(receiver)?;
+    match crate::date::format_date(tv, fmt, part) {
+        Some(s) => Ok(make_string_value(&s)),
+        None => {
+            if throw_on_nan {
+                Err(JsError::Range("Invalid time value".into()))
+            } else {
+                Ok(make_string_value("Invalid Date"))
+            }
+        }
+    }
+}
+
+fn dispatch_date_to_json(receiver: JsValue) -> Result<JsValue, JsError> {
+    let tv = get_date_time_value(receiver)?;
+    if tv.is_nan() || tv.is_infinite() {
+        return Ok(JsValue::NULL);
+    }
+    match crate::date::format_date(tv, crate::date::DateFmt::Iso, crate::date::DatePart::Both) {
+        Some(s) => Ok(make_string_value(&s)),
+        None => Ok(JsValue::NULL),
     }
 }
 
@@ -3643,6 +3842,17 @@ fn call_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<
             Ok(JsValue::new_ptr(JsTag::Symbol, ptr))
         }
         id if id == BuiltinFn::BigInt as usize => convert_to_bigint(arg0),
+        id if id == BuiltinFn::Date as usize => {
+            // Date() called without new: return string like new Date().toString()
+            let tv = crate::date::date_now();
+            let s = crate::date::format_date(
+                tv,
+                crate::date::DateFmt::Local,
+                crate::date::DatePart::Both,
+            )
+            .unwrap_or_else(|| "Invalid Date".to_owned());
+            Ok(make_string_value(&s))
+        }
         _ => Err(JsError::Type("not a function".into())),
     }
 }
@@ -3802,6 +4012,7 @@ fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<J
         }
         id if id == BuiltinFn::Map as usize => Ok(make_empty_map(runtime)),
         id if id == BuiltinFn::Set as usize => Ok(make_empty_set(runtime)),
+        id if id == BuiltinFn::Date as usize => construct_date(runtime, args),
         id if id == BuiltinFn::ArrayBuffer as usize => construct_array_buffer(runtime, args),
         id if id == BuiltinFn::DataView as usize => construct_data_view(runtime, args),
         id if TypedArrayKind::from_builtin(id).is_some() => {
@@ -3824,6 +4035,74 @@ fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<J
 pub(crate) fn leak_object(runtime: &mut JsRuntime, obj: JsObject) -> JsValue {
     let ptr = runtime.alloc_object(obj).cast::<u8>();
     JsValue::new_ptr(JsTag::Object, ptr)
+}
+
+/// Construct a Date object from `new Date(...)` arguments.
+fn construct_date(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
+    use crate::date;
+
+    let tv = if args.is_empty() {
+        // new Date() — current time
+        date::date_now()
+    } else if args.len() == 1 {
+        // new Date(value)
+        let arg0 = args[0];
+        if arg0.is_object() {
+            // If the argument is a Date, copy its time value
+            if let Some(ptr) = arg0.as_ptr() {
+                let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+                if let ObjectData::Date(t) = obj.data() {
+                    date::time_clip(*t)
+                } else {
+                    let n = to_number(arg0);
+                    date::time_clip(n)
+                }
+            } else {
+                let n = to_number(arg0);
+                date::time_clip(n)
+            }
+        } else if arg0.is_string() {
+            let s = to_string(arg0);
+            date::parse_date_string(&s)
+        } else {
+            let n = to_number(arg0);
+            date::time_clip(n)
+        }
+    } else {
+        // new Date(year, month, date?, hours?, minutes?, seconds?, ms?)
+        let mut nums = Vec::with_capacity(args.len().min(7));
+        for arg in args.iter().take(7) {
+            nums.push(to_number(*arg));
+        }
+        date::construct_from_fields(&nums)
+    };
+
+    let shape = rjs_core::Shape::new(None);
+    let obj = JsObject::with_data(shape, rjs_core::CLASS_DATE, ObjectData::Date(tv));
+    Ok(leak_object(runtime, obj))
+}
+
+/// Extract the time value from a Date object, or return a TypeError.
+fn get_date_time_value(receiver: JsValue) -> Result<f64, JsError> {
+    if let Some(ptr) = receiver.as_ptr() {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let ObjectData::Date(tv) = obj.data() {
+            return Ok(*tv);
+        }
+    }
+    Err(JsError::Type("not a Date object".into()))
+}
+
+/// Set the time value on a Date object and return the new time value.
+fn set_date_time_value(receiver: JsValue, new_tv: f64) -> Result<f64, JsError> {
+    if let Some(ptr) = receiver.as_ptr() {
+        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        if let ObjectData::Date(tv) = obj.data_mut() {
+            *tv = new_tv;
+            return Ok(new_tv);
+        }
+    }
+    Err(JsError::Type("not a Date object".into()))
 }
 
 fn construct_array_buffer(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
