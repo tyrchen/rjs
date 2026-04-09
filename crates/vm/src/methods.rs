@@ -108,6 +108,41 @@ pub enum MethodId {
     SetValues = 164,
     SetEntries = 165,
     SetForEach = 166,
+    // TypedArray instance methods
+    TypedArraySet = 180,
+    TypedArraySubarray = 181,
+    TypedArraySlice = 182,
+    TypedArrayFill = 183,
+    TypedArrayCopyWithin = 184,
+    TypedArrayIndexOf = 185,
+    TypedArrayLastIndexOf = 186,
+    TypedArrayIncludes = 187,
+    TypedArrayJoin = 188,
+    TypedArrayReverse = 189,
+    TypedArrayForEach = 190,
+    TypedArrayKeys = 191,
+    TypedArrayValues = 192,
+    TypedArrayEntries = 193,
+    TypedArrayMap = 194,
+    TypedArrayFilter = 195,
+    TypedArrayReduce = 196,
+    TypedArrayReduceRight = 197,
+    TypedArrayEvery = 198,
+    TypedArraySome = 199,
+    TypedArrayFind = 200,
+    TypedArrayFindIndex = 201,
+    TypedArrayFindLast = 202,
+    TypedArrayFindLastIndex = 203,
+    TypedArraySort = 204,
+    TypedArrayToSorted = 205,
+    TypedArrayToReversed = 206,
+    TypedArrayWith = 207,
+    TypedArrayAt = 208,
+    TypedArrayToString = 209,
+    TypedArrayToLocaleString = 210,
+    // TypedArray static methods
+    TypedArrayFrom = 220,
+    TypedArrayOf = 221,
 }
 
 /// Create a `JsValue` representing a bound built-in method.
@@ -123,7 +158,7 @@ pub fn extract_method_id(val: JsValue) -> Option<MethodId> {
         return None;
     }
     let idx = val.as_ptr().map_or(0, |p| p as usize);
-    if !(BOUND_METHOD_MARKER..BOUND_METHOD_MARKER + 256).contains(&idx) {
+    if !(BOUND_METHOD_MARKER..BOUND_METHOD_MARKER + 512).contains(&idx) {
         return None;
     }
     let id = idx - BOUND_METHOD_MARKER;
@@ -210,6 +245,39 @@ fn method_id_from_u16(id: u16) -> Option<MethodId> {
         164 => Some(MethodId::SetValues),
         165 => Some(MethodId::SetEntries),
         166 => Some(MethodId::SetForEach),
+        180 => Some(MethodId::TypedArraySet),
+        181 => Some(MethodId::TypedArraySubarray),
+        182 => Some(MethodId::TypedArraySlice),
+        183 => Some(MethodId::TypedArrayFill),
+        184 => Some(MethodId::TypedArrayCopyWithin),
+        185 => Some(MethodId::TypedArrayIndexOf),
+        186 => Some(MethodId::TypedArrayLastIndexOf),
+        187 => Some(MethodId::TypedArrayIncludes),
+        188 => Some(MethodId::TypedArrayJoin),
+        189 => Some(MethodId::TypedArrayReverse),
+        190 => Some(MethodId::TypedArrayForEach),
+        191 => Some(MethodId::TypedArrayKeys),
+        192 => Some(MethodId::TypedArrayValues),
+        193 => Some(MethodId::TypedArrayEntries),
+        194 => Some(MethodId::TypedArrayMap),
+        195 => Some(MethodId::TypedArrayFilter),
+        196 => Some(MethodId::TypedArrayReduce),
+        197 => Some(MethodId::TypedArrayReduceRight),
+        198 => Some(MethodId::TypedArrayEvery),
+        199 => Some(MethodId::TypedArraySome),
+        200 => Some(MethodId::TypedArrayFind),
+        201 => Some(MethodId::TypedArrayFindIndex),
+        202 => Some(MethodId::TypedArrayFindLast),
+        203 => Some(MethodId::TypedArrayFindLastIndex),
+        204 => Some(MethodId::TypedArraySort),
+        205 => Some(MethodId::TypedArrayToSorted),
+        206 => Some(MethodId::TypedArrayToReversed),
+        207 => Some(MethodId::TypedArrayWith),
+        208 => Some(MethodId::TypedArrayAt),
+        209 => Some(MethodId::TypedArrayToString),
+        210 => Some(MethodId::TypedArrayToLocaleString),
+        220 => Some(MethodId::TypedArrayFrom),
+        221 => Some(MethodId::TypedArrayOf),
         _ => None,
     }
 }
@@ -303,6 +371,13 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
             "forEach" => return Some(make_method_value(MethodId::SetForEach)),
             _ => {}
         }
+    }
+
+    // TypedArray instance methods
+    if obj.has_own_property_by_name("$$is_typed_array")
+        && let Some(v) = resolve_typed_array_method(name)
+    {
+        return Some(v);
     }
 
     // Iterator instance method (detected via `$$iter_kind` marker)
@@ -417,6 +492,53 @@ pub fn resolve_number_static(name: &str) -> Option<JsValue> {
         "NEGATIVE_INFINITY" => Some(JsValue::new_float64(f64::NEG_INFINITY)),
         "NaN" => Some(JsValue::new_float64(f64::NAN)),
         "EPSILON" => Some(JsValue::new_float64(f64::EPSILON)),
+        _ => None,
+    }
+}
+
+/// Resolve a property name on a typed array object to a built-in method.
+fn resolve_typed_array_method(name: &str) -> Option<JsValue> {
+    match name {
+        "set" => Some(make_method_value(MethodId::TypedArraySet)),
+        "subarray" => Some(make_method_value(MethodId::TypedArraySubarray)),
+        "slice" => Some(make_method_value(MethodId::TypedArraySlice)),
+        "fill" => Some(make_method_value(MethodId::TypedArrayFill)),
+        "copyWithin" => Some(make_method_value(MethodId::TypedArrayCopyWithin)),
+        "indexOf" => Some(make_method_value(MethodId::TypedArrayIndexOf)),
+        "lastIndexOf" => Some(make_method_value(MethodId::TypedArrayLastIndexOf)),
+        "includes" => Some(make_method_value(MethodId::TypedArrayIncludes)),
+        "join" => Some(make_method_value(MethodId::TypedArrayJoin)),
+        "reverse" => Some(make_method_value(MethodId::TypedArrayReverse)),
+        "forEach" => Some(make_method_value(MethodId::TypedArrayForEach)),
+        "keys" => Some(make_method_value(MethodId::TypedArrayKeys)),
+        "values" => Some(make_method_value(MethodId::TypedArrayValues)),
+        "entries" => Some(make_method_value(MethodId::TypedArrayEntries)),
+        "map" => Some(make_method_value(MethodId::TypedArrayMap)),
+        "filter" => Some(make_method_value(MethodId::TypedArrayFilter)),
+        "reduce" => Some(make_method_value(MethodId::TypedArrayReduce)),
+        "reduceRight" => Some(make_method_value(MethodId::TypedArrayReduceRight)),
+        "every" => Some(make_method_value(MethodId::TypedArrayEvery)),
+        "some" => Some(make_method_value(MethodId::TypedArraySome)),
+        "find" => Some(make_method_value(MethodId::TypedArrayFind)),
+        "findIndex" => Some(make_method_value(MethodId::TypedArrayFindIndex)),
+        "findLast" => Some(make_method_value(MethodId::TypedArrayFindLast)),
+        "findLastIndex" => Some(make_method_value(MethodId::TypedArrayFindLastIndex)),
+        "sort" => Some(make_method_value(MethodId::TypedArraySort)),
+        "toSorted" => Some(make_method_value(MethodId::TypedArrayToSorted)),
+        "toReversed" => Some(make_method_value(MethodId::TypedArrayToReversed)),
+        "with" => Some(make_method_value(MethodId::TypedArrayWith)),
+        "at" => Some(make_method_value(MethodId::TypedArrayAt)),
+        "toString" => Some(make_method_value(MethodId::TypedArrayToString)),
+        "toLocaleString" => Some(make_method_value(MethodId::TypedArrayToLocaleString)),
+        _ => None,
+    }
+}
+
+/// Resolve a property access on a TypedArray constructor (e.g., `Uint8Array.from`).
+pub fn resolve_typed_array_static(name: &str) -> Option<JsValue> {
+    match name {
+        "from" => Some(make_method_value(MethodId::TypedArrayFrom)),
+        "of" => Some(make_method_value(MethodId::TypedArrayOf)),
         _ => None,
     }
 }

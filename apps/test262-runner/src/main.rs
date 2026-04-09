@@ -51,6 +51,13 @@ const MINIMAL_HARNESS: &str = concat!(
     "function $assertThrows(expectedErrorConstructor, func, message) { var threw = false; try { \
      func(); } catch(e) { threw = true; } if (!threw) { throw new Test262Error(message || \
      \"Expected a throw\"); } }\n",
+    "function $assertCompareArray(actual, expected, message) { if (actual.length !== \
+     expected.length) { throw new Test262Error(message || \"array lengths differ\"); } for (var i \
+     = 0; i < actual.length; i++) { if (actual[i] !== expected[i]) { if (!(actual[i] !== \
+     actual[i] && expected[i] !== expected[i])) { throw new Test262Error(message || \"array \
+     element \" + i + \" differs\"); } } } }\n",
+    "function $assertIsSameValue(a, b) { if (a === b) { return a !== 0 || 1 / a === 1 / b; } \
+     return a !== a && b !== b; }\n",
     "function verifyProperty(obj, name, desc) {\n",
     "  var actual = Object.getOwnPropertyDescriptor(obj, name);\n",
     "  if (actual === undefined) { throw new Test262Error(\"property \" + name + \" not found\"); \
@@ -82,6 +89,44 @@ const MINIMAL_HARNESS: &str = concat!(
      if (!d || !d.configurable) { throw new Test262Error(name + \" not configurable\"); } }\n",
     "function verifyNotConfigurable(obj, name) { var d = Object.getOwnPropertyDescriptor(obj, \
      name); if (!d || d.configurable) { throw new Test262Error(name + \" is configurable\"); } }\n",
+    // Simplified testTypedArray.js harness for TypedArray tests
+    "var typedArrayConstructors = [Float64Array, Float32Array, Int32Array, Int16Array, Int8Array, \
+     Uint32Array, Uint16Array, Uint8Array, Uint8ClampedArray];\n",
+    "var bigIntArrayConstructors = [BigInt64Array, BigUint64Array];\n",
+    "var floatArrayConstructors = [Float64Array, Float32Array];\n",
+    "var intArrayConstructors = [Int32Array, Int16Array, Int8Array, Uint32Array, Uint16Array, \
+     Uint8Array, Uint8ClampedArray];\n",
+    "var nonClampedIntArrayConstructors = [Int32Array, Int16Array, Int8Array, Uint32Array, \
+     Uint16Array, Uint8Array];\n",
+    "var allTypedArrayConstructors = [Float64Array, Float32Array, Int32Array, Int16Array, \
+     Int8Array, Uint32Array, Uint16Array, Uint8Array, Uint8ClampedArray, BigInt64Array, \
+     BigUint64Array];\n",
+    "function testWithTypedArrayConstructors(f, ctors) {\nvar arr = ctors || \
+     typedArrayConstructors;\nfor (var i = 0; i < arr.length; i++) {\nvar TA = arr[i];\nvar \
+     factory = function(x) { return x; };\ntry { f(TA, factory); } catch(e) {\ne.message += ' \
+     (Testing with ' + TA.name + '.)';\nthrow e;\n}\n}\n}\n",
+    "function testWithBigIntTypedArrayConstructors(f, ctors) {\nvar arr = ctors || \
+     bigIntArrayConstructors;\nfor (var i = 0; i < arr.length; i++) {\nvar TA = arr[i];\nvar \
+     factory = function(x) { return x; };\ntry { f(TA, factory); } catch(e) {\ne.message += ' \
+     (Testing with ' + TA.name + '.)';\nthrow e;\n}\n}\n}\n",
+    "function testWithAllTypedArrayConstructors(f, ctors) {\nvar arr = ctors || \
+     allTypedArrayConstructors;\nfor (var i = 0; i < arr.length; i++) {\nvar TA = arr[i];\nvar \
+     factory = function(x) { return x; };\ntry { f(TA, factory); } catch(e) {\ne.message += ' \
+     (Testing with ' + TA.name + '.)';\nthrow e;\n}\n}\n}\n",
+    "function isFloatTypedArrayConstructor(arg) {\nreturn arg === Float64Array || arg === \
+     Float32Array;\n}\n",
+    "function floatTypedArrayConstructorPrecision(FA) {\nif (FA === Float32Array) return \
+     'single';\nif (FA === Float64Array) return 'double';\nthrow new Error('not a float typed \
+     array');\n}\n",
+    "function compareArray(a, b) {\nif (a.length !== b.length) return false;\nfor (var i = 0; i < \
+     a.length; i++) {\nif (a[i] !== b[i]) {\nif (!(a[i] !== a[i] && b[i] !== b[i])) return \
+     false;\n}\n}\nreturn true;\n}\n",
+    "function testTypedArrayConversions(byteConversionValues, fn2) \
+     {\ntestWithTypedArrayConstructors(function(TA) {\nvar name = TA.name;\nif (name.length > 5) \
+     name = name.substring(0, name.length - 5);\nvar values = byteConversionValues.values;\nvar \
+     expected = byteConversionValues.expected;\nfor (var j = 0; j < values.length; j++) {\nvar \
+     exp = expected[name] ? expected[name][j] : 0;\nvar initial = (exp === 0) ? 1 : 0;\nfn2(TA, \
+     values[j], exp, initial);\n}\n});\n}\n",
 );
 
 // ---------------------------------------------------------------------------
