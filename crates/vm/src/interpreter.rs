@@ -4,8 +4,7 @@
 //! using a stack-based virtual machine. It handles arithmetic, comparisons,
 //! control flow, variable access, and basic object operations.
 
-use std::collections::HashMap;
-use std::fmt::Write;
+use std::{collections::HashMap, fmt::Write};
 
 use rjs_core::{
     Job, JsBigInt, JsContext, JsError, JsObject, JsRuntime, JsString, JsSymbol, JsTag, JsValue,
@@ -1094,12 +1093,8 @@ fn resolve_builtin_global(name: &str) -> Option<JsValue> {
         "Float64Array" => Some(make_builtin_fn_value(BuiltinFn::Float64Array)),
         "BigInt64Array" => Some(make_builtin_fn_value(BuiltinFn::BigInt64Array)),
         "BigUint64Array" => Some(make_builtin_fn_value(BuiltinFn::BigUint64Array)),
-        "encodeURIComponent" => {
-            Some(methods::make_method_value(MethodId::EncodeURIComponent))
-        }
-        "decodeURIComponent" => {
-            Some(methods::make_method_value(MethodId::DecodeURIComponent))
-        }
+        "encodeURIComponent" => Some(methods::make_method_value(MethodId::EncodeURIComponent)),
+        "decodeURIComponent" => Some(methods::make_method_value(MethodId::DecodeURIComponent)),
         "encodeURI" => Some(methods::make_method_value(MethodId::EncodeURI)),
         "decodeURI" => Some(methods::make_method_value(MethodId::DecodeURI)),
         _ => None,
@@ -1419,10 +1414,11 @@ fn exec_get_prop(
         match name.as_str() {
             "description" => {
                 if let Some(sym) = as_symbol(obj_val) {
-                    state.stack.push(sym.description.as_ref().map_or(
-                        JsValue::UNDEFINED,
-                        |d| methods::make_string_value(d),
-                    ));
+                    state.stack.push(
+                        sym.description
+                            .as_ref()
+                            .map_or(JsValue::UNDEFINED, |d| methods::make_string_value(d)),
+                    );
                 } else {
                     state.stack.push(JsValue::UNDEFINED);
                 }
@@ -3925,16 +3921,7 @@ fn decode_percent_encoded(s: &str, preserve_reserved: bool) -> Option<String> {
             if preserve_reserved
                 && matches!(
                     byte_val,
-                    b';' | b'/'
-                        | b'?'
-                        | b':'
-                        | b'@'
-                        | b'&'
-                        | b'='
-                        | b'+'
-                        | b'$'
-                        | b','
-                        | b'#'
+                    b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b',' | b'#'
                 )
             {
                 result.extend_from_slice(&bytes[i..i + 3]);
@@ -3975,7 +3962,9 @@ fn dispatch_bigint_as_uint_n(args: &[JsValue]) -> Result<JsValue, JsError> {
     let bigint_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let bits = value_to_number(bits_val);
     if !(0.0..=128.0).contains(&bits) || bits.fract() != 0.0 {
-        return Err(JsError::Range("Invalid bit count for BigInt.asUintN".into()));
+        return Err(JsError::Range(
+            "Invalid bit count for BigInt.asUintN".into(),
+        ));
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let bits = bits as u32;
@@ -4214,7 +4203,9 @@ fn to_number_i64(val: JsValue) -> i64 {
             0
         } else {
             #[allow(clippy::cast_possible_truncation)]
-            { f as i64 }
+            {
+                f as i64
+            }
         }
     })
 }
@@ -6928,13 +6919,14 @@ fn apply_property_descriptor(
     // Accessor and data descriptor fields are mutually exclusive
     if is_accessor_desc && is_data_desc {
         return Err(JsError::Type(
-            "Invalid property descriptor. Cannot both specify accessors and a value or writable attribute"
+            "Invalid property descriptor. Cannot both specify accessors and a value or writable \
+             attribute"
                 .into(),
         ));
     }
 
-    let existing = obj.has_own_property_by_name(prop_name)
-        || obj.get_own_accessor(prop_name).is_some();
+    let existing =
+        obj.has_own_property_by_name(prop_name) || obj.get_own_accessor(prop_name).is_some();
 
     if existing {
         let old_flags = obj.get_property_flags(prop_name);
@@ -6957,9 +6949,7 @@ fn apply_property_descriptor(
                     .is_some_and(is_truthy);
                 let old_enum = old_flags.contains(PropertyFlags::ENUMERABLE);
                 if new_enum != old_enum {
-                    return Err(JsError::Type(
-                        "Cannot redefine property: enumerable".into(),
-                    ));
+                    return Err(JsError::Type("Cannot redefine property: enumerable".into()));
                 }
             }
 
@@ -6984,9 +6974,7 @@ fn apply_property_descriptor(
                             .get_own_property_by_name("writable")
                             .is_some_and(is_truthy)
                     {
-                        return Err(JsError::Type(
-                            "Cannot redefine property: writable".into(),
-                        ));
+                        return Err(JsError::Type("Cannot redefine property: writable".into()));
                     }
                     // Cannot change value
                     if has_value {
@@ -6997,9 +6985,7 @@ fn apply_property_descriptor(
                             .get_own_property_by_name(prop_name)
                             .unwrap_or(JsValue::UNDEFINED);
                         if !same_value(new_val, old_val) {
-                            return Err(JsError::Type(
-                                "Cannot redefine property: value".into(),
-                            ));
+                            return Err(JsError::Type("Cannot redefine property: value".into()));
                         }
                     }
                 }
@@ -7011,9 +6997,7 @@ fn apply_property_descriptor(
                             .get_own_property_by_name("get")
                             .unwrap_or(JsValue::UNDEFINED);
                         if new_get.as_ptr() != old_get.as_ptr() || new_get.tag() != old_get.tag() {
-                            return Err(JsError::Type(
-                                "Cannot redefine property: getter".into(),
-                            ));
+                            return Err(JsError::Type("Cannot redefine property: getter".into()));
                         }
                     }
                     if has_set {
@@ -7021,9 +7005,7 @@ fn apply_property_descriptor(
                             .get_own_property_by_name("set")
                             .unwrap_or(JsValue::UNDEFINED);
                         if new_set.as_ptr() != old_set.as_ptr() || new_set.tag() != old_set.tag() {
-                            return Err(JsError::Type(
-                                "Cannot redefine property: setter".into(),
-                            ));
+                            return Err(JsError::Type("Cannot redefine property: setter".into()));
                         }
                     }
                 }
@@ -7045,7 +7027,11 @@ fn apply_property_descriptor(
             .unwrap_or(JsValue::UNDEFINED);
 
         // If converting from data to accessor, remove the data property
-        if existing && !obj.get_property_flags(prop_name).contains(PropertyFlags::GETSET) {
+        if existing
+            && !obj
+                .get_property_flags(prop_name)
+                .contains(PropertyFlags::GETSET)
+        {
             obj.remove_data_property(prop_name);
         }
 
@@ -7087,7 +7073,11 @@ fn apply_property_descriptor(
         let value = desc.get_own_property_by_name("value");
 
         // If converting from accessor to data, remove the accessor
-        if existing && obj.get_property_flags(prop_name).contains(PropertyFlags::GETSET) {
+        if existing
+            && obj
+                .get_property_flags(prop_name)
+                .contains(PropertyFlags::GETSET)
+        {
             obj.remove_accessor_property(prop_name);
         }
 

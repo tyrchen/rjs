@@ -904,9 +904,7 @@ pub fn resolve_object_static(name: &str) -> Option<JsValue> {
             Some(make_method_value(MethodId::ObjectGetOwnPropertyDescriptors))
         }
         "getOwnPropertyNames" => Some(make_method_value(MethodId::ObjectGetOwnPropertyNames)),
-        "getOwnPropertySymbols" => {
-            Some(make_method_value(MethodId::ObjectGetOwnPropertySymbols))
-        }
+        "getOwnPropertySymbols" => Some(make_method_value(MethodId::ObjectGetOwnPropertySymbols)),
         "getPrototypeOf" => Some(make_method_value(MethodId::ObjectGetPrototypeOf)),
         "setPrototypeOf" => Some(make_method_value(MethodId::ObjectSetPrototypeOf)),
         "assign" => Some(make_method_value(MethodId::ObjectAssign)),
