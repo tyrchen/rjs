@@ -102,6 +102,11 @@ enum BuiltinFn {
     BigUint64Array = 52,
     // RegExp constructor
     RegExp = 55,
+    // Weak collections
+    WeakMap = 56,
+    WeakSet = 57,
+    WeakRef = 58,
+    FinalizationRegistry = 59,
 }
 
 /// TypedArray element kinds. The numeric value is encoded as a property on the
@@ -1091,6 +1096,10 @@ fn resolve_builtin_global(name: &str) -> Option<JsValue> {
         "Date" => Some(make_builtin_fn_value(BuiltinFn::Date)),
         "Map" => Some(make_builtin_fn_value(BuiltinFn::Map)),
         "Set" => Some(make_builtin_fn_value(BuiltinFn::Set)),
+        "WeakMap" => Some(make_builtin_fn_value(BuiltinFn::WeakMap)),
+        "WeakSet" => Some(make_builtin_fn_value(BuiltinFn::WeakSet)),
+        "WeakRef" => Some(make_builtin_fn_value(BuiltinFn::WeakRef)),
+        "FinalizationRegistry" => Some(make_builtin_fn_value(BuiltinFn::FinalizationRegistry)),
         "Promise" => Some(make_builtin_fn_value(BuiltinFn::Promise)),
         "RegExp" => Some(make_builtin_fn_value(BuiltinFn::RegExp)),
         "ArrayBuffer" => Some(make_builtin_fn_value(BuiltinFn::ArrayBuffer)),
@@ -1241,6 +1250,8 @@ fn is_known_global(name: &str) -> bool {
             | "Reflect"
             | "WeakMap"
             | "WeakSet"
+            | "WeakRef"
+            | "FinalizationRegistry"
             | "ArrayBuffer"
             | "SharedArrayBuffer"
             | "DataView"
@@ -3456,6 +3467,20 @@ fn dispatch_method(
             ITER_KIND_SET_ENTRIES,
         )),
         MethodId::SetForEach => dispatch_set_foreach(receiver, args, state, ctx, runtime),
+        // WeakMap instance methods
+        MethodId::WeakMapGet => Ok(dispatch_weakmap_get(receiver, args)),
+        MethodId::WeakMapSet => dispatch_weakmap_set(receiver, args),
+        MethodId::WeakMapHas => Ok(dispatch_weakmap_has(receiver, args)),
+        MethodId::WeakMapDelete => Ok(dispatch_weakmap_delete(receiver, args)),
+        // WeakSet instance methods
+        MethodId::WeakSetAdd => dispatch_weakset_add(receiver, args),
+        MethodId::WeakSetHas => Ok(dispatch_weakset_has(receiver, args)),
+        MethodId::WeakSetDelete => Ok(dispatch_weakset_delete(receiver, args)),
+        // WeakRef instance method
+        MethodId::WeakRefDeref => Ok(dispatch_weakref_deref(receiver)),
+        // FinalizationRegistry instance methods
+        MethodId::FinRegRegister => Ok(dispatch_finreg_register(receiver, args)),
+        MethodId::FinRegUnregister => Ok(dispatch_finreg_unregister(receiver, args)),
         // TypedArray instance methods
         MethodId::TypedArraySet => dispatch_ta_set(receiver, args),
         MethodId::TypedArraySubarray => dispatch_ta_subarray(runtime, receiver, args),
@@ -8777,6 +8802,12 @@ fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<J
         }
         id if id == BuiltinFn::Map as usize => Ok(make_empty_map(runtime)),
         id if id == BuiltinFn::Set as usize => Ok(make_empty_set(runtime)),
+        id if id == BuiltinFn::WeakMap as usize => Ok(make_empty_weak_map(runtime)),
+        id if id == BuiltinFn::WeakSet as usize => Ok(make_empty_weak_set(runtime)),
+        id if id == BuiltinFn::WeakRef as usize => construct_weak_ref(runtime, args),
+        id if id == BuiltinFn::FinalizationRegistry as usize => {
+            construct_finalization_registry(runtime, args)
+        }
         id if id == BuiltinFn::Function as usize => new_function_constructor(runtime, args),
         id if id == BuiltinFn::RegExp as usize => construct_regexp(runtime, args),
         id if id == BuiltinFn::Date as usize => construct_date(runtime, args),
@@ -10662,6 +10693,26 @@ fn exec_call_new(
             }
             if builtin_id == BuiltinFn::Set as usize {
                 let result = construct_set(&args, state, ctx, runtime)?;
+                state.stack.push(result);
+                return Ok(());
+            }
+            if builtin_id == BuiltinFn::WeakMap as usize {
+                let result = construct_weak_map(&args, state, ctx, runtime)?;
+                state.stack.push(result);
+                return Ok(());
+            }
+            if builtin_id == BuiltinFn::WeakSet as usize {
+                let result = construct_weak_set(&args, state, ctx, runtime)?;
+                state.stack.push(result);
+                return Ok(());
+            }
+            if builtin_id == BuiltinFn::WeakRef as usize {
+                let result = construct_weak_ref(runtime, &args)?;
+                state.stack.push(result);
+                return Ok(());
+            }
+            if builtin_id == BuiltinFn::FinalizationRegistry as usize {
+                let result = construct_finalization_registry(runtime, &args)?;
                 state.stack.push(result);
                 return Ok(());
             }
@@ -12950,6 +13001,439 @@ fn dispatch_set_foreach(
         call_js_function(callback, &[v, v, receiver], state, ctx, runtime)?;
     }
     Ok(JsValue::UNDEFINED)
+}
+
+// ---------------------------------------------------------------------------
+// WeakMap / WeakSet / WeakRef / FinalizationRegistry
+// ---------------------------------------------------------------------------
+
+fn make_empty_weak_map(runtime: &mut JsRuntime) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    let entries = create_array_from_values(runtime, &[]);
+    obj.set_property_by_name("$$weakmap_data".to_owned(), entries);
+    leak_object(runtime, obj)
+}
+
+fn make_empty_weak_set(runtime: &mut JsRuntime) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    let entries = create_array_from_values(runtime, &[]);
+    obj.set_property_by_name("$$weakset_data".to_owned(), entries);
+    leak_object(runtime, obj)
+}
+
+fn construct_weak_map(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let wm = make_empty_weak_map(runtime);
+    let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if arg0.is_null_or_undefined() {
+        return Ok(wm);
+    }
+    // Accept iterable of [key, value] pairs.
+    let iter = get_iterator(arg0, state, ctx, runtime)?;
+    loop {
+        let result = iterator_next(iter, state, ctx, runtime)?;
+        let result_obj = match obj_ref(result) {
+            Some(o) => o,
+            None => break,
+        };
+        let done = result_obj
+            .get_own_property_by_name("done")
+            .map(is_truthy)
+            .unwrap_or(true);
+        if done {
+            break;
+        }
+        let entry = result_obj
+            .get_own_property_by_name("value")
+            .unwrap_or(JsValue::UNDEFINED);
+        let entry_obj = match obj_ref(entry) {
+            Some(o) => o,
+            None => continue,
+        };
+        let key = entry_obj
+            .get_own_property_by_name("0")
+            .unwrap_or(JsValue::UNDEFINED);
+        let value = entry_obj
+            .get_own_property_by_name("1")
+            .unwrap_or(JsValue::UNDEFINED);
+        if !key.is_object() {
+            return Err(JsError::Type(
+                "Invalid value used as weak map key".to_owned(),
+            ));
+        }
+        weakmap_set_entry(wm, key, value);
+    }
+    Ok(wm)
+}
+
+fn construct_weak_set(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let ws = make_empty_weak_set(runtime);
+    let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if arg0.is_null_or_undefined() {
+        return Ok(ws);
+    }
+    let iter = get_iterator(arg0, state, ctx, runtime)?;
+    loop {
+        let result = iterator_next(iter, state, ctx, runtime)?;
+        let result_obj = match obj_ref(result) {
+            Some(o) => o,
+            None => break,
+        };
+        let done = result_obj
+            .get_own_property_by_name("done")
+            .map(is_truthy)
+            .unwrap_or(true);
+        if done {
+            break;
+        }
+        let value = result_obj
+            .get_own_property_by_name("value")
+            .unwrap_or(JsValue::UNDEFINED);
+        if !value.is_object() {
+            return Err(JsError::Type(
+                "Invalid value used in weak set".to_owned(),
+            ));
+        }
+        weakset_add_entry(ws, value);
+    }
+    Ok(ws)
+}
+
+fn construct_weak_ref(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !target.is_object() {
+        return Err(JsError::Type(
+            "WeakRef target must be an object".to_owned(),
+        ));
+    }
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    obj.set_property_by_name("$$weakref_target".to_owned(), target);
+    Ok(leak_object(runtime, obj))
+}
+
+fn construct_finalization_registry(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(callback) {
+        return Err(JsError::Type(
+            "FinalizationRegistry requires a callable argument".to_owned(),
+        ));
+    }
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    obj.set_property_by_name("$$finreg_callback".to_owned(), callback);
+    let entries = create_array_from_values(runtime, &[]);
+    obj.set_property_by_name("$$finreg_entries".to_owned(), entries);
+    Ok(leak_object(runtime, obj))
+}
+
+/// Internal: find key in WeakMap entries by reference identity.
+fn weakmap_find_key(entries: &JsObject, key: JsValue) -> Option<i32> {
+    let len = get_array_length(entries);
+    let mut i = 0;
+    while i < len {
+        let k = entries
+            .get_own_property_by_name(&i.to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        if same_value_zero(k, key) {
+            return Some(i);
+        }
+        i += 2;
+    }
+    None
+}
+
+fn weakmap_set_entry(wm: JsValue, key: JsValue, value: JsValue) {
+    let wm_obj = match obj_mut(wm) {
+        Some(o) => o,
+        None => return,
+    };
+    let entries_val = wm_obj
+        .get_own_property_by_name("$$weakmap_data")
+        .unwrap_or(JsValue::UNDEFINED);
+    let entries = match obj_mut(entries_val) {
+        Some(e) => e,
+        None => return,
+    };
+    if let Some(idx) = weakmap_find_key(entries, key) {
+        entries.set_property_by_name((idx + 1).to_string(), value);
+        return;
+    }
+    let len = get_array_length(entries);
+    entries.set_property_by_name(len.to_string(), key);
+    entries.set_property_by_name((len + 1).to_string(), value);
+    entries.set_property_by_name("length".to_owned(), JsValue::new_int(len + 2));
+}
+
+fn weakset_add_entry(ws: JsValue, value: JsValue) {
+    let ws_obj = match obj_mut(ws) {
+        Some(o) => o,
+        None => return,
+    };
+    let entries_val = ws_obj
+        .get_own_property_by_name("$$weakset_data")
+        .unwrap_or(JsValue::UNDEFINED);
+    let entries = match obj_mut(entries_val) {
+        Some(e) => e,
+        None => return,
+    };
+    // Check if already present.
+    let len = get_array_length(entries);
+    for i in 0..len {
+        let v = entries
+            .get_own_property_by_name(&i.to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        if same_value_zero(v, value) {
+            return;
+        }
+    }
+    entries.set_property_by_name(len.to_string(), value);
+    entries.set_property_by_name("length".to_owned(), JsValue::new_int(len + 1));
+}
+
+fn dispatch_weakmap_get(receiver: JsValue, args: &[JsValue]) -> JsValue {
+    let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let wm_obj = match obj_ref(receiver) {
+        Some(o) => o,
+        None => return JsValue::UNDEFINED,
+    };
+    let entries_val = wm_obj
+        .get_own_property_by_name("$$weakmap_data")
+        .unwrap_or(JsValue::UNDEFINED);
+    let entries = match obj_ref(entries_val) {
+        Some(e) => e,
+        None => return JsValue::UNDEFINED,
+    };
+    if let Some(idx) = weakmap_find_key(entries, key) {
+        return entries
+            .get_own_property_by_name(&(idx + 1).to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+    }
+    JsValue::UNDEFINED
+}
+
+fn dispatch_weakmap_set(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let value = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !key.is_object() {
+        return Err(JsError::Type(
+            "Invalid value used as weak map key".to_owned(),
+        ));
+    }
+    weakmap_set_entry(receiver, key, value);
+    Ok(receiver)
+}
+
+fn dispatch_weakmap_has(receiver: JsValue, args: &[JsValue]) -> JsValue {
+    let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let wm_obj = match obj_ref(receiver) {
+        Some(o) => o,
+        None => return JsValue::FALSE,
+    };
+    let entries_val = wm_obj
+        .get_own_property_by_name("$$weakmap_data")
+        .unwrap_or(JsValue::UNDEFINED);
+    let entries = match obj_ref(entries_val) {
+        Some(e) => e,
+        None => return JsValue::FALSE,
+    };
+    JsValue::new_bool(weakmap_find_key(entries, key).is_some())
+}
+
+fn dispatch_weakmap_delete(receiver: JsValue, args: &[JsValue]) -> JsValue {
+    let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let wm_obj = match obj_mut(receiver) {
+        Some(o) => o,
+        None => return JsValue::FALSE,
+    };
+    let entries_val = wm_obj
+        .get_own_property_by_name("$$weakmap_data")
+        .unwrap_or(JsValue::UNDEFINED);
+    let entries = match obj_mut(entries_val) {
+        Some(e) => e,
+        None => return JsValue::FALSE,
+    };
+    let Some(idx) = weakmap_find_key(entries, key) else {
+        return JsValue::FALSE;
+    };
+    // Remove by shifting entries down.
+    let len = get_array_length(entries);
+    let mut i = idx;
+    while i + 2 < len {
+        let k = entries
+            .get_own_property_by_name(&(i + 2).to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        let v = entries
+            .get_own_property_by_name(&(i + 3).to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        entries.set_property_by_name(i.to_string(), k);
+        entries.set_property_by_name((i + 1).to_string(), v);
+        i += 2;
+    }
+    entries.set_property_by_name("length".to_owned(), JsValue::new_int(len - 2));
+    JsValue::TRUE
+}
+
+fn dispatch_weakset_add(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !value.is_object() {
+        return Err(JsError::Type(
+            "Invalid value used in weak set".to_owned(),
+        ));
+    }
+    weakset_add_entry(receiver, value);
+    Ok(receiver)
+}
+
+fn dispatch_weakset_has(receiver: JsValue, args: &[JsValue]) -> JsValue {
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let ws_obj = match obj_ref(receiver) {
+        Some(o) => o,
+        None => return JsValue::FALSE,
+    };
+    let entries_val = ws_obj
+        .get_own_property_by_name("$$weakset_data")
+        .unwrap_or(JsValue::UNDEFINED);
+    let entries = match obj_ref(entries_val) {
+        Some(e) => e,
+        None => return JsValue::FALSE,
+    };
+    let len = get_array_length(entries);
+    for i in 0..len {
+        let v = entries
+            .get_own_property_by_name(&i.to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        if same_value_zero(v, value) {
+            return JsValue::TRUE;
+        }
+    }
+    JsValue::FALSE
+}
+
+fn dispatch_weakset_delete(receiver: JsValue, args: &[JsValue]) -> JsValue {
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let ws_obj = match obj_mut(receiver) {
+        Some(o) => o,
+        None => return JsValue::FALSE,
+    };
+    let entries_val = ws_obj
+        .get_own_property_by_name("$$weakset_data")
+        .unwrap_or(JsValue::UNDEFINED);
+    let entries = match obj_mut(entries_val) {
+        Some(e) => e,
+        None => return JsValue::FALSE,
+    };
+    let len = get_array_length(entries);
+    for i in 0..len {
+        let v = entries
+            .get_own_property_by_name(&i.to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        if same_value_zero(v, value) {
+            // Remove by shifting.
+            let mut j = i;
+            while j + 1 < len {
+                let next = entries
+                    .get_own_property_by_name(&(j + 1).to_string())
+                    .unwrap_or(JsValue::UNDEFINED);
+                entries.set_property_by_name(j.to_string(), next);
+                j += 1;
+            }
+            entries.set_property_by_name("length".to_owned(), JsValue::new_int(len - 1));
+            return JsValue::TRUE;
+        }
+    }
+    JsValue::FALSE
+}
+
+fn dispatch_weakref_deref(receiver: JsValue) -> JsValue {
+    match obj_ref(receiver) {
+        Some(o) => o
+            .get_own_property_by_name("$$weakref_target")
+            .unwrap_or(JsValue::UNDEFINED),
+        None => JsValue::UNDEFINED,
+    }
+}
+
+fn dispatch_finreg_register(receiver: JsValue, args: &[JsValue]) -> JsValue {
+    // FinalizationRegistry.register(target, heldValue, unregisterToken)
+    // We store entries as [target, heldValue, unregisterToken, ...] triples.
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let held_value = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let unregister_token = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    let reg_obj = match obj_mut(receiver) {
+        Some(o) => o,
+        None => return JsValue::UNDEFINED,
+    };
+    let entries_val = reg_obj
+        .get_own_property_by_name("$$finreg_entries")
+        .unwrap_or(JsValue::UNDEFINED);
+    let entries = match obj_mut(entries_val) {
+        Some(e) => e,
+        None => return JsValue::UNDEFINED,
+    };
+    let len = get_array_length(entries);
+    entries.set_property_by_name(len.to_string(), target);
+    entries.set_property_by_name((len + 1).to_string(), held_value);
+    entries.set_property_by_name((len + 2).to_string(), unregister_token);
+    entries.set_property_by_name("length".to_owned(), JsValue::new_int(len + 3));
+    JsValue::UNDEFINED
+}
+
+fn dispatch_finreg_unregister(receiver: JsValue, args: &[JsValue]) -> JsValue {
+    let token = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let reg_obj = match obj_mut(receiver) {
+        Some(o) => o,
+        None => return JsValue::FALSE,
+    };
+    let entries_val = reg_obj
+        .get_own_property_by_name("$$finreg_entries")
+        .unwrap_or(JsValue::UNDEFINED);
+    let entries = match obj_mut(entries_val) {
+        Some(e) => e,
+        None => return JsValue::FALSE,
+    };
+    let len = get_array_length(entries);
+    let mut found = false;
+    let mut i = 0;
+    while i < len {
+        let entry_token = entries
+            .get_own_property_by_name(&(i + 2).to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        if same_value_zero(entry_token, token) {
+            // Remove this triple by shifting.
+            let mut j = i;
+            while j + 3 < len {
+                for k in 0..3 {
+                    let next = entries
+                        .get_own_property_by_name(&(j + 3 + k).to_string())
+                        .unwrap_or(JsValue::UNDEFINED);
+                    entries.set_property_by_name((j + k).to_string(), next);
+                }
+                j += 3;
+            }
+            let new_len = len - 3;
+            entries.set_property_by_name("length".to_owned(), JsValue::new_int(new_len));
+            found = true;
+            // Don't increment i since we shifted.
+        } else {
+            i += 3;
+        }
+    }
+    JsValue::new_bool(found)
 }
 
 // ---------------------------------------------------------------------------

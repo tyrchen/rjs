@@ -241,15 +241,11 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "regexp-named-groups",
     "regexp-unicode-property-escapes",
     "tail-call-optimization",
-    "WeakMap",
-    "WeakSet",
-    "WeakRef",
     "Proxy",
     "Reflect",
     "SharedArrayBuffer",
     "Atomics",
     "String.prototype.matchAll",
-    "FinalizationRegistry",
     "well-formed-json-stringify",
     "top-level-await",
     "import-assertions",
@@ -751,6 +747,10 @@ fn curated_test_dirs() -> Vec<&'static str> {
         "built-ins/ThrowTypeError",
         "built-ins/undefined",
         "built-ins/RegExp",
+        "built-ins/WeakMap",
+        "built-ins/WeakSet",
+        "built-ins/WeakRef",
+        "built-ins/FinalizationRegistry",
     ]
 }
 

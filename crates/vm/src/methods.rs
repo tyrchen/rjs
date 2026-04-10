@@ -224,6 +224,20 @@ pub enum MethodId {
     // TypedArray static methods
     TypedArrayFrom = 220,
     TypedArrayOf = 221,
+    // WeakMap instance methods
+    WeakMapGet = 230,
+    WeakMapSet = 231,
+    WeakMapHas = 232,
+    WeakMapDelete = 233,
+    // WeakSet instance methods
+    WeakSetAdd = 234,
+    WeakSetHas = 235,
+    WeakSetDelete = 236,
+    // WeakRef instance method
+    WeakRefDeref = 237,
+    // FinalizationRegistry instance methods
+    FinRegRegister = 238,
+    FinRegUnregister = 239,
     // Date static methods
     DateNow = 300,
     DateParse = 301,
@@ -504,6 +518,16 @@ fn method_id_from_u16(id: u16) -> Option<MethodId> {
         164 => Some(MethodId::SetValues),
         165 => Some(MethodId::SetEntries),
         166 => Some(MethodId::SetForEach),
+        230 => Some(MethodId::WeakMapGet),
+        231 => Some(MethodId::WeakMapSet),
+        232 => Some(MethodId::WeakMapHas),
+        233 => Some(MethodId::WeakMapDelete),
+        234 => Some(MethodId::WeakSetAdd),
+        235 => Some(MethodId::WeakSetHas),
+        236 => Some(MethodId::WeakSetDelete),
+        237 => Some(MethodId::WeakRefDeref),
+        238 => Some(MethodId::FinRegRegister),
+        239 => Some(MethodId::FinRegUnregister),
         180 => Some(MethodId::TypedArraySet),
         181 => Some(MethodId::TypedArraySubarray),
         182 => Some(MethodId::TypedArraySlice),
@@ -792,6 +816,41 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
             "values" | "keys" => return Some(make_method_value(MethodId::SetValues)),
             "entries" => return Some(make_method_value(MethodId::SetEntries)),
             "forEach" => return Some(make_method_value(MethodId::SetForEach)),
+            _ => {}
+        }
+    }
+
+    // WeakMap instance methods
+    if obj.has_own_property_by_name("$$weakmap_data") {
+        match name {
+            "get" => return Some(make_method_value(MethodId::WeakMapGet)),
+            "set" => return Some(make_method_value(MethodId::WeakMapSet)),
+            "has" => return Some(make_method_value(MethodId::WeakMapHas)),
+            "delete" => return Some(make_method_value(MethodId::WeakMapDelete)),
+            _ => {}
+        }
+    }
+
+    // WeakSet instance methods
+    if obj.has_own_property_by_name("$$weakset_data") {
+        match name {
+            "add" => return Some(make_method_value(MethodId::WeakSetAdd)),
+            "has" => return Some(make_method_value(MethodId::WeakSetHas)),
+            "delete" => return Some(make_method_value(MethodId::WeakSetDelete)),
+            _ => {}
+        }
+    }
+
+    // WeakRef instance method
+    if obj.has_own_property_by_name("$$weakref_target") && name == "deref" {
+        return Some(make_method_value(MethodId::WeakRefDeref));
+    }
+
+    // FinalizationRegistry instance methods
+    if obj.has_own_property_by_name("$$finreg_callback") {
+        match name {
+            "register" => return Some(make_method_value(MethodId::FinRegRegister)),
+            "unregister" => return Some(make_method_value(MethodId::FinRegUnregister)),
             _ => {}
         }
     }
