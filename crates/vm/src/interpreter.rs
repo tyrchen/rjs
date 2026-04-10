@@ -12064,15 +12064,13 @@ fn resolve_await_value(
     if let Some(kind) = promise_state_kind(val) {
         match kind {
             PromiseStateKind::Fulfilled => {
-                let sp = promise_state_ptr(val).ok_or_else(|| {
-                    JsError::Internal("await: promise state pointer lost".into())
-                })?;
+                let sp = promise_state_ptr(val)
+                    .ok_or_else(|| JsError::Internal("await: promise state pointer lost".into()))?;
                 return Ok(unsafe { (*sp).value });
             }
             PromiseStateKind::Rejected => {
-                let sp = promise_state_ptr(val).ok_or_else(|| {
-                    JsError::Internal("await: promise state pointer lost".into())
-                })?;
+                let sp = promise_state_ptr(val)
+                    .ok_or_else(|| JsError::Internal("await: promise state pointer lost".into()))?;
                 let reason = unsafe { (*sp).value };
                 ctx.throw_exception(reason);
                 return Err(JsError::Exception);
@@ -13123,7 +13121,8 @@ fn dispatch_reflect_get(args: &[JsValue]) -> JsValue {
         None => return JsValue::UNDEFINED,
     };
     let name = to_string(key);
-    obj.get_property_by_name(&name).unwrap_or(JsValue::UNDEFINED)
+    obj.get_property_by_name(&name)
+        .unwrap_or(JsValue::UNDEFINED)
 }
 
 fn dispatch_reflect_get_own_property_descriptor(
@@ -13354,9 +13353,7 @@ fn construct_weak_set(
             .get_own_property_by_name("value")
             .unwrap_or(JsValue::UNDEFINED);
         if !value.is_object() {
-            return Err(JsError::Type(
-                "Invalid value used in weak set".to_owned(),
-            ));
+            return Err(JsError::Type("Invalid value used in weak set".to_owned()));
         }
         weakset_add_entry(ws, value);
     }
@@ -13366,9 +13363,7 @@ fn construct_weak_set(
 fn construct_weak_ref(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !target.is_object() {
-        return Err(JsError::Type(
-            "WeakRef target must be an object".to_owned(),
-        ));
+        return Err(JsError::Type("WeakRef target must be an object".to_owned()));
     }
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
@@ -13544,9 +13539,7 @@ fn dispatch_weakmap_delete(receiver: JsValue, args: &[JsValue]) -> JsValue {
 fn dispatch_weakset_add(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
     let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !value.is_object() {
-        return Err(JsError::Type(
-            "Invalid value used in weak set".to_owned(),
-        ));
+        return Err(JsError::Type("Invalid value used in weak set".to_owned()));
     }
     weakset_add_entry(receiver, value);
     Ok(receiver)
