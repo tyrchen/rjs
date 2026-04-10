@@ -1049,6 +1049,18 @@ impl<'src> Parser<'src> {
     fn expect_identifier(&mut self) -> Result<String, ParseError> {
         if let Token::Ident(ref name) = self.current {
             let name = name.clone();
+            // Escaped keywords like \u0061wait ("await") and \u0079ield ("yield")
+            // are still restricted in async/generator contexts.
+            if self.in_async && name == "await" {
+                return Err(self.error(
+                    "'await' is not allowed as an identifier inside async functions",
+                ));
+            }
+            if self.in_generator && name == "yield" {
+                return Err(self.error(
+                    "'yield' is not allowed as an identifier inside generator functions",
+                ));
+            }
             self.check_strict_reserved_word(&name)?;
             self.advance()?;
             return Ok(name);
@@ -1096,13 +1108,23 @@ impl<'src> Parser<'src> {
             }
         } else {
             match &self.current {
-                Token::Yield => {
+                Token::Yield if !self.in_generator => {
                     self.advance()?;
                     Ok("yield".to_owned())
                 }
-                Token::Await => {
+                Token::Yield => {
+                    Err(self.error(
+                        "'yield' is not allowed as an identifier inside generator functions",
+                    ))
+                }
+                Token::Await if !self.in_async => {
                     self.advance()?;
                     Ok("await".to_owned())
+                }
+                Token::Await => {
+                    Err(self.error(
+                        "'await' is not allowed as an identifier inside async functions",
+                    ))
                 }
                 Token::Let => {
                     self.advance()?;
@@ -1580,7 +1602,7 @@ impl<'src> Parser<'src> {
             Token::Ident(s) => s.clone(),
             Token::Async => "async".to_owned(),
             Token::Yield if !self.in_generator && !self.strict_mode => "yield".to_owned(),
-            Token::Await if !self.strict_mode => "await".to_owned(),
+            Token::Await if !self.in_async && !self.strict_mode => "await".to_owned(),
             Token::Let if !self.strict_mode => "let".to_owned(),
             _ => return Ok(None),
         };
@@ -5383,6 +5405,18 @@ impl<'src> Parser<'src> {
             }
             Token::Ident(name) => {
                 let name = name.clone();
+                // Escaped keywords like \u0061wait ("await") / \u0079ield ("yield")
+                // are restricted as identifier references in async/generator contexts.
+                if self.in_async && name == "await" {
+                    return Err(self.error(
+                        "'await' is not allowed as an identifier inside async functions",
+                    ));
+                }
+                if self.in_generator && name == "yield" {
+                    return Err(self.error(
+                        "'yield' is not allowed as an identifier inside generator functions",
+                    ));
+                }
                 self.advance()?;
                 // Single-param arrow function: x => expr
                 if self.check(&Token::Arrow) {
@@ -5477,7 +5511,7 @@ impl<'src> Parser<'src> {
                 self.emit_load_name("yield");
                 Ok(())
             }
-            Token::Await if !self.strict_mode => {
+            Token::Await if !self.in_async && !self.strict_mode => {
                 self.advance()?;
                 self.emit_load_name("await");
                 Ok(())
