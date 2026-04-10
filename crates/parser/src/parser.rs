@@ -3541,9 +3541,15 @@ impl<'src> Parser<'src> {
         if !is_computed && !is_static && name == "constructor" && !self.check(&Token::LParen) {
             return Err(self.error("classes may not have a field named 'constructor'"));
         }
-        // Static non-computed element named "prototype" is forbidden.
+        // Static non-computed method/field named "prototype" is always forbidden.
         if is_static && !is_computed && name == "prototype" {
             return Err(self.error("classes may not have a static element named 'prototype'"));
+        }
+        // Static non-computed field named "constructor" is forbidden.
+        if is_static && !is_computed && name == "constructor" && !self.check(&Token::LParen) {
+            return Err(
+                self.error("classes may not have a static field named 'constructor'"),
+            );
         }
 
         // Determine if this is a method or a field
