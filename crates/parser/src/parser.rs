@@ -71,9 +71,18 @@ enum BindingPattern {
     },
     Object {
         properties: Vec<ObjectPatternProperty>,
-        #[allow(dead_code)]
         rest: Option<String>,
     },
+}
+
+/// Pre-compiled default expression for a destructuring binding. Carries the
+/// bytecode together with the constants and nested functions it references so
+/// that the bytecodes can be relocated into an inner function scope.
+#[derive(Debug, Clone)]
+struct DefaultBytecode {
+    code: Vec<u8>,
+    constants: Vec<JsValue>,
+    functions: Vec<ParsedFunction>,
 }
 
 /// A single element of an array destructuring pattern.
@@ -85,7 +94,7 @@ enum ArrayPatternElement {
     /// bytecode that evaluates to the default value.
     Element {
         target: BindingTarget,
-        default: Option<Vec<u8>>,
+        default: Option<DefaultBytecode>,
     },
 }
 
@@ -94,7 +103,7 @@ enum ArrayPatternElement {
 struct ObjectPatternProperty {
     key: String,
     target: BindingTarget,
-    default: Option<Vec<u8>>,
+    default: Option<DefaultBytecode>,
 }
 
 /// The target of a destructuring binding: an identifier or a nested pattern.
@@ -476,7 +485,7 @@ fn adjust_bytecode(bc: &[u8], const_offset: usize, func_offset: usize) -> Vec<u8
                 if pc + 4 <= out.len() {
                     let idx = u32::from_le_bytes([out[pc], out[pc + 1], out[pc + 2], out[pc + 3]]);
                     #[allow(clippy::cast_possible_truncation)]
-                    let new_idx = idx + const_offset as u32;
+                    let new_idx = idx.wrapping_add(const_offset as u32);
                     let bytes = new_idx.to_le_bytes();
                     out[pc..pc + 4].copy_from_slice(&bytes);
                     pc += 4;
@@ -487,7 +496,7 @@ fn adjust_bytecode(bc: &[u8], const_offset: usize, func_offset: usize) -> Vec<u8
                 if pc + 4 <= out.len() {
                     let idx = u32::from_le_bytes([out[pc], out[pc + 1], out[pc + 2], out[pc + 3]]);
                     #[allow(clippy::cast_possible_truncation)]
-                    let new_idx = idx + func_offset as u32;
+                    let new_idx = idx.wrapping_add(func_offset as u32);
                     let bytes = new_idx.to_le_bytes();
                     out[pc..pc + 4].copy_from_slice(&bytes);
                     pc += 4;
@@ -1191,6 +1200,13 @@ impl<'src> Parser<'src> {
             } else {
                 self.parse_let_const_statement_no_semi()?;
             }
+        } else if self.check(&Token::LBracket) || self.check(&Token::LBrace) {
+            // Bare destructuring for-of: for ([a, b] of arr) or for ({x} of objs)
+            if let Some(()) = self.try_parse_for_in_of_bare_pattern()? {
+                return Ok(());
+            }
+            self.parse_expression()?;
+            self.emit_op(Op::Pop);
         } else if self.check(&Token::Ident(String::new())) {
             // for (x in obj) or for (x of arr) — bare identifier LHS.
             if let Some(()) = self.try_parse_for_in_of_bare()? {
@@ -1281,6 +1297,41 @@ impl<'src> Parser<'src> {
 
         self.advance()?; // skip var/let/const
 
+        // Check for destructuring pattern: for (let [a,b] of ...) or for (let {x,y} of ...)
+        if self.check(&Token::LBracket) || self.check(&Token::LBrace) {
+            let pattern = if self.check(&Token::LBracket) {
+                self.parse_array_pattern()?
+            } else {
+                self.parse_object_pattern()?
+            };
+            let is_in = self.check(&Token::In);
+            let is_of = matches!(&self.current, Token::Of)
+                || matches!(&self.current, Token::Ident(s) if s == "of");
+            if !is_in && !is_of {
+                // Not a for-in/of: backtrack
+                self.lexer.restore_pos(saved_pos);
+                self.current = saved_current;
+                self.previous = saved_previous;
+                self.had_newline = saved_had_newline;
+                self.bytecode.truncate(saved_bc_len);
+                self.locals.truncate(saved_locals_len);
+                self.next_local = saved_next_local;
+                return Ok(None);
+            }
+            self.advance()?; // skip in/of
+
+            // Allocate a temp slot for the loop variable, destructure inside body.
+            let loop_idx = self.declare_anonymous_local();
+            self.parse_expression()?;
+            self.expect(&Token::RParen)?;
+            if is_in {
+                self.emit_for_in_body_destructured(loop_idx, &pattern)?;
+            } else {
+                self.emit_for_of_body_destructured(loop_idx, &pattern)?;
+            }
+            return Ok(Some(()));
+        }
+
         let name = match &self.current {
             Token::Ident(s) => {
                 let s = s.clone();
@@ -1322,6 +1373,49 @@ impl<'src> Parser<'src> {
             self.emit_for_in_body(loop_idx)?;
         } else {
             self.emit_for_of_body(loop_idx)?;
+        }
+        Ok(Some(()))
+    }
+
+    /// Try to parse a for-in / for-of with a bare destructuring pattern LHS.
+    /// e.g., `for ([a, b] of arr)` or `for ({x} of objs)`.
+    fn try_parse_for_in_of_bare_pattern(&mut self) -> Result<Option<()>, ParseError> {
+        let saved_pos = self.lexer.save_pos();
+        let saved_current = self.current.clone();
+        let saved_previous = self.previous.clone();
+        let saved_had_newline = self.had_newline;
+        let saved_bc_len = self.bytecode.len();
+        let saved_locals_len = self.locals.len();
+        let saved_next_local = self.next_local;
+
+        let pattern = if self.check(&Token::LBracket) {
+            self.parse_array_pattern()?
+        } else {
+            self.parse_object_pattern()?
+        };
+
+        let is_in = self.check(&Token::In);
+        let is_of = matches!(&self.current, Token::Of)
+            || matches!(&self.current, Token::Ident(s) if s == "of");
+        if !is_in && !is_of {
+            self.lexer.restore_pos(saved_pos);
+            self.current = saved_current;
+            self.previous = saved_previous;
+            self.had_newline = saved_had_newline;
+            self.bytecode.truncate(saved_bc_len);
+            self.locals.truncate(saved_locals_len);
+            self.next_local = saved_next_local;
+            return Ok(None);
+        }
+        self.advance()?; // skip in/of
+
+        let loop_idx = self.declare_anonymous_local();
+        self.parse_expression()?;
+        self.expect(&Token::RParen)?;
+        if is_in {
+            self.emit_for_in_body_destructured(loop_idx, &pattern)?;
+        } else {
+            self.emit_for_of_body_destructured(loop_idx, &pattern)?;
         }
         Ok(Some(()))
     }
@@ -1535,6 +1629,152 @@ impl<'src> Parser<'src> {
         Ok(())
     }
 
+    /// Emit for-of body with destructuring. On entry, the iterated value is on
+    /// the stack. Each iteration destructures the value into the pattern bindings.
+    fn emit_for_of_body_destructured(
+        &mut self,
+        loop_idx: u16,
+        pattern: &BindingPattern,
+    ) -> Result<(), ParseError> {
+        self.emit_op(Op::GetIterator);
+        let iter_slot = self.declare_anonymous_local();
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(iter_slot);
+        self.emit_op(Op::Pop);
+
+        let loop_start = self.bytecode.len();
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(iter_slot);
+        self.emit_op(Op::IteratorNext);
+        self.emit_op(Op::Dup);
+        let done_const = self.add_string_constant("done");
+        self.emit_op(Op::GetProp);
+        self.emit_u32(done_const);
+        let break_label = self.emit_label();
+        self.emit_op(Op::JumpIfTrue);
+        self.emit_jump_placeholder(break_label);
+        let value_const = self.add_string_constant("value");
+        self.emit_op(Op::GetProp);
+        self.emit_u32(value_const);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(loop_idx);
+        self.emit_op(Op::Pop);
+
+        // Destructure the value stored in loop_idx.
+        self.compile_destructuring(pattern, loop_idx)?;
+
+        let continue_label = self.emit_label();
+        self.loop_stack.push(LoopContext {
+            break_label,
+            continue_target: None,
+            continue_label: Some(continue_label),
+            name: self.pending_label.take(),
+        });
+
+        self.parse_non_lexical_statement()?;
+
+        self.loop_stack.pop();
+        self.patch_label(continue_label);
+
+        self.emit_op(Op::Jump);
+        #[allow(clippy::cast_possible_truncation)]
+        let offset = loop_start as i32 - self.bytecode.len() as i32 - 4;
+        self.emit_i32(offset);
+
+        self.patch_label(break_label);
+        self.emit_op(Op::Pop);
+        Ok(())
+    }
+
+    /// Emit for-in body with destructuring. On entry, the object is on the stack.
+    fn emit_for_in_body_destructured(
+        &mut self,
+        loop_idx: u16,
+        pattern: &BindingPattern,
+    ) -> Result<(), ParseError> {
+        let obj_slot = self.declare_anonymous_local();
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(obj_slot);
+        self.emit_op(Op::Pop);
+
+        let object_const = self.add_string_constant("Object");
+        self.emit_op(Op::GetGlobal);
+        self.emit_u32(object_const);
+        let keys_const = self.add_string_constant("keys");
+        self.emit_op(Op::GetProp);
+        self.emit_u32(keys_const);
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(obj_slot);
+        self.emit_op(Op::Call);
+        self.emit_u16(1);
+        let keys_slot = self.declare_anonymous_local();
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(keys_slot);
+        self.emit_op(Op::Pop);
+
+        // Standard index loop over keys array
+        let i_slot = self.declare_anonymous_local();
+        self.emit_number(0.0);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(i_slot);
+        self.emit_op(Op::Pop);
+
+        let loop_start = self.bytecode.len();
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(i_slot);
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(keys_slot);
+        let len_idx = self.add_string_constant("length");
+        self.emit_op(Op::GetProp);
+        self.emit_u32(len_idx);
+        self.emit_op(Op::Lt);
+        let break_label = self.emit_label();
+        self.emit_op(Op::JumpIfFalse);
+        self.emit_jump_placeholder(break_label);
+
+        // loop_var = keys[i]
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(keys_slot);
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(i_slot);
+        self.emit_op(Op::GetElem);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(loop_idx);
+        self.emit_op(Op::Pop);
+
+        // Destructure the value stored in loop_idx.
+        self.compile_destructuring(pattern, loop_idx)?;
+
+        let continue_label = self.emit_label();
+        self.loop_stack.push(LoopContext {
+            break_label,
+            continue_target: None,
+            continue_label: Some(continue_label),
+            name: self.pending_label.take(),
+        });
+
+        self.parse_non_lexical_statement()?;
+
+        self.loop_stack.pop();
+        self.patch_label(continue_label);
+
+        // i++
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(i_slot);
+        self.emit_op(Op::Inc);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(i_slot);
+        self.emit_op(Op::Pop);
+
+        self.emit_op(Op::Jump);
+        #[allow(clippy::cast_possible_truncation)]
+        let offset = loop_start as i32 - self.bytecode.len() as i32 - 4;
+        self.emit_i32(offset);
+
+        self.patch_label(break_label);
+        Ok(())
+    }
+
     /// Emit a `for (i = 0; i < source.length; i++) { loop_var = source[i]; body }`.
     /// `is_for_in` is purely informational.
     fn emit_index_loop(
@@ -1695,15 +1935,30 @@ impl<'src> Parser<'src> {
         if has_catch {
             self.patch_label(catch_label);
 
-            // Optional catch binding
+            // Optional catch binding: catch(e), catch({message}), catch([a, b])
             if self.eat(&Token::LParen)? {
-                let name = self.expect_identifier()?;
-                let local_idx = self.declare_local(&name);
-                self.expect(&Token::RParen)?;
-                self.emit_op(Op::GetException);
-                self.emit_op(Op::SetLocal);
-                self.emit_u16(local_idx);
-                self.emit_op(Op::Pop);
+                if self.check(&Token::LBracket) || self.check(&Token::LBrace) {
+                    let pattern = if self.check(&Token::LBracket) {
+                        self.parse_array_pattern()?
+                    } else {
+                        self.parse_object_pattern()?
+                    };
+                    self.expect(&Token::RParen)?;
+                    self.emit_op(Op::GetException);
+                    let temp_slot = self.declare_anonymous_local();
+                    self.emit_op(Op::SetLocal);
+                    self.emit_u16(temp_slot);
+                    self.emit_op(Op::Pop);
+                    self.compile_destructuring(&pattern, temp_slot)?;
+                } else {
+                    let name = self.expect_identifier()?;
+                    let local_idx = self.declare_local(&name);
+                    self.expect(&Token::RParen)?;
+                    self.emit_op(Op::GetException);
+                    self.emit_op(Op::SetLocal);
+                    self.emit_u16(local_idx);
+                    self.emit_op(Op::Pop);
+                }
             }
 
             self.parse_block()?;
@@ -3554,17 +3809,25 @@ impl<'src> Parser<'src> {
                     let pat = self.parse_array_pattern()?;
                     params.push(ParamSpec::Pattern(pat));
                     if self.eat(&Token::Eq)? {
-                        let start = self.bytecode.len();
+                        let bc_start = self.bytecode.len();
+                        let const_start = self.constants.len();
+                        let func_start = self.functions.len();
                         self.parse_assignment_expr()?;
-                        self.bytecode.truncate(start);
+                        self.bytecode.truncate(bc_start);
+                        self.constants.truncate(const_start);
+                        self.functions.truncate(func_start);
                     }
                 } else if self.check(&Token::LBrace) {
                     let pat = self.parse_object_pattern()?;
                     params.push(ParamSpec::Pattern(pat));
                     if self.eat(&Token::Eq)? {
-                        let start = self.bytecode.len();
+                        let bc_start = self.bytecode.len();
+                        let const_start = self.constants.len();
+                        let func_start = self.functions.len();
                         self.parse_assignment_expr()?;
-                        self.bytecode.truncate(start);
+                        self.bytecode.truncate(bc_start);
+                        self.constants.truncate(const_start);
+                        self.functions.truncate(func_start);
                     }
                 } else {
                     let name = self.expect_identifier()?;
@@ -3709,6 +3972,17 @@ impl<'src> Parser<'src> {
             }
             self.emit_op(Op::Yield);
             return Ok(());
+        }
+
+        // Detect array destructuring assignment: [a, b] = expr
+        if self.check(&Token::LBracket) && self.is_destructuring_assignment_lhs() {
+            return self.parse_array_destructuring_assignment();
+        }
+
+        // Detect object destructuring assignment: {x, y} = expr
+        // (typically inside parentheses: ({x, y} = expr))
+        if self.check(&Token::LBrace) && self.is_object_destructuring_assignment_lhs() {
+            return self.parse_object_destructuring_assignment();
         }
 
         // Save bytecode position before parsing LHS so we can inspect what was emitted.
@@ -4694,6 +4968,10 @@ impl<'src> Parser<'src> {
                 if let Some(params) = self.try_parse_arrow_params()? {
                     return self.parse_arrow_function(params);
                 }
+                // Fallback: check for complex arrow params (destructuring, defaults)
+                if self.is_arrow_with_complex_params() {
+                    return self.parse_arrow_function_full();
+                }
                 self.advance()?;
                 self.parse_expression()?;
                 self.expect(&Token::RParen)?;
@@ -4784,6 +5062,186 @@ impl<'src> Parser<'src> {
             self.had_newline = saved_had_newline;
             Ok(None)
         }
+    }
+
+    /// Detect whether the current `(` starts an arrow function with complex
+    /// parameters (destructuring, defaults, rest patterns). Uses a
+    /// bracket-balanced scan to find `) =>` without side effects.
+    fn is_arrow_with_complex_params(&mut self) -> bool {
+        let saved_pos = self.lexer.save_pos();
+        let saved_current = self.current.clone();
+        let saved_previous = self.previous.clone();
+        let saved_had_newline = self.had_newline;
+
+        // We are currently at '(' — scan forward, balancing brackets,
+        // until we find the matching ')'.
+        let mut depth: u32 = 0;
+        let mut found_arrow = false;
+        // Advance past the '(' we're on
+        if self.advance().is_ok() {
+            depth = 1;
+        }
+        while depth > 0 {
+            match &self.current {
+                Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+                Token::RParen | Token::RBracket | Token::RBrace => depth -= 1,
+                Token::Eof => break,
+                _ => {}
+            }
+            if depth == 0 {
+                // We just consumed ')' — check if next is '=>'
+                if self.advance().is_ok() && self.current == Token::Arrow {
+                    found_arrow = true;
+                }
+                break;
+            }
+            if self.advance().is_err() {
+                break;
+            }
+        }
+
+        // Restore state unconditionally
+        self.lexer.restore_pos(saved_pos);
+        self.current = saved_current;
+        self.previous = saved_previous;
+        self.had_newline = saved_had_newline;
+
+        found_arrow
+    }
+
+    /// Parse an arrow function with full parameter support (destructuring,
+    /// defaults, rest). Assumes current token is `(`.
+    fn parse_arrow_function_full(&mut self) -> Result<(), ParseError> {
+        self.expect(&Token::LParen)?;
+        let params = self.parse_parameter_list()?;
+        self.expect(&Token::RParen)?;
+        self.expect(&Token::Arrow)?;
+
+        // Save outer parser state
+        let outer_bytecode = std::mem::take(&mut self.bytecode);
+        let outer_constants = std::mem::take(&mut self.constants);
+        let outer_template_entries = std::mem::take(&mut self.template_entries);
+        let outer_locals = std::mem::take(&mut self.locals);
+        let outer_next_local = self.next_local;
+        let outer_label_count = self.label_count;
+        let outer_label_offsets = std::mem::take(&mut self.label_offsets);
+        let outer_functions = std::mem::take(&mut self.functions);
+        let outer_loop_stack = std::mem::take(&mut self.loop_stack);
+        let outer_function_depth = self.function_depth;
+
+        self.bytecode = Vec::with_capacity(64);
+        self.constants = Vec::new();
+        self.locals = Vec::new();
+        self.next_local = 0;
+        self.label_count = 0;
+        self.label_offsets = Vec::new();
+        self.functions = Vec::new();
+        self.loop_stack = Vec::new();
+        self.function_depth += 1;
+
+        // Declare parameters and collect destructuring ops
+        let mut destructure_ops: Vec<(u16, BindingPattern)> = Vec::new();
+        let mut default_ops: Vec<(u16, DefaultExprRange)> = Vec::new();
+        for param in &params {
+            match param {
+                ParamSpec::Ident(name) => {
+                    self.declare_local(name);
+                }
+                ParamSpec::IdentDefault(name, range) => {
+                    let slot = self.declare_local(name);
+                    default_ops.push((slot, range.clone()));
+                }
+                ParamSpec::Pattern(pat) => {
+                    let slot = self.declare_anonymous_local();
+                    destructure_ops.push((slot, pat.clone()));
+                }
+            }
+        }
+
+        // Emit default-value initializers
+        if !default_ops.is_empty() {
+            let saved_lex = self.lexer.save_pos();
+            let saved_current2 = self.current.clone();
+            let saved_previous2 = self.previous.clone();
+            let saved_had_newline2 = self.had_newline;
+
+            for (slot, range) in &default_ops {
+                self.emit_op(Op::GetLocal);
+                self.emit_u16(*slot);
+                self.emit_op(Op::LoadUndefined);
+                self.emit_op(Op::StrictEq);
+                let skip = self.emit_label();
+                self.emit_op(Op::JumpIfFalse);
+                self.emit_jump_placeholder(skip);
+
+                self.lexer.restore_pos(range.lex_after_first.clone());
+                self.current = range.first_token.clone();
+                self.had_newline = range.had_newline;
+                self.parse_assignment_expr()?;
+
+                self.emit_op(Op::SetLocal);
+                self.emit_u16(*slot);
+                self.emit_op(Op::Pop);
+                self.patch_label(skip);
+            }
+
+            self.lexer.restore_pos(saved_lex);
+            self.current = saved_current2;
+            self.previous = saved_previous2;
+            self.had_newline = saved_had_newline2;
+        }
+
+        // Emit destructuring code
+        for (slot, pat) in &destructure_ops {
+            self.compile_destructuring(pat, *slot)?;
+        }
+
+        if self.check(&Token::LBrace) {
+            self.parse_block()?;
+            self.emit_op(Op::LoadUndefined);
+            self.emit_op(Op::Return);
+        } else {
+            self.parse_assignment_expr()?;
+            self.emit_op(Op::Return);
+        }
+
+        #[allow(clippy::cast_possible_truncation)]
+        let func = ParsedFunction {
+            bytecode: std::mem::take(&mut self.bytecode),
+            constants: std::mem::take(&mut self.constants),
+            arg_count: params.len() as u16,
+            var_count: self.next_local,
+            is_strict: self.strict_mode,
+            name: String::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+            is_module: false,
+            functions: std::mem::take(&mut self.functions),
+            is_generator: false,
+            is_class_ctor: false,
+            is_derived_ctor: false,
+            has_super_access: false,
+            template_entries: std::mem::take(&mut self.template_entries),
+        };
+
+        self.bytecode = outer_bytecode;
+        self.constants = outer_constants;
+        self.template_entries = outer_template_entries;
+        self.locals = outer_locals;
+        self.next_local = outer_next_local;
+        self.label_count = outer_label_count;
+        self.label_offsets = outer_label_offsets;
+        self.loop_stack = outer_loop_stack;
+        self.function_depth = outer_function_depth;
+
+        let func_idx = outer_functions.len();
+        self.functions = outer_functions;
+        self.functions.push(func);
+
+        self.emit_op(Op::MakeClosure);
+        #[allow(clippy::cast_possible_truncation)]
+        self.emit_u32(func_idx as u32);
+        Ok(())
     }
 
     fn parse_object_literal(&mut self) -> Result<(), ParseError> {
@@ -5206,6 +5664,207 @@ impl<'src> Parser<'src> {
         }
     }
 
+    // -- Destructuring assignment --
+
+    /// Check if the current `[` starts a destructuring assignment rather than
+    /// an array literal. Uses a bracket-balanced scan to see if `] =` follows.
+    fn is_destructuring_assignment_lhs(&mut self) -> bool {
+        let saved_pos = self.lexer.save_pos();
+        let saved_current = self.current.clone();
+        let saved_previous = self.previous.clone();
+        let saved_had_newline = self.had_newline;
+
+        let mut depth: u32 = 0;
+        let mut found = false;
+
+        if self.advance().is_ok() {
+            depth = 1; // inside [
+        }
+        while depth > 0 {
+            match &self.current {
+                Token::LBracket | Token::LBrace | Token::LParen => depth += 1,
+                Token::RBracket | Token::RBrace | Token::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        // Just consumed ']'
+                        if self.advance().is_ok() && self.current == Token::Eq {
+                            found = true;
+                        }
+                        break;
+                    }
+                }
+                Token::Eof => break,
+                _ => {}
+            }
+            if self.advance().is_err() {
+                break;
+            }
+        }
+
+        self.lexer.restore_pos(saved_pos);
+        self.current = saved_current;
+        self.previous = saved_previous;
+        self.had_newline = saved_had_newline;
+        found
+    }
+
+    /// Check if the current `{` starts an object destructuring assignment.
+    /// Uses a bracket-balanced scan to see if `} =` follows.
+    fn is_object_destructuring_assignment_lhs(&mut self) -> bool {
+        let saved_pos = self.lexer.save_pos();
+        let saved_current = self.current.clone();
+        let saved_previous = self.previous.clone();
+        let saved_had_newline = self.had_newline;
+
+        let mut depth: u32 = 0;
+        let mut found = false;
+
+        if self.advance().is_ok() {
+            depth = 1; // inside {
+        }
+        while depth > 0 {
+            match &self.current {
+                Token::LBracket | Token::LBrace | Token::LParen => depth += 1,
+                Token::RBracket | Token::RBrace | Token::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        if self.advance().is_ok() && self.current == Token::Eq {
+                            found = true;
+                        }
+                        break;
+                    }
+                }
+                Token::Eof => break,
+                _ => {}
+            }
+            if self.advance().is_err() {
+                break;
+            }
+        }
+
+        self.lexer.restore_pos(saved_pos);
+        self.current = saved_current;
+        self.previous = saved_previous;
+        self.had_newline = saved_had_newline;
+        found
+    }
+
+    /// Parse an array destructuring assignment: `[a, b, ...rest] = expr`.
+    /// The value of the entire expression is the RHS value.
+    fn parse_array_destructuring_assignment(&mut self) -> Result<(), ParseError> {
+        let pattern = self.parse_array_assign_pattern()?;
+        self.expect(&Token::Eq)?;
+        self.parse_assignment_expr()?;
+
+        // Store RHS in a temp, destructure, then leave RHS on stack
+        let rhs_slot = self.declare_anonymous_local();
+        self.emit_op(Op::Dup);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(rhs_slot);
+        self.emit_op(Op::Pop);
+        self.compile_assign_destructuring(&pattern, rhs_slot)?;
+        Ok(())
+    }
+
+    /// Parse an object destructuring assignment: `{x, y} = expr`.
+    /// Called when we know the `{` starts a destructuring assignment (e.g.,
+    /// inside `({x, y} = expr)` after the parser detected the pattern).
+    fn parse_object_destructuring_assignment(&mut self) -> Result<(), ParseError> {
+        let pattern = self.parse_object_assign_pattern()?;
+        self.expect(&Token::Eq)?;
+        self.parse_assignment_expr()?;
+
+        let rhs_slot = self.declare_anonymous_local();
+        self.emit_op(Op::Dup);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(rhs_slot);
+        self.emit_op(Op::Pop);
+        self.compile_assign_destructuring(&pattern, rhs_slot)?;
+        Ok(())
+    }
+
+    /// Parse array pattern for assignment (targets are assignment targets, not declarations).
+    fn parse_array_assign_pattern(&mut self) -> Result<BindingPattern, ParseError> {
+        // Reuse the existing parse_array_pattern which creates BindingTargets.
+        // For assignment patterns, the targets refer to existing variables.
+        self.parse_array_pattern()
+    }
+
+    /// Parse object pattern for assignment (targets are assignment targets).
+    fn parse_object_assign_pattern(&mut self) -> Result<BindingPattern, ParseError> {
+        self.parse_object_pattern()
+    }
+
+    /// Emit destructuring assignment code. Unlike `compile_destructuring` which
+    /// declares new locals, this assigns to existing variables.
+    fn compile_assign_destructuring(
+        &mut self,
+        pattern: &BindingPattern,
+        source_slot: u16,
+    ) -> Result<(), ParseError> {
+        match pattern {
+            BindingPattern::Array { elements, rest } => {
+                for (i, elem) in elements.iter().enumerate() {
+                    if let ArrayPatternElement::Element { target, default } = elem {
+                        self.emit_op(Op::GetLocal);
+                        self.emit_u16(source_slot);
+                        #[allow(clippy::cast_possible_truncation)]
+                        self.emit_number(i as f64);
+                        self.emit_op(Op::GetElem);
+                        self.emit_default_if_undefined(default.as_ref());
+                        self.compile_assign_target(target)?;
+                    }
+                }
+                if let Some(r) = rest {
+                    self.emit_rest_array(source_slot, elements.len())?;
+                    self.compile_assign_target(r)?;
+                }
+            }
+            BindingPattern::Object { properties, rest } => {
+                for p in properties {
+                    self.emit_op(Op::GetLocal);
+                    self.emit_u16(source_slot);
+                    let key_idx = self.add_string_constant(&p.key);
+                    self.emit_op(Op::GetProp);
+                    self.emit_u32(key_idx);
+                    self.emit_default_if_undefined(p.default.as_ref());
+                    self.compile_assign_target(&p.target)?;
+                }
+                if let Some(rest_name) = rest {
+                    self.emit_object_rest(source_slot, properties, rest_name)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Assign a value (on TOS) to an existing variable or nested pattern,
+    /// for destructuring assignment (not declaration).
+    fn compile_assign_target(&mut self, target: &BindingTarget) -> Result<(), ParseError> {
+        match target {
+            BindingTarget::Ident(name) => {
+                if let Some(idx) = self.resolve_local(name) {
+                    self.emit_op(Op::SetLocal);
+                    self.emit_u16(idx);
+                    self.emit_op(Op::Pop);
+                } else {
+                    let atom = self.add_string_constant(name);
+                    self.emit_op(Op::SetGlobal);
+                    self.emit_u32(atom);
+                    self.emit_op(Op::Pop);
+                }
+                Ok(())
+            }
+            BindingTarget::Pattern(pat) => {
+                let slot = self.declare_anonymous_local();
+                self.emit_op(Op::SetLocal);
+                self.emit_u16(slot);
+                self.emit_op(Op::Pop);
+                self.compile_assign_destructuring(pat, slot)
+            }
+        }
+    }
+
     // -- Destructuring patterns --
 
     /// Parse an array destructuring pattern: `[a, , b = 1, ...rest]`.
@@ -5228,11 +5887,7 @@ impl<'src> Parser<'src> {
             }
             let target = self.parse_binding_target()?;
             let default = if self.eat(&Token::Eq)? {
-                let start = self.bytecode.len();
-                self.parse_assignment_expr()?;
-                let code = self.bytecode[start..].to_vec();
-                self.bytecode.truncate(start);
-                Some(code)
+                self.parse_default_bytecode()?
             } else {
                 None
             };
@@ -5290,11 +5945,7 @@ impl<'src> Parser<'src> {
                 BindingTarget::Ident(key.clone())
             };
             let default = if self.eat(&Token::Eq)? {
-                let start = self.bytecode.len();
-                self.parse_assignment_expr()?;
-                let code = self.bytecode[start..].to_vec();
-                self.bytecode.truncate(start);
-                Some(code)
+                self.parse_default_bytecode()?
             } else {
                 None
             };
@@ -5345,7 +5996,7 @@ impl<'src> Parser<'src> {
                         #[allow(clippy::cast_possible_truncation)]
                         self.emit_number(i as f64);
                         self.emit_op(Op::GetElem);
-                        self.emit_default_if_undefined(default.as_deref());
+                        self.emit_default_if_undefined(default.as_ref());
                         self.compile_target_assign(target)?;
                     }
                 }
@@ -5363,24 +6014,101 @@ impl<'src> Parser<'src> {
                     let key_idx = self.add_string_constant(&p.key);
                     self.emit_op(Op::GetProp);
                     self.emit_u32(key_idx);
-                    self.emit_default_if_undefined(p.default.as_deref());
+                    self.emit_default_if_undefined(p.default.as_ref());
                     self.compile_target_assign(&p.target)?;
                 }
-                if let Some(_r) = rest {
-                    // Object rest is not yet supported; fall back to empty object.
-                    // This matches a minimal subset; full impl requires key enumeration
-                    // that excludes already-destructured keys.
-                    return Err(self.error("object rest pattern is not yet supported"));
+                if let Some(rest_name) = rest {
+                    // Create a new object with all properties from source except
+                    // the keys already destructured.
+                    self.emit_object_rest(source_slot, properties, rest_name)?;
                 }
             }
         }
         Ok(())
     }
 
+    /// Parse a default expression and capture its bytecode together with
+    /// any constants and nested functions it references. Returns `Some` with
+    /// the captured `DefaultBytecode`.
+    fn parse_default_bytecode(&mut self) -> Result<Option<DefaultBytecode>, ParseError> {
+        let bc_start = self.bytecode.len();
+        let const_start = self.constants.len();
+        let func_start = self.functions.len();
+        self.parse_assignment_expr()?;
+        let code = self.bytecode[bc_start..].to_vec();
+        self.bytecode.truncate(bc_start);
+        let constants = self.constants[const_start..].to_vec();
+        self.constants.truncate(const_start);
+        let functions = self.functions[func_start..].to_vec();
+        self.functions.truncate(func_start);
+        // Normalize the captured bytecodes: adjust constant and function indices
+        // so they start from 0, since `adjust_bytecode` in emit_default_if_undefined
+        // will add the target pool offset.
+        let normalized = if const_start > 0 || func_start > 0 {
+            let mut out = code.clone();
+            let mut pc = 0;
+            while pc < out.len() {
+                let op = out[pc];
+                pc += 1;
+                match op {
+                    // Opcodes with u32 constant pool index
+                    1 | 9 | 10 | 11 | 12 => {
+                        if pc + 4 <= out.len() {
+                            let idx = u32::from_le_bytes([
+                                out[pc],
+                                out[pc + 1],
+                                out[pc + 2],
+                                out[pc + 3],
+                            ]);
+                            #[allow(clippy::cast_possible_truncation)]
+                            let new_idx = idx.wrapping_sub(const_start as u32);
+                            let bytes = new_idx.to_le_bytes();
+                            out[pc..pc + 4].copy_from_slice(&bytes);
+                            pc += 4;
+                        }
+                    }
+                    // MakeClosure with u32 func index
+                    93 => {
+                        if pc + 4 <= out.len() {
+                            let idx = u32::from_le_bytes([
+                                out[pc],
+                                out[pc + 1],
+                                out[pc + 2],
+                                out[pc + 3],
+                            ]);
+                            #[allow(clippy::cast_possible_truncation)]
+                            let new_idx = idx.wrapping_sub(func_start as u32);
+                            let bytes = new_idx.to_le_bytes();
+                            out[pc..pc + 4].copy_from_slice(&bytes);
+                            pc += 4;
+                        }
+                    }
+                    // Opcodes with u16 operand
+                    7 | 8 | 70 | 71 | 91 => {
+                        pc += 2;
+                    }
+                    // Opcodes with i32 operand (jumps)
+                    60 | 61 | 62 | 100 | 110 => {
+                        pc += 4;
+                    }
+                    _ => {}
+                }
+            }
+            out
+        } else {
+            code
+        };
+        Ok(Some(DefaultBytecode {
+            code: normalized,
+            constants,
+            functions,
+        }))
+    }
+
     /// After a value is pushed onto the stack, if a default-expression was
     /// provided, replace undefined with the default.
-    fn emit_default_if_undefined(&mut self, default_bc: Option<&[u8]>) {
-        let Some(default_bc) = default_bc else { return };
+    fn emit_default_if_undefined(&mut self, default: Option<&DefaultBytecode>) {
+        let Some(default) = default else { return };
         // Stack: value
         // if value === undefined, pop and push default, else keep value.
         // Implement with: Dup, LoadUndefined, StrictEq, JumpIfFalse skip,
@@ -5392,7 +6120,14 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::JumpIfFalse);
         self.emit_jump_placeholder(skip_label);
         self.emit_op(Op::Pop);
-        self.bytecode.extend_from_slice(default_bc);
+        // Re-emit the default bytecodes, adjusting constant and function indices
+        // so they reference the current scope's pools.
+        let const_offset = self.constants.len();
+        self.constants.extend_from_slice(&default.constants);
+        let func_offset = self.functions.len();
+        self.functions.extend(default.functions.iter().cloned());
+        let adjusted = adjust_bytecode(&default.code, const_offset, func_offset);
+        self.bytecode.extend_from_slice(&adjusted);
         self.patch_label(skip_label);
     }
 
@@ -5495,6 +6230,132 @@ impl<'src> Parser<'src> {
         // Leave the result array on top of the stack.
         self.emit_op(Op::GetLocal);
         self.emit_u16(result_slot);
+        Ok(())
+    }
+
+    /// Emit code that creates a rest object from `source`, excluding the
+    /// keys listed in `excluded_props`. The resulting object is pushed onto
+    /// the stack and then assigned to the local variable named `rest_name`.
+    fn emit_object_rest(
+        &mut self,
+        source_slot: u16,
+        excluded_props: &[ObjectPatternProperty],
+        rest_name: &str,
+    ) -> Result<(), ParseError> {
+        // Strategy: result = {}; keys = Object.keys(source);
+        // for (i = 0; i < keys.length; i++) {
+        //   k = keys[i];
+        //   if (k !== "excl1" && k !== "excl2" && ...) result[k] = source[k];
+        // }
+        // rest_name = result;
+        let result_slot = self.declare_anonymous_local();
+        let keys_slot = self.declare_anonymous_local();
+        let i_slot = self.declare_anonymous_local();
+        let k_slot = self.declare_anonymous_local();
+
+        // result = {}
+        self.emit_op(Op::NewObject);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(result_slot);
+        self.emit_op(Op::Pop);
+
+        // keys = Object.keys(source)
+        let object_const = self.add_string_constant("Object");
+        self.emit_op(Op::GetGlobal);
+        self.emit_u32(object_const);
+        let keys_const = self.add_string_constant("keys");
+        self.emit_op(Op::GetProp);
+        self.emit_u32(keys_const);
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(source_slot);
+        self.emit_op(Op::Call);
+        self.emit_u16(1);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(keys_slot);
+        self.emit_op(Op::Pop);
+
+        // i = 0
+        self.emit_number(0.0);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(i_slot);
+        self.emit_op(Op::Pop);
+
+        let loop_start = self.bytecode.len();
+        // cond: i < keys.length
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(i_slot);
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(keys_slot);
+        let len_const = self.add_string_constant("length");
+        self.emit_op(Op::GetProp);
+        self.emit_u32(len_const);
+        self.emit_op(Op::Lt);
+        let exit_label = self.emit_label();
+        self.emit_op(Op::JumpIfFalse);
+        self.emit_jump_placeholder(exit_label);
+
+        // k = keys[i]
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(keys_slot);
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(i_slot);
+        self.emit_op(Op::GetElem);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(k_slot);
+        self.emit_op(Op::Pop);
+
+        // Check if k is in the excluded list. For each excluded key, emit:
+        // k !== "key" && ...
+        // If any match, skip the copy.
+        let skip_copy_label = self.emit_label();
+        for prop in excluded_props {
+            self.emit_op(Op::GetLocal);
+            self.emit_u16(k_slot);
+            let key_const = self.add_string_constant(&prop.key);
+            self.emit_op(Op::LoadConst);
+            self.emit_u32(key_const);
+            self.emit_op(Op::StrictEq);
+            self.emit_op(Op::JumpIfTrue);
+            self.emit_jump_placeholder(skip_copy_label);
+        }
+
+        // result[k] = source[k]
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(result_slot);
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(k_slot);
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(source_slot);
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(k_slot);
+        self.emit_op(Op::GetElem);
+        self.emit_op(Op::SetElem);
+        self.emit_op(Op::Pop);
+
+        self.patch_label(skip_copy_label);
+
+        // i++
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(i_slot);
+        self.emit_op(Op::Inc);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(i_slot);
+        self.emit_op(Op::Pop);
+
+        self.emit_op(Op::Jump);
+        #[allow(clippy::cast_possible_truncation)]
+        let offset = loop_start as i32 - self.bytecode.len() as i32 - 4;
+        self.emit_i32(offset);
+
+        self.patch_label(exit_label);
+
+        // Assign result to rest_name local
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(result_slot);
+        let rest_idx = self.declare_local(rest_name);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(rest_idx);
+        self.emit_op(Op::Pop);
         Ok(())
     }
 

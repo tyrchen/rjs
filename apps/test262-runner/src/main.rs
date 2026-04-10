@@ -597,6 +597,8 @@ fn curated_test_dirs() -> Vec<&'static str> {
         "language/expressions/class",
         "built-ins/Date",
         "built-ins/JSON",
+        "language/destructuring",
+        "language/expressions/assignment/destructuring",
     ]
 }
 
