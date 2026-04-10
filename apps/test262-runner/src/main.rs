@@ -243,8 +243,6 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "Proxy",
     "SharedArrayBuffer",
     "Atomics",
-    "String.prototype.matchAll",
-    "well-formed-json-stringify",
     "top-level-await",
     "import-assertions",
     "json-modules",
