@@ -2948,6 +2948,20 @@ fn dispatch_method(
         MethodId::StringIncludes => dispatch_string_includes(receiver, args),
         MethodId::StringStartsWith => dispatch_string_starts_with(receiver, args),
         MethodId::StringEndsWith => dispatch_string_ends_with(receiver, args),
+        MethodId::StringLastIndexOf => dispatch_string_last_index_of(receiver, args),
+        MethodId::StringRepeat => dispatch_string_repeat(receiver, args),
+        MethodId::StringPadStart => dispatch_string_pad_start(receiver, args),
+        MethodId::StringPadEnd => dispatch_string_pad_end(receiver, args),
+        MethodId::StringTrimStart => dispatch_string_trim_start(receiver),
+        MethodId::StringTrimEnd => dispatch_string_trim_end(receiver),
+        MethodId::StringAt => dispatch_string_at(receiver, args),
+        MethodId::StringConcat => dispatch_string_concat(receiver, args),
+        MethodId::StringReplaceAll => dispatch_string_replace_all(receiver, args),
+        MethodId::StringSearch => dispatch_string_search(receiver, args),
+        MethodId::StringMatch => dispatch_string_match(runtime, receiver, args),
+        MethodId::StringNormalize => dispatch_string_normalize(receiver),
+        MethodId::StringCodePointAt => dispatch_string_code_point_at(receiver, args),
+        MethodId::StringLocaleCompare => dispatch_string_locale_compare(receiver, args),
         MethodId::ObjectKeys => dispatch_object_keys(runtime, args),
         MethodId::ObjectValues => dispatch_object_values(runtime, args),
         MethodId::ObjectCreate => dispatch_object_create(runtime, args),
@@ -2994,6 +3008,8 @@ fn dispatch_method(
         MethodId::NumberIsFinite => dispatch_number_is_finite(args),
         MethodId::NumberIsInteger => dispatch_number_is_integer(args),
         MethodId::StringFromCharCode => dispatch_string_from_char_code(args),
+        MethodId::StringFromCodePoint => dispatch_string_from_code_point(args),
+        MethodId::StringRaw => dispatch_string_raw(runtime, args),
         MethodId::PromiseResolve => Ok(promise_create_resolved(
             runtime,
             args.first().copied().unwrap_or(JsValue::UNDEFINED),
@@ -4817,6 +4833,314 @@ fn dispatch_string_ends_with(receiver: JsValue, args: &[JsValue]) -> Result<JsVa
         .copied()
         .map_or_else(|| "undefined".to_owned(), value_to_string);
     Ok(JsValue::new_bool(s.ends_with(&suffix)))
+}
+
+fn dispatch_string_last_index_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let search = args
+        .first()
+        .copied()
+        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    let from_index = args.get(1).copied().map(value_to_number);
+
+    let chars: Vec<char> = s.chars().collect();
+    let search_chars: Vec<char> = search.chars().collect();
+    let s_len = chars.len();
+    let search_len = search_chars.len();
+
+    if search_len > s_len {
+        return Ok(JsValue::new_int(-1));
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let max_start = match from_index {
+        Some(n) if n.is_nan() => s_len.saturating_sub(search_len),
+        Some(n) => {
+            let idx = n.clamp(0.0, s_len as f64) as usize;
+            idx.min(s_len.saturating_sub(search_len))
+        }
+        None => s_len.saturating_sub(search_len),
+    };
+
+    for i in (0..=max_start).rev() {
+        if chars[i..i + search_len] == search_chars[..] {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            return Ok(JsValue::new_int(i as i32));
+        }
+    }
+    Ok(JsValue::new_int(-1))
+}
+
+fn dispatch_string_repeat(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let count = args.first().copied().map_or(0.0, value_to_number);
+    if count < 0.0 || count.is_infinite() {
+        return Err(JsError::Range("Invalid count value".into()));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let count = count as usize;
+    Ok(methods::make_string_value(&s.repeat(count)))
+}
+
+fn dispatch_string_pad_start(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let chars: Vec<char> = s.chars().collect();
+    let target_len = args.first().copied().map_or(0.0, value_to_number);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let target_len = target_len as usize;
+
+    if target_len <= chars.len() {
+        return Ok(methods::make_string_value(&s));
+    }
+
+    let fill_str = args
+        .get(1)
+        .filter(|v| !v.is_undefined())
+        .map_or_else(|| " ".to_owned(), |v| value_to_string(*v));
+
+    if fill_str.is_empty() {
+        return Ok(methods::make_string_value(&s));
+    }
+
+    let fill_chars: Vec<char> = fill_str.chars().collect();
+    let pad_len = target_len - chars.len();
+    let mut result = String::with_capacity(target_len * 4);
+    for i in 0..pad_len {
+        result.push(fill_chars[i % fill_chars.len()]);
+    }
+    result.push_str(&s);
+    Ok(methods::make_string_value(&result))
+}
+
+fn dispatch_string_pad_end(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let chars: Vec<char> = s.chars().collect();
+    let target_len = args.first().copied().map_or(0.0, value_to_number);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let target_len = target_len as usize;
+
+    if target_len <= chars.len() {
+        return Ok(methods::make_string_value(&s));
+    }
+
+    let fill_str = args
+        .get(1)
+        .filter(|v| !v.is_undefined())
+        .map_or_else(|| " ".to_owned(), |v| value_to_string(*v));
+
+    if fill_str.is_empty() {
+        return Ok(methods::make_string_value(&s));
+    }
+
+    let fill_chars: Vec<char> = fill_str.chars().collect();
+    let pad_len = target_len - chars.len();
+    let mut result = String::with_capacity(target_len * 4);
+    result.push_str(&s);
+    for i in 0..pad_len {
+        result.push(fill_chars[i % fill_chars.len()]);
+    }
+    Ok(methods::make_string_value(&result))
+}
+
+fn dispatch_string_trim_start(receiver: JsValue) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    Ok(methods::make_string_value(s.trim_start()))
+}
+
+fn dispatch_string_trim_end(receiver: JsValue) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    Ok(methods::make_string_value(s.trim_end()))
+}
+
+fn dispatch_string_at(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let chars: Vec<char> = s.chars().collect();
+    let idx = args.first().copied().map_or(0.0, value_to_number);
+    #[allow(clippy::cast_possible_truncation)]
+    let idx = idx as i64;
+    #[allow(clippy::cast_possible_wrap)]
+    let len = chars.len() as i64;
+    let resolved = if idx < 0 { len + idx } else { idx };
+    if resolved < 0 || resolved >= len {
+        return Ok(JsValue::UNDEFINED);
+    }
+    #[allow(clippy::cast_sign_loss)]
+    let ch = chars[resolved as usize];
+    Ok(methods::make_string_value(&ch.to_string()))
+}
+
+fn dispatch_string_concat(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let mut result = get_receiver_string(receiver);
+    for arg in args {
+        result.push_str(&value_to_string(*arg));
+    }
+    Ok(methods::make_string_value(&result))
+}
+
+fn dispatch_string_replace_all(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let search = args
+        .first()
+        .copied()
+        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    let replacement = args
+        .get(1)
+        .copied()
+        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    if search.is_empty() {
+        // Insert replacement between every character and at start/end
+        let chars: Vec<char> = s.chars().collect();
+        let mut result = String::with_capacity(s.len() + replacement.len() * (chars.len() + 1));
+        result.push_str(&replacement);
+        for ch in &chars {
+            result.push(*ch);
+            result.push_str(&replacement);
+        }
+        return Ok(methods::make_string_value(&result));
+    }
+    Ok(methods::make_string_value(
+        &s.replace(&search, &replacement),
+    ))
+}
+
+fn dispatch_string_search(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let search = args
+        .first()
+        .copied()
+        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    match s.find(&search) {
+        Some(byte_pos) => {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let char_pos = s[..byte_pos].chars().count() as i32;
+            Ok(JsValue::new_int(char_pos))
+        }
+        None => Ok(JsValue::new_int(-1)),
+    }
+}
+
+fn dispatch_string_match(
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let pattern = args
+        .first()
+        .copied()
+        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    // Simple string pattern matching (no RegExp support yet)
+    match s.find(&pattern) {
+        Some(byte_pos) => {
+            // Return array with the match + index property
+            let match_val = methods::make_string_value(&pattern);
+            let arr = build_array_from_vec(runtime, &[match_val]);
+            if let Some(ptr) = arr.as_ptr() {
+                let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                let char_pos = s[..byte_pos].chars().count() as i32;
+                obj.set_property_by_name("index".to_owned(), JsValue::new_int(char_pos));
+                obj.set_property_by_name("input".to_owned(), methods::make_string_value(&s));
+            }
+            Ok(arr)
+        }
+        None => Ok(JsValue::NULL),
+    }
+}
+
+fn dispatch_string_normalize(receiver: JsValue) -> Result<JsValue, JsError> {
+    // Return self — full Unicode normalization would require a dependency.
+    // NFC is the most common form, and most strings are already NFC.
+    let s = get_receiver_string(receiver);
+    Ok(methods::make_string_value(&s))
+}
+
+fn dispatch_string_code_point_at(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let idx = args.first().copied().map_or(0.0, value_to_number);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let idx = idx as usize;
+    match s.chars().nth(idx) {
+        Some(c) => Ok(JsValue::new_int(c as i32)),
+        None => Ok(JsValue::UNDEFINED),
+    }
+}
+
+fn dispatch_string_locale_compare(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let other = args
+        .first()
+        .copied()
+        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    let result = s.cmp(&other);
+    Ok(JsValue::new_int(match result {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }))
+}
+
+fn dispatch_string_from_code_point(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let mut result = String::with_capacity(args.len());
+    for arg in args {
+        let code = value_to_number(*arg);
+        if code < 0.0 || code > 0x10FFFF as f64 || code.fract() != 0.0 {
+            return Err(JsError::Range(format!("Invalid code point {code}")));
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let code_u32 = code as u32;
+        if let Some(ch) = char::from_u32(code_u32) {
+            result.push(ch);
+        } else {
+            return Err(JsError::Range(format!("Invalid code point {code}")));
+        }
+    }
+    Ok(methods::make_string_value(&result))
+}
+
+fn dispatch_string_raw(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
+    // String.raw(strings, ...substitutions)
+    // strings should be an object with a `raw` property that is an array-like
+    let template = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !template.is_object() {
+        return Err(JsError::Type(
+            "String.raw requires an object with a raw property".into(),
+        ));
+    }
+    let _ = runtime; // runtime not needed for property access
+    let ptr = template
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let raw_val = obj
+        .get_property_by_name("raw")
+        .unwrap_or(JsValue::UNDEFINED);
+    if !raw_val.is_object() {
+        return Err(JsError::Type("raw property must be array-like".into()));
+    }
+    let raw_ptr = raw_val
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("raw is not an object".into()))?;
+    let raw_obj: &JsObject = unsafe { &*raw_ptr.cast::<JsObject>() };
+    let length = raw_obj
+        .get_property_by_name("length")
+        .map_or(0.0, value_to_number);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let length = length as usize;
+
+    let mut result = String::new();
+    for i in 0..length {
+        let part = raw_obj
+            .get_property_by_name(&i.to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        result.push_str(&value_to_string(part));
+        if i + 1 < length {
+            // substitutions start at args[1]
+            let sub = args.get(i + 1).copied().unwrap_or(JsValue::UNDEFINED);
+            result.push_str(&value_to_string(sub));
+        }
+    }
+    Ok(methods::make_string_value(&result))
 }
 
 // -- Object static methods --

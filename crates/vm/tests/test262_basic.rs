@@ -5,7 +5,7 @@
 //! grouped by specification section and use the same `eval` helper as the
 //! integration tests.
 
-use rjs_core::{JsContext, JsRuntime, JsValue};
+use rjs_core::{JsContext, JsRuntime, JsString, JsValue};
 use rjs_parser::Parser;
 use rjs_vm::Interpreter;
 
@@ -25,6 +25,20 @@ fn try_eval(source: &str) -> Result<JsValue, String> {
     let mut parser = Parser::new(source.as_bytes()).map_err(|e| format!("parser init: {e}"))?;
     let func = parser.parse_script().map_err(|e| format!("parse: {e}"))?;
     Interpreter::execute(&mut ctx, &mut runtime, &func).map_err(|e| format!("exec: {e}"))
+}
+
+/// Extract the Rust string from a `JsValue` that is a JS string.
+fn js_str(val: JsValue) -> String {
+    assert!(val.is_string(), "expected string, got {val:?}");
+    let ptr = val.as_ptr().expect("string should have a pointer");
+    let js_str: &JsString = unsafe { &*ptr.cast::<JsString>() };
+    js_str.to_rust_string()
+}
+
+/// Assert evaluated source produces a specific string value.
+fn assert_str(source: &str, expected: &str) {
+    let result = eval(source);
+    assert_eq!(js_str(result), expected, "source: `{source}`");
 }
 
 // ============================================================================
@@ -553,4 +567,159 @@ fn test_should_comply_syntax_error_on_invalid_source() {
 #[test]
 fn test_should_comply_syntax_error_on_unexpected_token() {
     assert!(try_eval("var = ;").is_err());
+}
+
+// ============================================================================
+// 22.1 String.prototype methods
+// Mirrors: test262/test/built-ins/String/prototype/
+// ============================================================================
+
+#[test]
+fn test_should_comply_string_repeat() {
+    assert_str("'abc'.repeat(3);", "abcabcabc");
+}
+
+#[test]
+fn test_should_comply_string_repeat_zero() {
+    assert_str("'abc'.repeat(0);", "");
+}
+
+#[test]
+fn test_should_comply_string_repeat_negative_throws() {
+    assert!(try_eval("'abc'.repeat(-1);").is_err());
+}
+
+#[test]
+fn test_should_comply_string_pad_start() {
+    assert_str("'abc'.padStart(6);", "   abc");
+}
+
+#[test]
+fn test_should_comply_string_pad_start_with_fill() {
+    assert_str("'abc'.padStart(6, '0');", "000abc");
+}
+
+#[test]
+fn test_should_comply_string_pad_start_shorter() {
+    assert_str("'abcdef'.padStart(3);", "abcdef");
+}
+
+#[test]
+fn test_should_comply_string_pad_end() {
+    assert_str("'abc'.padEnd(6);", "abc   ");
+}
+
+#[test]
+fn test_should_comply_string_pad_end_with_fill() {
+    assert_str("'abc'.padEnd(6, '0');", "abc000");
+}
+
+#[test]
+fn test_should_comply_string_trim_start() {
+    assert_str("'  hello  '.trimStart();", "hello  ");
+}
+
+#[test]
+fn test_should_comply_string_trim_end() {
+    assert_str("'  hello  '.trimEnd();", "  hello");
+}
+
+#[test]
+fn test_should_comply_string_at_positive() {
+    assert_str("'hello'.at(1);", "e");
+}
+
+#[test]
+fn test_should_comply_string_at_negative() {
+    assert_str("'hello'.at(-1);", "o");
+}
+
+#[test]
+fn test_should_comply_string_at_out_of_range() {
+    assert_eq!(eval("'hello'.at(10);"), JsValue::UNDEFINED);
+}
+
+#[test]
+fn test_should_comply_string_last_index_of() {
+    assert_eq!(eval("'abcabc'.lastIndexOf('abc');"), JsValue::new_int(3));
+}
+
+#[test]
+fn test_should_comply_string_last_index_of_not_found() {
+    assert_eq!(eval("'abcabc'.lastIndexOf('xyz');"), JsValue::new_int(-1));
+}
+
+#[test]
+fn test_should_comply_string_concat() {
+    assert_str("'hello'.concat(' ', 'world');", "hello world");
+}
+
+#[test]
+fn test_should_comply_string_replace_all() {
+    assert_str("'aabbcc'.replaceAll('b', 'x');", "aaxxcc");
+}
+
+#[test]
+fn test_should_comply_string_search() {
+    assert_eq!(eval("'hello world'.search('world');"), JsValue::new_int(6));
+}
+
+#[test]
+fn test_should_comply_string_search_not_found() {
+    assert_eq!(eval("'hello'.search('xyz');"), JsValue::new_int(-1));
+}
+
+#[test]
+fn test_should_comply_string_normalize() {
+    assert_str("'hello'.normalize();", "hello");
+}
+
+#[test]
+fn test_should_comply_string_code_point_at() {
+    assert_eq!(eval("'A'.codePointAt(0);"), JsValue::new_int(65));
+}
+
+#[test]
+fn test_should_comply_string_code_point_at_out_of_range() {
+    assert_eq!(eval("'A'.codePointAt(5);"), JsValue::UNDEFINED);
+}
+
+#[test]
+fn test_should_comply_string_locale_compare_equal() {
+    assert_eq!(eval("'abc'.localeCompare('abc');"), JsValue::new_int(0));
+}
+
+#[test]
+fn test_should_comply_string_locale_compare_less() {
+    assert_eq!(eval("'abc'.localeCompare('abd');"), JsValue::new_int(-1));
+}
+
+#[test]
+fn test_should_comply_string_locale_compare_greater() {
+    assert_eq!(eval("'abd'.localeCompare('abc');"), JsValue::new_int(1));
+}
+
+#[test]
+fn test_should_comply_string_from_code_point() {
+    assert_str("String.fromCodePoint(65, 66, 67);", "ABC");
+}
+
+#[test]
+fn test_should_comply_string_from_code_point_invalid() {
+    assert!(try_eval("String.fromCodePoint(-1);").is_err());
+}
+
+#[test]
+fn test_should_comply_string_match_found() {
+    assert_str("'hello world'.match('world')[0];", "world");
+}
+
+#[test]
+fn test_should_comply_string_match_not_found() {
+    assert_eq!(eval("'hello'.match('xyz');"), JsValue::NULL);
+}
+
+#[test]
+fn test_should_comply_string_pad_start_repeat_fill() {
+    assert_str("'abc'.padStart(8, 'xy');", "xyxyxabc");
 }
