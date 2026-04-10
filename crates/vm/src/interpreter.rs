@@ -4014,14 +4014,10 @@ fn dispatch_regexp_exec(
         .ok_or_else(|| JsError::Type("RegExp.prototype.exec requires a RegExp receiver".into()))?;
     let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
 
-    let compiled = get_compiled_regexp(obj)
-        .ok_or_else(|| JsError::Type("not a RegExp object".into()))?;
+    let compiled =
+        get_compiled_regexp(obj).ok_or_else(|| JsError::Type("not a RegExp object".into()))?;
 
-    let input = args
-        .first()
-        .copied()
-        .map(to_string)
-        .unwrap_or_default();
+    let input = args.first().copied().map(to_string).unwrap_or_default();
 
     // Get lastIndex for global/sticky regexps.
     let last_index = obj
@@ -6489,14 +6485,50 @@ fn dispatch_string_split(
 
 fn dispatch_string_replace(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    let search = args
-        .first()
-        .copied()
-        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let replacement = args
         .get(1)
         .copied()
         .map_or_else(|| "undefined".to_owned(), value_to_string);
+
+    // Check if arg is a RegExp object.
+    if arg0.is_object()
+        && let Some(ptr) = arg0.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(compiled) = get_compiled_regexp(obj) {
+            let is_global = compiled.flags.global;
+            let mut result = String::with_capacity(s.len());
+            let mut last_end = 0;
+            let mut start = 0;
+            loop {
+                let m = rjs_regexp::exec(compiled, &s, start);
+                if !m.matched {
+                    break;
+                }
+                if let Some(Some((s_idx, e_idx))) = m.captures.first() {
+                    result.push_str(&s[last_end..*s_idx]);
+                    // Simple replacement (no $1/$& substitution for now).
+                    result.push_str(&replacement);
+                    last_end = *e_idx;
+                    start = if *e_idx == *s_idx {
+                        *e_idx + 1
+                    } else {
+                        *e_idx
+                    };
+                    if !is_global || start > s.len() {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            result.push_str(&s[last_end..]);
+            return Ok(methods::make_string_value(&result));
+        }
+    }
+
+    let search = value_to_string(arg0);
     // JS replace() only replaces the first occurrence (without /g flag)
     let result = match s.find(&search) {
         Some(pos) => {
@@ -6708,10 +6740,26 @@ fn dispatch_string_replace_all(receiver: JsValue, args: &[JsValue]) -> Result<Js
 
 fn dispatch_string_search(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    let search = args
-        .first()
-        .copied()
-        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+
+    // Check if arg is a RegExp object.
+    if arg0.is_object()
+        && let Some(ptr) = arg0.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(compiled) = get_compiled_regexp(obj) {
+            let result = rjs_regexp::exec(compiled, &s, 0);
+            if result.matched
+                && let Some(Some((start, _))) = result.captures.first()
+            {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                return Ok(JsValue::new_int(*start as i32));
+            }
+            return Ok(JsValue::new_int(-1));
+        }
+    }
+
+    let search = value_to_string(arg0);
     match s.find(&search) {
         Some(byte_pos) => {
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -6728,14 +6776,50 @@ fn dispatch_string_match(
     args: &[JsValue],
 ) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    let pattern = args
-        .first()
-        .copied()
-        .map_or_else(|| "undefined".to_owned(), value_to_string);
-    // Simple string pattern matching (no RegExp support yet)
+    let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+
+    // Check if arg is a RegExp object.
+    if arg0.is_object()
+        && let Some(ptr) = arg0.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(compiled) = get_compiled_regexp(obj) {
+            if compiled.flags.global {
+                // Global match: collect all matches into an array.
+                let mut matches = Vec::new();
+                let mut start = 0;
+                loop {
+                    let result = rjs_regexp::exec(compiled, &s, start);
+                    if !result.matched {
+                        break;
+                    }
+                    if let Some(Some((s_idx, e_idx))) = result.captures.first() {
+                        matches.push(make_string_value(&s[*s_idx..*e_idx]));
+                        start = if *e_idx == *s_idx {
+                            *e_idx + 1
+                        } else {
+                            *e_idx
+                        };
+                        if start > s.len() {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if matches.is_empty() {
+                    return Ok(JsValue::NULL);
+                }
+                return Ok(build_array_from_vec(runtime, &matches));
+            }
+            // Non-global: return exec-style result.
+            return dispatch_regexp_exec(arg0, &[make_string_value(&s)], runtime);
+        }
+    }
+
+    let pattern = value_to_string(arg0);
     match s.find(&pattern) {
         Some(byte_pos) => {
-            // Return array with the match + index property
             let match_val = methods::make_string_value(&pattern);
             let arr = build_array_from_vec(runtime, &[match_val]);
             if let Some(ptr) = arr.as_ptr() {
@@ -8283,9 +8367,7 @@ fn call_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<
             // Array() as function creates an empty array
             Ok(create_empty_array(runtime))
         }
-        id if id == BuiltinFn::Function as usize => {
-            new_function_constructor(runtime, args)
-        }
+        id if id == BuiltinFn::Function as usize => new_function_constructor(runtime, args),
         id if id == BuiltinFn::RegExp as usize => construct_regexp(runtime, args),
         id if id == BuiltinFn::AggregateError as usize => Ok(create_aggregate_error(runtime, args)),
         id if is_error_builtin(id) => {
@@ -8449,8 +8531,7 @@ fn new_function_constructor(
     };
 
     let source = format!("function anonymous({params_str}) {{ {body_str} }}");
-    let mut parser =
-        Parser::new(source.as_bytes()).map_err(|e| JsError::Syntax(format!("{e}")))?;
+    let mut parser = Parser::new(source.as_bytes()).map_err(|e| JsError::Syntax(format!("{e}")))?;
     let script = parser
         .parse_script()
         .map_err(|e| JsError::Syntax(format!("{e}")))?;
