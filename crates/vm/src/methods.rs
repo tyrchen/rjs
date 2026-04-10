@@ -274,6 +274,25 @@ pub enum MethodId {
     FunctionApply = 601,
     FunctionBind = 602,
     FunctionToString = 603,
+    // Additional Object static methods
+    ObjectEntries = 700,
+    ObjectDefineProperties = 701,
+    ObjectGetOwnPropertyDescriptor = 702,
+    ObjectGetOwnPropertyDescriptors = 703,
+    ObjectGetOwnPropertyNames = 704,
+    ObjectSetPrototypeOf = 705,
+    ObjectIs = 706,
+    ObjectHasOwn = 707,
+    ObjectFreeze = 708,
+    ObjectSeal = 709,
+    ObjectIsFrozen = 710,
+    ObjectIsSealed = 711,
+    ObjectPreventExtensions = 712,
+    ObjectIsExtensible = 713,
+    ObjectFromEntries = 714,
+    // Object instance methods
+    PropertyIsEnumerable = 715,
+    IsPrototypeOf = 716,
 }
 
 /// Create a `JsValue` representing a bound built-in method.
@@ -529,6 +548,23 @@ fn method_id_from_u16(id: u16) -> Option<MethodId> {
         601 => Some(MethodId::FunctionApply),
         602 => Some(MethodId::FunctionBind),
         603 => Some(MethodId::FunctionToString),
+        700 => Some(MethodId::ObjectEntries),
+        701 => Some(MethodId::ObjectDefineProperties),
+        702 => Some(MethodId::ObjectGetOwnPropertyDescriptor),
+        703 => Some(MethodId::ObjectGetOwnPropertyDescriptors),
+        704 => Some(MethodId::ObjectGetOwnPropertyNames),
+        705 => Some(MethodId::ObjectSetPrototypeOf),
+        706 => Some(MethodId::ObjectIs),
+        707 => Some(MethodId::ObjectHasOwn),
+        708 => Some(MethodId::ObjectFreeze),
+        709 => Some(MethodId::ObjectSeal),
+        710 => Some(MethodId::ObjectIsFrozen),
+        711 => Some(MethodId::ObjectIsSealed),
+        712 => Some(MethodId::ObjectPreventExtensions),
+        713 => Some(MethodId::ObjectIsExtensible),
+        714 => Some(MethodId::ObjectFromEntries),
+        715 => Some(MethodId::PropertyIsEnumerable),
+        716 => Some(MethodId::IsPrototypeOf),
         _ => None,
     }
 }
@@ -713,6 +749,8 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
         "toString" => Some(make_method_value(MethodId::ToString)),
         "valueOf" => Some(make_method_value(MethodId::ValueOf)),
         "hasOwnProperty" => Some(make_method_value(MethodId::HasOwnProperty)),
+        "propertyIsEnumerable" => Some(make_method_value(MethodId::PropertyIsEnumerable)),
+        "isPrototypeOf" => Some(make_method_value(MethodId::IsPrototypeOf)),
         _ => None,
     }
 }
@@ -745,10 +783,29 @@ pub fn resolve_object_static(name: &str) -> Option<JsValue> {
     match name {
         "keys" => Some(make_method_value(MethodId::ObjectKeys)),
         "values" => Some(make_method_value(MethodId::ObjectValues)),
+        "entries" => Some(make_method_value(MethodId::ObjectEntries)),
         "create" => Some(make_method_value(MethodId::ObjectCreate)),
         "defineProperty" => Some(make_method_value(MethodId::ObjectDefineProperty)),
+        "defineProperties" => Some(make_method_value(MethodId::ObjectDefineProperties)),
+        "getOwnPropertyDescriptor" => {
+            Some(make_method_value(MethodId::ObjectGetOwnPropertyDescriptor))
+        }
+        "getOwnPropertyDescriptors" => {
+            Some(make_method_value(MethodId::ObjectGetOwnPropertyDescriptors))
+        }
+        "getOwnPropertyNames" => Some(make_method_value(MethodId::ObjectGetOwnPropertyNames)),
         "getPrototypeOf" => Some(make_method_value(MethodId::ObjectGetPrototypeOf)),
+        "setPrototypeOf" => Some(make_method_value(MethodId::ObjectSetPrototypeOf)),
         "assign" => Some(make_method_value(MethodId::ObjectAssign)),
+        "is" => Some(make_method_value(MethodId::ObjectIs)),
+        "hasOwn" => Some(make_method_value(MethodId::ObjectHasOwn)),
+        "freeze" => Some(make_method_value(MethodId::ObjectFreeze)),
+        "seal" => Some(make_method_value(MethodId::ObjectSeal)),
+        "isFrozen" => Some(make_method_value(MethodId::ObjectIsFrozen)),
+        "isSealed" => Some(make_method_value(MethodId::ObjectIsSealed)),
+        "preventExtensions" => Some(make_method_value(MethodId::ObjectPreventExtensions)),
+        "isExtensible" => Some(make_method_value(MethodId::ObjectIsExtensible)),
+        "fromEntries" => Some(make_method_value(MethodId::ObjectFromEntries)),
         _ => None,
     }
 }
