@@ -6,7 +6,10 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        mpsc,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -220,13 +223,11 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "SharedArrayBuffer",
     "Atomics",
     "String.prototype.matchAll",
-    "globalThis",
     "FinalizationRegistry",
     "well-formed-json-stringify",
     "top-level-await",
     "import-assertions",
     "json-modules",
-    "AggregateError",
 ];
 
 /// Flags that cause a test to be skipped.
@@ -334,21 +335,9 @@ fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
         }
     }
 
-    // Skip tests that use built-in constructors we haven't fully implemented.
-    if source.contains("new RegExp(") || source.contains("new Function(") {
-        return Some("uses new Constructor()".into());
-    }
-    // __proto__ direct access is not yet supported (prototype chain is via Object methods).
-    if source.contains("__proto__") {
-        return Some("uses __proto__".into());
-    }
-    // Regex literals.
-    if source.contains("RegExp") {
-        return Some("uses RegExp".into());
-    }
-    // Function.call and Function.apply are not yet supported.
-    if source.contains(".call(") || source.contains(".apply(") {
-        return Some("uses .call/.apply".into());
+    // Skip tests that use the Function constructor (not yet implemented).
+    if source.contains("new Function(") {
+        return Some("uses new Function()".into());
     }
     // $DONOTEVALUATE is used in negative/parse tests; handled separately.
     // But skip resolution-phase negative tests.
@@ -393,14 +382,35 @@ fn run_test(test_base: &Path, rel_path: &str) -> TestResult {
     run_with_timeout(source, meta)
 }
 
+/// Maximum number of concurrent test threads (limit CPU usage).
+const MAX_CONCURRENT_THREADS: usize = 6;
+
+/// Global counter of currently running test threads.
+static RUNNING_THREADS: AtomicUsize = AtomicUsize::new(0);
+
 /// Execute a test on a separate thread with a timeout guard.
+/// Limits concurrency to `MAX_CONCURRENT_THREADS` to avoid saturating all cores.
 fn run_with_timeout(source: String, meta: TestMetadata) -> TestResult {
+    // Wait until a thread slot is available.
+    loop {
+        let current = RUNNING_THREADS.load(Ordering::Acquire);
+        if current < MAX_CONCURRENT_THREADS
+            && RUNNING_THREADS
+                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+
     let (tx, rx) = mpsc::channel();
 
     thread::Builder::new()
         .stack_size(16 * 1024 * 1024) // 16 MB stack to handle deep recursion
         .spawn(move || {
             let result = run_positive_test(&source, &meta);
+            RUNNING_THREADS.fetch_sub(1, Ordering::Release);
             // Ignore send error -- receiver may have timed out.
             let _ = tx.send(result);
         })
@@ -409,6 +419,7 @@ fn run_with_timeout(source: String, meta: TestMetadata) -> TestResult {
     match rx.recv_timeout(TEST_TIMEOUT) {
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => {
+            // Thread may still be running; decrement will happen when it finishes.
             TestResult::Fail("timeout (possible infinite loop)".into())
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -437,6 +448,9 @@ fn run_negative_parse_test(source: &str, meta: &TestMetadata) -> TestResult {
 }
 
 /// Run a positive test: prepend harness, parse, execute, expect no error.
+///
+/// If the test has the `onlyStrict` flag, `"use strict";` is prepended
+/// before the test source (but after the harness).
 fn run_positive_test(source: &str, meta: &TestMetadata) -> TestResult {
     // For negative runtime tests, the test should throw at runtime.
     let expect_runtime_error = meta
@@ -444,7 +458,12 @@ fn run_positive_test(source: &str, meta: &TestMetadata) -> TestResult {
         .as_ref()
         .is_some_and(|n| n.phase == NegativePhase::Runtime);
 
-    let combined = format!("{MINIMAL_HARNESS}{source}");
+    let is_strict = meta.flags.iter().any(|f| f == "onlyStrict");
+    let combined = if is_strict {
+        format!("{MINIMAL_HARNESS}\"use strict\";\n{source}")
+    } else {
+        format!("{MINIMAL_HARNESS}{source}")
+    };
     let bytes = combined.as_bytes();
 
     let mut parser = match Parser::new(bytes) {
