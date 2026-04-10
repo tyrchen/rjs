@@ -1394,6 +1394,26 @@ fn exec_get_prop(
         } else {
             state.stack.push(JsValue::UNDEFINED);
         }
+    } else if obj_val.is_big_int() {
+        // BigInt property access: toString, valueOf, toLocaleString
+        match name.as_str() {
+            "toString" => {
+                state
+                    .stack
+                    .push(methods::make_method_value(MethodId::ToString));
+            }
+            "valueOf" => {
+                state
+                    .stack
+                    .push(methods::make_method_value(MethodId::ValueOf));
+            }
+            "toLocaleString" => {
+                state
+                    .stack
+                    .push(methods::make_method_value(MethodId::ToString));
+            }
+            _ => state.stack.push(JsValue::UNDEFINED),
+        }
     } else if obj_val.tag() == JsTag::Symbol as i32 {
         // Symbol property access: description, toString, valueOf
         match name.as_str() {
