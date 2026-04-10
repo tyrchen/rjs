@@ -11,7 +11,7 @@ use rjs_core::{JsBigInt, JsString, JsTag, JsValue};
 use crate::{
     error::{ParseError, TokenDisplay},
     lexer::Lexer,
-    token::Token,
+    token::{Token, is_reserved_word},
 };
 
 /// Describes the target of a left-hand-side expression for assignment.
@@ -1049,6 +1049,13 @@ impl<'src> Parser<'src> {
     fn expect_identifier(&mut self) -> Result<String, ParseError> {
         if let Token::Ident(ref name) = self.current {
             let name = name.clone();
+            // Escaped reserved words like bre\u0061k ("break") cannot be used
+            // as identifiers per ES2024 §12.6.2.
+            if is_reserved_word(&name) {
+                return Err(self.error(&format!(
+                    "'{name}' is a reserved word and cannot be used as an identifier"
+                )));
+            }
             // Escaped keywords like \u0061wait ("await") and \u0079ield ("yield")
             // are still restricted in async/generator contexts.
             if self.in_async && name == "await" {
@@ -5405,6 +5412,12 @@ impl<'src> Parser<'src> {
             }
             Token::Ident(name) => {
                 let name = name.clone();
+                // Escaped reserved words cannot be used as identifier references.
+                if is_reserved_word(&name) {
+                    return Err(self.error(&format!(
+                        "'{name}' is a reserved word and cannot be used as an identifier"
+                    )));
+                }
                 // Escaped keywords like \u0061wait ("await") / \u0079ield ("yield")
                 // are restricted as identifier references in async/generator contexts.
                 if self.in_async && name == "await" {

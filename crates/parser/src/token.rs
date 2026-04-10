@@ -573,6 +573,55 @@ pub fn lookup_keyword(s: &str) -> Option<Token> {
     }
 }
 
+/// Returns `true` if the identifier string is a reserved word that cannot
+/// be used as a binding or identifier reference, even when spelled with
+/// unicode escape sequences.
+///
+/// This covers the always-reserved keywords per ES2024 §12.6.2.
+/// Contextual keywords like `yield`, `await`, `let` are NOT included
+/// because their restrictions depend on parser context.
+pub fn is_reserved_word(s: &str) -> bool {
+    matches!(
+        s,
+        "break"
+            | "case"
+            | "catch"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "return"
+            | "switch"
+            | "this"
+            | "throw"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "class"
+            | "const"
+            | "extends"
+            | "super"
+            | "export"
+            | "import"
+            | "null"
+            | "true"
+            | "false"
+            | "enum"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
