@@ -852,6 +852,15 @@ impl JsObject {
         self.accessors.get(name).copied()
     }
 
+    /// Return an iterator over accessor property keys (if any).
+    pub fn accessor_keys(&self) -> Option<impl Iterator<Item = &String>> {
+        if self.accessors.is_empty() {
+            None
+        } else {
+            Some(self.accessors.keys())
+        }
+    }
+
     /// Remove a data property by name (from simple_props and simple_prop_flags).
     /// Used when converting a data property to an accessor.
     pub fn remove_data_property(&mut self, name: &str) {

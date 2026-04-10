@@ -7186,8 +7186,22 @@ fn dispatch_object_get_own_property_names(
     args: &[JsValue],
 ) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    // ES2015+: coerce to object
+    if obj_val.is_string() {
+        let s = methods::js_value_to_rust_string(obj_val);
+        let char_count = s.chars().count();
+        let mut names: Vec<JsValue> = (0..char_count)
+            .map(|i| methods::make_string_value(&i.to_string()))
+            .collect();
+        names.push(methods::make_string_value("length"));
+        return Ok(build_array_from_vec(runtime, &names));
+    }
+    if obj_val.is_null() || obj_val.is_undefined() {
+        return Err(JsError::Type(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
     if !obj_val.is_object() {
-        // Return empty array for non-object inputs
         return Ok(build_array_from_vec(runtime, &[]));
     }
     let ptr = match obj_val.as_ptr() {
@@ -7196,17 +7210,33 @@ fn dispatch_object_get_own_property_names(
     };
     let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
 
-    let mut names: Vec<JsValue> = obj
-        .simple_props()
-        .keys()
-        .filter(|k| !k.starts_with("$$"))
-        .map(|k| methods::make_string_value(k))
+    let mut numeric_keys: Vec<usize> = Vec::new();
+    let mut string_keys: Vec<String> = Vec::new();
+    for k in obj.simple_props().keys() {
+        if k.starts_with("$$") {
+            continue;
+        }
+        if let Ok(n) = k.parse::<usize>() {
+            numeric_keys.push(n);
+        } else {
+            string_keys.push(k.clone());
+        }
+    }
+    // Also include accessor-only property names
+    if let Some(accessors) = obj.accessor_keys() {
+        for k in accessors {
+            if k.starts_with("$$") || obj.simple_props().contains_key(k) {
+                continue;
+            }
+            string_keys.push(k.clone());
+        }
+    }
+    numeric_keys.sort_unstable();
+    let mut names: Vec<JsValue> = numeric_keys
+        .iter()
+        .map(|n| methods::make_string_value(&n.to_string()))
         .collect();
-    names.sort_by(|a, b| {
-        let sa = methods::js_value_to_rust_string(*a);
-        let sb = methods::js_value_to_rust_string(*b);
-        sa.cmp(&sb)
-    });
+    names.extend(string_keys.iter().map(|k| methods::make_string_value(k)));
     Ok(build_array_from_vec(runtime, &names))
 }
 
