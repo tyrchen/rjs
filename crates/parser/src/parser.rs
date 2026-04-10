@@ -2791,21 +2791,29 @@ impl<'src> Parser<'src> {
         self.loop_stack = Vec::new();
         self.function_depth += 1;
 
+        let is_async = self.in_async;
+
         // Declare parameters as locals
         for param in &params {
             self.declare_local(param);
         }
+
+        let ret_op = if is_async {
+            Op::ReturnAsync
+        } else {
+            Op::Return
+        };
 
         if self.check(&Token::LBrace) {
             // Block body
             self.parse_block()?;
             // Implicit undefined return if no explicit return
             self.emit_op(Op::LoadUndefined);
-            self.emit_op(Op::Return);
+            self.emit_op(ret_op);
         } else {
             // Expression body - implicit return
             self.parse_assignment_expr()?;
-            self.emit_op(Op::Return);
+            self.emit_op(ret_op);
         }
 
         #[allow(clippy::cast_possible_truncation)]
@@ -2821,7 +2829,7 @@ impl<'src> Parser<'src> {
             is_module: false,
             functions: std::mem::take(&mut self.functions),
             is_generator: false,
-            is_async: false,
+            is_async,
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
@@ -5597,24 +5605,34 @@ impl<'src> Parser<'src> {
                     // async function expression (generator or not)
                     return self.parse_function_expression();
                 }
-                // Async arrow: `async (params) => body` or `async x => body`
+                // Async arrow: set in_async for the arrow body.
+                let outer_in_async = self.in_async;
+                self.in_async = true;
                 if self.check(&Token::LParen) {
                     if self.is_arrow_with_complex_params() {
-                        return self.parse_arrow_function_full();
+                        let r = self.parse_arrow_function_full();
+                        self.in_async = outer_in_async;
+                        return r;
                     }
                     if let Some(params) = self.try_parse_arrow_params()? {
-                        return self.parse_arrow_function(params);
+                        let r = self.parse_arrow_function(params);
+                        self.in_async = outer_in_async;
+                        return r;
                     }
                 }
                 if let Token::Ident(_) = &self.current {
                     let name = self.expect_identifier()?;
                     if self.check(&Token::Arrow) {
-                        return self.parse_arrow_function(vec![name]);
+                        let r = self.parse_arrow_function(vec![name]);
+                        self.in_async = outer_in_async;
+                        return r;
                     }
+                    self.in_async = outer_in_async;
                     self.emit_load_name(&name);
                     return Ok(());
                 }
                 // Bare `async` used as an identifier
+                self.in_async = outer_in_async;
                 self.emit_load_name("async");
                 Ok(())
             }
@@ -5845,13 +5863,20 @@ impl<'src> Parser<'src> {
             self.compile_destructuring(pat, *slot)?;
         }
 
+        let is_async = self.in_async;
+        let ret_op = if is_async {
+            Op::ReturnAsync
+        } else {
+            Op::Return
+        };
+
         if self.check(&Token::LBrace) {
             self.parse_block()?;
             self.emit_op(Op::LoadUndefined);
-            self.emit_op(Op::Return);
+            self.emit_op(ret_op);
         } else {
             self.parse_assignment_expr()?;
-            self.emit_op(Op::Return);
+            self.emit_op(ret_op);
         }
 
         #[allow(clippy::cast_possible_truncation)]
@@ -5867,7 +5892,7 @@ impl<'src> Parser<'src> {
             is_module: false,
             functions: std::mem::take(&mut self.functions),
             is_generator: false,
-            is_async: false,
+            is_async,
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
