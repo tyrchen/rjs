@@ -4892,6 +4892,11 @@ impl<'src> Parser<'src> {
                         self.bytecode.truncate(elem_start);
                         self.emit_op(Op::DeleteProp);
                     }
+                    LhsTarget::Local(_) | LhsTarget::Global(_) if self.strict_mode => {
+                        return Err(self.error(
+                            "deleting a variable identifier is not allowed in strict mode",
+                        ));
+                    }
                     _ => {
                         // delete <other> → evaluate and discard, push true
                         self.emit_op(Op::Pop);
