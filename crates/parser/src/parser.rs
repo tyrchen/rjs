@@ -344,6 +344,11 @@ pub enum Op {
     /// Operand: `[u32 template_idx]`
     TemplateObject = 132,
 
+    /// Copy all own enumerable properties from the top-of-stack value into
+    /// the object below it (object spread in literals: `{...src}`).
+    /// Stack: ... obj src -> ... obj
+    ObjectSpread = 133,
+
     /// Jump if top of stack is null or undefined (pops). `JumpIfNullish <i32 offset>`.
     /// Used by optional chaining `?.` to short-circuit to `undefined`.
     JumpIfNullish = 63,
@@ -1467,30 +1472,29 @@ impl<'src> Parser<'src> {
     /// Emit for-in body. On entry, the iterated object is on the stack.
     /// `loop_idx` is the local slot that holds the current key.
     fn emit_for_in_body(&mut self, loop_idx: u16) -> Result<(), ParseError> {
-        // Compute Object.keys(obj) and store in a temp.
-        // Stack: obj → obj
-        // Load Object global, GetProp "keys", obj is already on stack → need
-        // to reorder: we need [Object, obj] before Call 1.
-        // Current stack: [obj]
-        // We emit: load Object global into temp, GetProp keys, swap, call.
-        // Simpler: store obj in temp, push Object.keys fn, push obj, call.
+        // Stack: obj
+        // If the object is null or undefined, skip the for-in entirely.
         let obj_slot = self.declare_anonymous_local();
         self.emit_op(Op::SetLocal);
         self.emit_u16(obj_slot);
         self.emit_op(Op::Pop);
 
-        // Object
+        // Check for null/undefined — skip if so.
+        let skip_label = self.emit_label();
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(obj_slot);
+        self.emit_op(Op::JumpIfNullish);
+        self.emit_jump_placeholder(skip_label);
+
+        // Object.keys(obj)
         let object_const = self.add_string_constant("Object");
         self.emit_op(Op::GetGlobal);
         self.emit_u32(object_const);
-        // .keys
         let keys_const = self.add_string_constant("keys");
         self.emit_op(Op::GetProp);
         self.emit_u32(keys_const);
-        // arg: obj
         self.emit_op(Op::GetLocal);
         self.emit_u16(obj_slot);
-        // Call
         self.emit_op(Op::Call);
         self.emit_u16(1);
         let keys_slot = self.declare_anonymous_local();
@@ -1498,7 +1502,10 @@ impl<'src> Parser<'src> {
         self.emit_u16(keys_slot);
         self.emit_op(Op::Pop);
 
-        self.emit_index_loop(keys_slot, loop_idx, true)
+        self.emit_index_loop(keys_slot, loop_idx, true)?;
+
+        self.patch_label(skip_label);
+        Ok(())
     }
 
     /// Lower `yield* <expr>` (with `<expr>` already pushed onto the stack)
@@ -1704,6 +1711,13 @@ impl<'src> Parser<'src> {
         self.emit_u16(obj_slot);
         self.emit_op(Op::Pop);
 
+        // Skip if null/undefined
+        let skip_label = self.emit_label();
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(obj_slot);
+        self.emit_op(Op::JumpIfNullish);
+        self.emit_jump_placeholder(skip_label);
+
         let object_const = self.add_string_constant("Object");
         self.emit_op(Op::GetGlobal);
         self.emit_u32(object_const);
@@ -1779,6 +1793,7 @@ impl<'src> Parser<'src> {
         self.emit_i32(offset);
 
         self.patch_label(break_label);
+        self.patch_label(skip_label);
         Ok(())
     }
 
@@ -5390,10 +5405,10 @@ impl<'src> Parser<'src> {
             return Ok(());
         }
 
-        // Handle spread
+        // Handle spread: {...expr} copies all own enumerable properties
         if self.eat(&Token::DotDotDot)? {
             self.parse_assignment_expr()?;
-            // Spread into object - simplified
+            self.emit_op(Op::ObjectSpread);
             return Ok(());
         }
 

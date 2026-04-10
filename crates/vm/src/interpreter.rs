@@ -17,9 +17,9 @@ use crate::{
     methods::{
         self, BOUND_METHOD_MARKER, MethodId, array_join_impl, collect_array_elements,
         extract_method_id, get_array_length, make_method_value, resolve_array_static,
-        resolve_json_static, resolve_math_static, resolve_number_static, resolve_object_method,
-        resolve_object_static, resolve_promise_static, resolve_string_method,
-        resolve_string_static, value_to_number, value_to_string,
+        resolve_json_static, resolve_math_static, resolve_number_method, resolve_number_static,
+        resolve_object_method, resolve_object_static, resolve_promise_static,
+        resolve_string_method, resolve_string_static, value_to_number, value_to_string,
     },
 };
 
@@ -65,6 +65,7 @@ enum BuiltinFn {
     RangeError = 14,
     URIError = 15,
     EvalError = 16,
+    AggregateError = 17,
     // Eval
     Eval = 20,
     // Built-in namespaces
@@ -596,6 +597,7 @@ fn dispatch_op(
         Some(Op::AddBrand) => exec_add_brand(state)?,
         Some(Op::ClassFieldInit) => exec_class_field_init(state, ctx, runtime)?,
         Some(Op::TemplateObject) => exec_template_object(state, runtime)?,
+        Some(Op::ObjectSpread) => exec_object_spread(state)?,
         None => {
             return Err(JsError::Internal(format!(
                 "unknown opcode: {op_byte} at pc {}",
@@ -705,6 +707,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         130 => Some(Op::AddBrand),
         131 => Some(Op::ClassFieldInit),
         132 => Some(Op::TemplateObject),
+        133 => Some(Op::ObjectSpread),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -1067,6 +1070,7 @@ fn resolve_builtin_global(name: &str) -> Option<JsValue> {
         "RangeError" => Some(make_builtin_fn_value(BuiltinFn::RangeError)),
         "URIError" => Some(make_builtin_fn_value(BuiltinFn::URIError)),
         "EvalError" => Some(make_builtin_fn_value(BuiltinFn::EvalError)),
+        "AggregateError" => Some(make_builtin_fn_value(BuiltinFn::AggregateError)),
         "eval" => Some(make_builtin_fn_value(BuiltinFn::Eval)),
         "Math" => Some(make_builtin_fn_value(BuiltinFn::Math)),
         "JSON" => Some(make_builtin_fn_value(BuiltinFn::Json)),
@@ -1235,6 +1239,8 @@ fn is_known_global(name: &str) -> bool {
             | "Float64Array"
             | "BigInt64Array"
             | "BigUint64Array"
+            | "globalThis"
+            | "AggregateError"
     )
 }
 
@@ -1256,6 +1262,8 @@ fn exec_get_global(
     let globals = unsafe { &*state.globals };
     let val = if let Some(v) = globals.get(&name) {
         *v
+    } else if name == "globalThis" {
+        state.this_val
     } else if let Some(builtin) = resolve_builtin_global(&name) {
         builtin
     } else if is_known_global(&name) {
@@ -1347,11 +1355,22 @@ fn exec_get_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
         let resolved = resolve_function_property(&name, func_idx, state);
         state.stack.push(resolved);
     } else if obj_val.is_number() {
-        // Number property access (e.g., (42).toString())
+        // Number property access (e.g., (42).toString(), (42).toFixed(2))
+        if let Some(method_val) = resolve_number_method(&name) {
+            state.stack.push(method_val);
+        } else {
+            state.stack.push(JsValue::UNDEFINED);
+        }
+    } else if obj_val.is_bool() {
+        // Boolean property access
         if name == "toString" {
             state
                 .stack
                 .push(methods::make_method_value(MethodId::ToString));
+        } else if name == "valueOf" {
+            state
+                .stack
+                .push(methods::make_method_value(MethodId::ValueOf));
         } else {
             state.stack.push(JsValue::UNDEFINED);
         }
@@ -2282,8 +2301,16 @@ fn exec_instanceof(state: &mut VmState<'_>) -> Result<(), JsError> {
     let rhs = stack_pop(&mut state.stack)?;
     let lhs = stack_pop(&mut state.stack)?;
 
-    // Right operand must be callable (a function/constructor).
-    if rhs.tag() != JsTag::FunctionBytecode as i32 {
+    // Class constructor objects are stored as regular objects with $$class_func_ptr.
+    // They also need to be checked for instanceof via prototype chain.
+    let is_callable = rhs.tag() == JsTag::FunctionBytecode as i32
+        || (rhs.is_object()
+            && rhs.as_ptr().is_some_and(|p| {
+                let obj: &JsObject = unsafe { &*p.cast::<JsObject>() };
+                obj.has_own_property_by_name("$$class_func_ptr")
+            }));
+
+    if !is_callable {
         return Err(JsError::Type(
             "right-hand side of 'instanceof' is not callable".into(),
         ));
@@ -2305,7 +2332,7 @@ fn exec_instanceof(state: &mut VmState<'_>) -> Result<(), JsError> {
     }
 
     let rhs_builtin_id = extract_builtin_id(rhs);
-    let result = instanceof_check(lhs, rhs_builtin_id);
+    let result = instanceof_check(lhs, rhs, rhs_builtin_id);
     state.stack.push(JsValue::new_bool(result));
     Ok(())
 }
@@ -2321,47 +2348,90 @@ fn extract_builtin_id(val: JsValue) -> Option<usize> {
     None
 }
 
-/// Perform the instanceof check given a builtin constructor id.
-fn instanceof_check(lhs: JsValue, rhs_builtin_id: Option<usize>) -> bool {
-    let rhs_id = match rhs_builtin_id {
-        Some(id) => id,
-        None => return false, // user-defined constructors: no prototype chain yet
-    };
+/// Perform the instanceof check given a builtin constructor id and the rhs value.
+fn instanceof_check(lhs: JsValue, rhs: JsValue, rhs_builtin_id: Option<usize>) -> bool {
+    if let Some(rhs_id) = rhs_builtin_id {
+        // `x instanceof Object` -- all objects are instances of Object
+        if rhs_id == BuiltinFn::Object as usize {
+            return true;
+        }
 
-    // `x instanceof Object` -- all objects are instances of Object
-    if rhs_id == BuiltinFn::Object as usize {
-        return true;
+        let obj_ptr = match lhs.as_ptr() {
+            Some(p) => p,
+            None => return false,
+        };
+        let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+
+        // Check error type marker
+        if let Some(err_type_val) = obj.get_property_by_name("$$error_type")
+            && let Some(type_int) = err_type_val.as_int()
+        {
+            // Direct match
+            if type_int == rhs_id as i32 {
+                return true;
+            }
+            // All error types are instances of Error
+            if rhs_id == BuiltinFn::Error as usize && is_error_builtin(type_int as usize) {
+                return true;
+            }
+        }
+
+        // Check class ID for wrapper objects
+        let class = obj.class_id();
+        return match rhs_id {
+            id if id == BuiltinFn::Boolean as usize => class == rjs_core::CLASS_BOOLEAN,
+            id if id == BuiltinFn::Number as usize => class == rjs_core::CLASS_NUMBER,
+            id if id == BuiltinFn::StringFn as usize => class == rjs_core::CLASS_STRING,
+            id if id == BuiltinFn::Array as usize => class == rjs_core::CLASS_ARRAY,
+            id if id == BuiltinFn::Date as usize => class == rjs_core::CLASS_DATE,
+            id if id == BuiltinFn::Promise as usize => {
+                obj.has_own_property_by_name("$$promise_state")
+            }
+            _ => false,
+        };
     }
 
-    let obj_ptr = match lhs.as_ptr() {
+    // User-defined constructor: check prototype chain.
+    // Get rhs.prototype and walk lhs.__proto__ chain.
+    let rhs_proto = if rhs.is_object()
+        && let Some(ptr) = rhs.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        obj.get_own_property_by_name("prototype")
+    } else {
+        None
+    };
+
+    let rhs_proto = match rhs_proto {
+        Some(p) if p.is_object() => p,
+        _ => return false,
+    };
+    let rhs_proto_ptr = match rhs_proto.as_ptr() {
         Some(p) => p,
         None => return false,
     };
-    let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
 
-    // Check error type marker
-    if let Some(err_type_val) = obj.get_property_by_name("$$error_type")
-        && let Some(type_int) = err_type_val.as_int()
-    {
-        // Direct match
-        if type_int == rhs_id as i32 {
-            return true;
-        }
-        // All error types are instances of Error
-        if rhs_id == BuiltinFn::Error as usize && is_error_builtin(type_int as usize) {
-            return true;
+    // Walk the prototype chain of lhs
+    let lhs_ptr = match lhs.as_ptr() {
+        Some(p) => p,
+        None => return false,
+    };
+    let mut current: *mut JsObject = lhs_ptr.cast::<JsObject>();
+    let rhs_proto_obj: *mut JsObject = rhs_proto_ptr.cast::<JsObject>();
+    for _ in 0..100 {
+        // safety limit
+        let obj: &JsObject = unsafe { &*current };
+        match obj.get_proto() {
+            None => return false,
+            Some(proto_ptr) => {
+                if std::ptr::eq(proto_ptr, rhs_proto_obj) {
+                    return true;
+                }
+                current = proto_ptr;
+            }
         }
     }
-
-    // Check class ID for wrapper objects
-    let class = obj.class_id();
-    match rhs_id {
-        id if id == BuiltinFn::Boolean as usize => class == rjs_core::CLASS_BOOLEAN,
-        id if id == BuiltinFn::Number as usize => class == rjs_core::CLASS_NUMBER,
-        id if id == BuiltinFn::StringFn as usize => class == rjs_core::CLASS_STRING,
-        id if id == BuiltinFn::Array as usize => class == rjs_core::CLASS_ARRAY,
-        _ => false,
-    }
+    false
 }
 
 /// `in` operator: check if a property name exists on an object.
@@ -3083,6 +3153,14 @@ fn dispatch_method(
         MethodId::NumberIsNaN => dispatch_number_is_nan(args),
         MethodId::NumberIsFinite => dispatch_number_is_finite(args),
         MethodId::NumberIsInteger => dispatch_number_is_integer(args),
+        MethodId::NumberIsSafeInteger => dispatch_number_is_safe_integer(args),
+        MethodId::NumberParseInt => call_parse_int(args),
+        MethodId::NumberParseFloat => {
+            call_parse_float(args.first().copied().unwrap_or(JsValue::UNDEFINED))
+        }
+        MethodId::NumberToFixed => dispatch_number_to_fixed(receiver, args),
+        MethodId::NumberToStringRadix => dispatch_number_to_string_radix(receiver, args),
+        MethodId::NumberToPrecision => dispatch_number_to_precision(receiver, args),
         MethodId::StringFromCharCode => dispatch_string_from_char_code(args),
         MethodId::StringFromCodePoint => dispatch_string_from_code_point(args),
         MethodId::StringRaw => dispatch_string_raw(runtime, args),
@@ -4384,8 +4462,55 @@ fn dispatch_date_to_json(receiver: JsValue) -> Result<JsValue, JsError> {
 // -- toString / valueOf / hasOwnProperty --
 
 fn dispatch_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
-    // Number.prototype.toString(radix) support could go here.
-    // For now, use standard toString semantics.
+    // For objects, check for specific types first
+    if receiver.is_object()
+        && let Some(ptr) = receiver.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+
+        // Error objects: return "name: message"
+        if obj.class_id() == rjs_core::CLASS_ERROR {
+            let name = obj
+                .get_property_by_name("name")
+                .map_or_else(|| "Error".to_owned(), value_to_string);
+            let msg = obj
+                .get_property_by_name("message")
+                .filter(|v| !v.is_undefined())
+                .map(value_to_string);
+            return if let Some(m) = msg {
+                Ok(make_string_value(&format!("{name}: {m}")))
+            } else {
+                Ok(make_string_value(&name))
+            };
+        }
+
+        // Check for $$primitive_value (wrapper objects)
+        if let Some(prim) = obj.get_own_property_by_name("$$primitive_value") {
+            return Ok(methods::make_string_value(&value_to_string(prim)));
+        }
+
+        // Check for Symbol.toStringTag property
+        let tag_key = format!("@@symbol_{SYM_TO_STRING_TAG}");
+        if let Some(tag_val) = obj.get_property_by_name(&tag_key)
+            && tag_val.is_string()
+        {
+            let tag = value_to_string(tag_val);
+            return Ok(make_string_value(&format!("[object {tag}]")));
+        }
+
+        // Default object toString
+        let class = obj.class_id();
+        let tag = if class == rjs_core::CLASS_ARRAY {
+            "Array"
+        } else if class == rjs_core::CLASS_DATE {
+            "Date"
+        } else if class == rjs_core::CLASS_REGEXP {
+            "RegExp"
+        } else {
+            "Object"
+        };
+        return Ok(make_string_value(&format!("[object {tag}]")));
+    }
     Ok(methods::make_string_value(&value_to_string(receiver)))
 }
 
@@ -6965,6 +7090,199 @@ fn dispatch_number_is_integer(args: &[JsValue]) -> Result<JsValue, JsError> {
     Ok(JsValue::FALSE)
 }
 
+fn dispatch_number_is_safe_integer(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if val.is_int() {
+        return Ok(JsValue::TRUE);
+    }
+    if val.is_float64()
+        && let Some(f) = val.as_float64()
+    {
+        return Ok(JsValue::new_bool(
+            f.is_finite() && f.fract() == 0.0 && f.abs() <= 9_007_199_254_740_991.0,
+        ));
+    }
+    Ok(JsValue::FALSE)
+}
+
+/// `Number.prototype.toFixed(digits)` — format with fixed decimal places.
+fn dispatch_number_to_fixed(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let num = get_number_value(receiver);
+    let digits_arg = args.first().copied().unwrap_or(JsValue::new_int(0));
+    let digits_f = to_number(digits_arg);
+    if !(0.0..=100.0).contains(&digits_f) {
+        return Err(JsError::Range(
+            "toFixed() digits argument must be between 0 and 100".into(),
+        ));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let digits = digits_f as usize;
+    if num.is_nan() {
+        return Ok(make_string_value("NaN"));
+    }
+    if num.is_infinite() {
+        return if num > 0.0 {
+            Ok(make_string_value("Infinity"))
+        } else {
+            Ok(make_string_value("-Infinity"))
+        };
+    }
+    let result = format!("{num:.digits$}");
+    Ok(make_string_value(&result))
+}
+
+/// `Number.prototype.toString(radix)` — convert number to string with optional radix.
+fn dispatch_number_to_string_radix(
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let num = get_number_value(receiver);
+    if args.is_empty() || args[0].is_undefined() {
+        return Ok(make_string_value(&number_to_display_string(num)));
+    }
+    let radix_f = to_number(args[0]);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let radix = radix_f as u32;
+    if !(2..=36).contains(&radix) {
+        return Err(JsError::Range(
+            "toString() radix must be between 2 and 36".into(),
+        ));
+    }
+    if radix == 10 {
+        return Ok(make_string_value(&number_to_display_string(num)));
+    }
+    if num.is_nan() {
+        return Ok(make_string_value("NaN"));
+    }
+    if num.is_infinite() {
+        return if num > 0.0 {
+            Ok(make_string_value("Infinity"))
+        } else {
+            Ok(make_string_value("-Infinity"))
+        };
+    }
+    if num == 0.0 {
+        return Ok(make_string_value("0"));
+    }
+    let negative = num < 0.0;
+    let abs_val = num.abs();
+    let int_part = abs_val.trunc() as u64;
+    let frac_part = abs_val - abs_val.trunc();
+
+    let mut result = integer_to_radix_string(int_part, radix);
+    if frac_part > 0.0 {
+        result.push('.');
+        let mut frac = frac_part;
+        for _ in 0..52 {
+            frac *= f64::from(radix);
+            let digit = frac.trunc() as u32;
+            result.push(radix_digit(digit));
+            frac -= frac.trunc();
+            if frac < 1e-15 {
+                break;
+            }
+        }
+    }
+    if negative {
+        result.insert(0, '-');
+    }
+    Ok(make_string_value(&result))
+}
+
+/// Convert an integer to a string in a given radix.
+fn integer_to_radix_string(mut val: u64, radix: u32) -> String {
+    if val == 0 {
+        return "0".into();
+    }
+    let mut chars = Vec::with_capacity(64);
+    while val > 0 {
+        let digit = (val % u64::from(radix)) as u32;
+        chars.push(radix_digit(digit));
+        val /= u64::from(radix);
+    }
+    chars.reverse();
+    chars.into_iter().collect()
+}
+
+/// Return the character for a digit value (0-35).
+fn radix_digit(digit: u32) -> char {
+    if digit < 10 {
+        (b'0' + digit as u8) as char
+    } else {
+        (b'a' + (digit - 10) as u8) as char
+    }
+}
+
+/// Format a number as a display string (like JS Number.prototype.toString()).
+fn number_to_display_string(val: f64) -> String {
+    if val.is_nan() {
+        return "NaN".into();
+    }
+    if val.is_infinite() {
+        return if val > 0.0 {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        };
+    }
+    if val == 0.0 {
+        return "0".into();
+    }
+    if val.trunc() == val && val.abs() < 1e18 {
+        #[allow(clippy::cast_possible_truncation)]
+        let i = val as i64;
+        return i.to_string();
+    }
+    format!("{val}")
+}
+
+/// `Number.prototype.toPrecision(precision)`.
+fn dispatch_number_to_precision(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let num = get_number_value(receiver);
+    if args.is_empty() || args[0].is_undefined() {
+        return Ok(make_string_value(&number_to_display_string(num)));
+    }
+    let prec_f = to_number(args[0]);
+    if !(1.0..=100.0).contains(&prec_f) {
+        return Err(JsError::Range(
+            "toPrecision() argument must be between 1 and 100".into(),
+        ));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let prec = prec_f as usize;
+    if num.is_nan() {
+        return Ok(make_string_value("NaN"));
+    }
+    if num.is_infinite() {
+        return if num > 0.0 {
+            Ok(make_string_value("Infinity"))
+        } else {
+            Ok(make_string_value("-Infinity"))
+        };
+    }
+    let result = format!("{num:.*}", prec.saturating_sub(1));
+    Ok(make_string_value(&result))
+}
+
+/// Extract the numeric value from a receiver (handles both primitives and wrapper objects).
+fn get_number_value(receiver: JsValue) -> f64 {
+    if let Some(i) = receiver.as_int() {
+        return i as f64;
+    }
+    if let Some(f) = receiver.as_float64() {
+        return f;
+    }
+    if receiver.is_object()
+        && let Some(ptr) = receiver.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(prim) = obj.get_own_property_by_name("$$primitive_value") {
+            return to_number(prim);
+        }
+    }
+    f64::NAN
+}
+
 // -- String static methods --
 
 fn dispatch_string_from_char_code(args: &[JsValue]) -> Result<JsValue, JsError> {
@@ -7086,6 +7404,7 @@ fn call_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<
             // "Function is not defined" errors in test262.
             Ok(JsValue::UNDEFINED)
         }
+        id if id == BuiltinFn::AggregateError as usize => Ok(create_aggregate_error(runtime, args)),
         id if is_error_builtin(id) => {
             // Error constructors also work as functions (same as new)
             #[allow(clippy::cast_possible_truncation)]
@@ -7263,6 +7582,7 @@ fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<J
             );
             Ok(leak_object(runtime, obj))
         }
+        id if id == BuiltinFn::AggregateError as usize => Ok(create_aggregate_error(runtime, args)),
         id if is_error_builtin(id) => Ok(create_error_object(runtime, id, args)),
         id if id == BuiltinFn::Symbol as usize => {
             Err(JsError::Type("Symbol is not a constructor".into()))
@@ -8824,7 +9144,7 @@ fn ta_kind_from_ctor(ctor: JsValue) -> Result<TypedArrayKind, JsError> {
 
 /// Check if a builtin id is an error constructor.
 fn is_error_builtin(id: usize) -> bool {
-    (id >= BuiltinFn::Error as usize && id <= BuiltinFn::EvalError as usize)
+    (id >= BuiltinFn::Error as usize && id <= BuiltinFn::AggregateError as usize)
         || id == BuiltinFn::Test262Error as usize
 }
 
@@ -8969,7 +9289,8 @@ fn create_arguments_object(runtime: &mut JsRuntime, args: &[JsValue]) -> JsValue
     leak_object(runtime, obj)
 }
 
-/// Create a JavaScript error object with a `$$error_type` tag, `name`, and `message` properties.
+/// Create a JavaScript error object with a `$$error_type` tag, `name`, `message`, and `stack`
+/// properties.
 fn create_error_object(runtime: &mut JsRuntime, error_type_id: usize, args: &[JsValue]) -> JsValue {
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_ERROR);
@@ -8979,16 +9300,58 @@ fn create_error_object(runtime: &mut JsRuntime, error_type_id: usize, args: &[Js
     // Set the name property
     let name = error_builtin_name(error_type_id);
     obj.set_property_by_name("name".to_owned(), make_string_value(name));
+    let mut msg_str = String::new();
     if let Some(msg) = args.first()
         && !msg.is_undefined()
     {
-        if msg.is_string() {
-            obj.set_property_by_name("message".to_owned(), *msg);
+        msg_str = if msg.is_string() {
+            value_to_string(*msg)
         } else {
-            obj.set_property_by_name("message".to_owned(), make_string_value(&to_string(*msg)));
+            to_string(*msg)
+        };
+        obj.set_property_by_name("message".to_owned(), make_string_value(&msg_str));
+    }
+    // Set a stack property (simple string for compatibility)
+    let stack_str = if msg_str.is_empty() {
+        format!("{name}\n    at <anonymous>:0:0")
+    } else {
+        format!("{name}: {msg_str}\n    at <anonymous>:0:0")
+    };
+    obj.set_property_by_name("stack".to_owned(), make_string_value(&stack_str));
+    leak_object(runtime, obj)
+}
+
+/// Create an `AggregateError` object: `AggregateError(errors, message)`.
+fn create_aggregate_error(runtime: &mut JsRuntime, args: &[JsValue]) -> JsValue {
+    let errors_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let message_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+
+    // Create the base error object with message (second arg)
+    let msg_args = if message_arg.is_undefined() {
+        Vec::new()
+    } else {
+        vec![message_arg]
+    };
+    let err_val = create_error_object(runtime, BuiltinFn::AggregateError as usize, &msg_args);
+
+    // Set the `errors` property from the first argument
+    if let Some(ptr) = err_val.as_ptr() {
+        let err_obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        // Convert the errors iterable to an array
+        if errors_arg.is_object()
+            && let Some(src_ptr) = errors_arg.as_ptr()
+        {
+            let src: &JsObject = unsafe { &*src_ptr.cast::<JsObject>() };
+            let elements = collect_array_elements(src);
+            let errors_arr = build_array_from_vec(runtime, &elements);
+            err_obj.set_property_by_name("errors".to_owned(), errors_arr);
+        } else {
+            // If not an iterable, store an empty array
+            err_obj.set_property_by_name("errors".to_owned(), create_empty_array(runtime));
         }
     }
-    leak_object(runtime, obj)
+
+    err_val
 }
 
 /// Get the JavaScript name string for an error builtin id.
@@ -9001,6 +9364,7 @@ fn error_builtin_name(id: usize) -> &'static str {
         id if id == BuiltinFn::RangeError as usize => "RangeError",
         id if id == BuiltinFn::URIError as usize => "URIError",
         id if id == BuiltinFn::EvalError as usize => "EvalError",
+        id if id == BuiltinFn::AggregateError as usize => "AggregateError",
         id if id == BuiltinFn::Test262Error as usize => "Test262Error",
         _ => "Error",
     }
@@ -9379,6 +9743,62 @@ fn exec_define_property(state: &mut VmState<'_>) -> Result<(), JsError> {
         obj.set_property_by_name(name, value);
     }
     // The object remains on the stack.
+    Ok(())
+}
+
+/// Object spread: copy all own enumerable properties from source to target.
+/// Stack: ... obj src -> ... obj
+fn exec_object_spread(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let src_val = stack_pop(&mut state.stack)?;
+    let obj_val = stack_peek(&state.stack)?;
+
+    // If source is null or undefined, it's a no-op (per spec).
+    if src_val.is_null_or_undefined() {
+        return Ok(());
+    }
+
+    // If source is a string, spread its characters as indexed properties.
+    if src_val.is_string() {
+        if let Some(obj_ptr) = obj_val.as_ptr()
+            && obj_val.is_object()
+        {
+            let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+            let s = value_to_string(src_val);
+            for (i, ch) in s.chars().enumerate() {
+                obj.set_property_by_name(i.to_string(), make_string_value(&ch.to_string()));
+            }
+        }
+        return Ok(());
+    }
+
+    // If source is an object, copy its own enumerable properties.
+    if src_val.is_object()
+        && let Some(src_ptr) = src_val.as_ptr()
+    {
+        let src: &JsObject = unsafe { &*src_ptr.cast::<JsObject>() };
+        // Collect key-value pairs first (avoid aliasing issues).
+        let pairs: Vec<(String, JsValue)> = src
+            .simple_props()
+            .iter()
+            .filter(|(k, _)| {
+                !k.starts_with("$$")
+                    && src
+                        .get_property_flags(k)
+                        .contains(PropertyFlags::ENUMERABLE)
+            })
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+
+        if let Some(obj_ptr) = obj_val.as_ptr()
+            && obj_val.is_object()
+        {
+            let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+            for (key, value) in pairs {
+                obj.set_property_by_name(key, value);
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -12235,5 +12655,90 @@ mod tests {
              throw new Test262Error(\"fail\"); } }\nassert.sameValue(1, 1);",
         );
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_should_eval_object_spread() {
+        assert_eq!(
+            eval_str("var a = {x: 1}; var b = {...a, y: 2}; b.x + ',' + b.y;"),
+            "1,2"
+        );
+    }
+
+    #[test]
+    fn test_should_eval_globalthis() {
+        let result = eval_ok("typeof globalThis;");
+        assert_eq!(value_to_string(result), "object");
+    }
+
+    #[test]
+    fn test_should_eval_number_is_safe_integer() {
+        assert_eq!(eval_ok("Number.isSafeInteger(42);"), JsValue::TRUE);
+        assert_eq!(
+            eval_ok("Number.isSafeInteger(9007199254740992);"),
+            JsValue::FALSE
+        );
+        assert_eq!(eval_ok("Number.isSafeInteger(42.5);"), JsValue::FALSE);
+    }
+
+    #[test]
+    fn test_should_eval_number_parse_int() {
+        let result = eval_ok("Number.parseInt('42');");
+        // parseInt returns a number - could be int or float depending on implementation
+        assert!(result.as_int() == Some(42) || result.as_float64() == Some(42.0));
+    }
+
+    #[test]
+    fn test_should_eval_number_parse_float() {
+        let result = eval_ok("Number.parseFloat('3.14');");
+        assert_eq!(result.as_float64(), Some(3.14));
+    }
+
+    #[test]
+    fn test_should_eval_number_to_fixed() {
+        assert_eq!(eval_str("(3.14159).toFixed(2);"), "3.14");
+    }
+
+    #[test]
+    fn test_should_eval_number_to_string_radix() {
+        assert_eq!(eval_str("(255).toString(16);"), "ff");
+        assert_eq!(eval_str("(10).toString(2);"), "1010");
+    }
+
+    #[test]
+    fn test_should_eval_for_in_null_undefined() {
+        // for-in with null/undefined should not iterate
+        let result = eval_ok("var count = 0; for (var k in null) { count++; } count;");
+        assert_eq!(result.as_int(), Some(0));
+        let result = eval_ok("var count = 0; for (var k in undefined) { count++; } count;");
+        assert_eq!(result.as_int(), Some(0));
+    }
+
+    #[test]
+    fn test_should_eval_aggregate_error() {
+        assert_eq!(
+            eval_str("var e = new AggregateError([1, 2], 'msg'); e.message;"),
+            "msg"
+        );
+        assert_eq!(
+            eval_str("var e = new AggregateError([1, 2], 'msg'); e.name;"),
+            "AggregateError"
+        );
+    }
+
+    #[test]
+    fn test_should_eval_error_stack() {
+        let result = eval_ok("var e = new Error('test'); typeof e.stack;");
+        assert_eq!(value_to_string(result), "string");
+    }
+
+    #[test]
+    fn test_should_eval_class_instanceof() {
+        assert_eq!(
+            eval_ok(
+                "class Foo {}\nclass Bar extends Foo {}\nvar b = new Bar();\nb instanceof Foo;"
+            ),
+            JsValue::TRUE
+        );
     }
 }

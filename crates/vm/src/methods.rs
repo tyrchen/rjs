@@ -5,7 +5,10 @@
 //! interpreter stores a method receiver when `GetProp` resolves to a
 //! built-in method, then `Call` dispatches to the Rust implementation.
 
-use rjs_core::{CLASS_ARRAY, CLASS_DATE, CLASS_ERROR, JsObject, JsString, JsTag, JsValue};
+use rjs_core::{
+    CLASS_ARRAY, CLASS_BOOLEAN, CLASS_DATE, CLASS_ERROR, CLASS_NUMBER, CLASS_STRING, JsObject,
+    JsString, JsTag, JsValue,
+};
 
 /// Marker base for bound method values. Methods are encoded as
 /// `FunctionBytecode` pointers with value `BOUND_METHOD_MARKER + method_id`.
@@ -140,6 +143,13 @@ pub enum MethodId {
     NumberIsNaN = 90,
     NumberIsFinite = 91,
     NumberIsInteger = 92,
+    NumberIsSafeInteger = 93,
+    NumberParseInt = 94,
+    NumberParseFloat = 95,
+    // Number prototype methods
+    NumberToFixed = 96,
+    NumberToStringRadix = 97,
+    NumberToPrecision = 98,
     // String static methods
     StringFromCharCode = 100,
     // Promise static methods
@@ -435,6 +445,12 @@ fn method_id_from_u16(id: u16) -> Option<MethodId> {
         90 => Some(MethodId::NumberIsNaN),
         91 => Some(MethodId::NumberIsFinite),
         92 => Some(MethodId::NumberIsInteger),
+        93 => Some(MethodId::NumberIsSafeInteger),
+        94 => Some(MethodId::NumberParseInt),
+        95 => Some(MethodId::NumberParseFloat),
+        96 => Some(MethodId::NumberToFixed),
+        97 => Some(MethodId::NumberToStringRadix),
+        98 => Some(MethodId::NumberToPrecision),
         100 => Some(MethodId::StringFromCharCode),
         101 => Some(MethodId::StringFromCodePoint),
         102 => Some(MethodId::StringRaw),
@@ -621,6 +637,42 @@ pub fn resolve_string_method(val: JsValue, name: &str) -> Option<JsValue> {
     }
 }
 
+/// Resolve a string method by name only (for String wrapper objects).
+fn resolve_string_method_name(name: &str) -> Option<JsValue> {
+    match name {
+        "charAt" => Some(make_method_value(MethodId::StringCharAt)),
+        "charCodeAt" => Some(make_method_value(MethodId::StringCharCodeAt)),
+        "indexOf" => Some(make_method_value(MethodId::StringIndexOf)),
+        "slice" => Some(make_method_value(MethodId::StringSlice)),
+        "substring" => Some(make_method_value(MethodId::StringSubstring)),
+        "toUpperCase" => Some(make_method_value(MethodId::StringToUpperCase)),
+        "toLowerCase" => Some(make_method_value(MethodId::StringToLowerCase)),
+        "trim" => Some(make_method_value(MethodId::StringTrim)),
+        "split" => Some(make_method_value(MethodId::StringSplit)),
+        "replace" => Some(make_method_value(MethodId::StringReplace)),
+        "includes" => Some(make_method_value(MethodId::StringIncludes)),
+        "startsWith" => Some(make_method_value(MethodId::StringStartsWith)),
+        "endsWith" => Some(make_method_value(MethodId::StringEndsWith)),
+        "lastIndexOf" => Some(make_method_value(MethodId::StringLastIndexOf)),
+        "repeat" => Some(make_method_value(MethodId::StringRepeat)),
+        "padStart" => Some(make_method_value(MethodId::StringPadStart)),
+        "padEnd" => Some(make_method_value(MethodId::StringPadEnd)),
+        "trimStart" | "trimLeft" => Some(make_method_value(MethodId::StringTrimStart)),
+        "trimEnd" | "trimRight" => Some(make_method_value(MethodId::StringTrimEnd)),
+        "at" => Some(make_method_value(MethodId::StringAt)),
+        "concat" => Some(make_method_value(MethodId::StringConcat)),
+        "replaceAll" => Some(make_method_value(MethodId::StringReplaceAll)),
+        "search" => Some(make_method_value(MethodId::StringSearch)),
+        "match" => Some(make_method_value(MethodId::StringMatch)),
+        "normalize" => Some(make_method_value(MethodId::StringNormalize)),
+        "codePointAt" => Some(make_method_value(MethodId::StringCodePointAt)),
+        "localeCompare" => Some(make_method_value(MethodId::StringLocaleCompare)),
+        "toString" => Some(make_method_value(MethodId::ToString)),
+        "valueOf" => Some(make_method_value(MethodId::ValueOf)),
+        _ => None,
+    }
+}
+
 /// Try to resolve a property name on an object value to a built-in method.
 ///
 /// Checks whether the object is an array or error and returns the appropriate
@@ -727,6 +779,31 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
             "return" => return Some(make_method_value(MethodId::GeneratorReturn)),
             "throw" => return Some(make_method_value(MethodId::GeneratorThrow)),
             _ => {}
+        }
+    }
+
+    // Number wrapper object methods (new Number(42))
+    if obj.class_id() == CLASS_NUMBER
+        && let Some(v) = resolve_number_method(name)
+    {
+        return Some(v);
+    }
+
+    // Boolean wrapper object methods (new Boolean(true))
+    if obj.class_id() == CLASS_BOOLEAN {
+        match name {
+            "toString" => return Some(make_method_value(MethodId::ToString)),
+            "valueOf" => return Some(make_method_value(MethodId::ValueOf)),
+            _ => {}
+        }
+    }
+
+    // String wrapper object methods (new String("hello"))
+    if obj.class_id() == CLASS_STRING {
+        // String wrapper objects should support string prototype methods.
+        // The primitive value extraction happens in the dispatch.
+        if let Some(v) = resolve_string_method_name(name) {
+            return Some(v);
         }
     }
 
@@ -881,6 +958,10 @@ pub fn resolve_number_static(name: &str) -> Option<JsValue> {
         "isNaN" => Some(make_method_value(MethodId::NumberIsNaN)),
         "isFinite" => Some(make_method_value(MethodId::NumberIsFinite)),
         "isInteger" => Some(make_method_value(MethodId::NumberIsInteger)),
+        "isSafeInteger" => Some(make_method_value(MethodId::NumberIsSafeInteger)),
+        "parseInt" => Some(make_method_value(MethodId::NumberParseInt)),
+        "parseFloat" => Some(make_method_value(MethodId::NumberParseFloat)),
+        "prototype" => None, // resolved elsewhere
         "MAX_SAFE_INTEGER" => Some(JsValue::new_float64(9_007_199_254_740_991.0)),
         "MIN_SAFE_INTEGER" => Some(JsValue::new_float64(-9_007_199_254_740_991.0)),
         "MAX_VALUE" => Some(JsValue::new_float64(f64::MAX)),
@@ -891,6 +972,19 @@ pub fn resolve_number_static(name: &str) -> Option<JsValue> {
         "NEGATIVE_INFINITY" => Some(JsValue::new_float64(f64::NEG_INFINITY)),
         "NaN" => Some(JsValue::new_float64(f64::NAN)),
         "EPSILON" => Some(JsValue::new_float64(f64::EPSILON)),
+        _ => None,
+    }
+}
+
+/// Resolve a property access on a number value (Number.prototype methods).
+pub fn resolve_number_method(name: &str) -> Option<JsValue> {
+    match name {
+        "toFixed" => Some(make_method_value(MethodId::NumberToFixed)),
+        "toString" => Some(make_method_value(MethodId::NumberToStringRadix)),
+        "valueOf" => Some(make_method_value(MethodId::ValueOf)),
+        "toLocaleString" => Some(make_method_value(MethodId::ToString)),
+        "toPrecision" => Some(make_method_value(MethodId::NumberToPrecision)),
+        "constructor" => None,
         _ => None,
     }
 }
