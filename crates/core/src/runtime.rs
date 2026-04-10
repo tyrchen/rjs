@@ -94,6 +94,9 @@ pub struct JsRuntime {
     /// `(function_ptr_as_usize, template_index)` — per spec, the same call
     /// site must return the same frozen array object across invocations.
     pub template_object_cache: HashMap<(usize, u32), JsValue>,
+    /// Global symbol registry for `Symbol.for()` / `Symbol.keyFor()`.
+    /// Maps the string key to the corresponding `JsValue` (Symbol-tagged).
+    pub global_symbol_registry: HashMap<String, JsValue>,
 }
 
 impl JsRuntime {
@@ -118,6 +121,7 @@ impl JsRuntime {
             loaded_modules: HashMap::new(),
             job_queue: VecDeque::new(),
             template_object_cache: HashMap::new(),
+            global_symbol_registry: HashMap::new(),
         }
     }
 

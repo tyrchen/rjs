@@ -1149,7 +1149,8 @@ fn resolve_symbol_static(name: &str) -> Option<JsValue> {
         "search" => (SYM_SEARCH, "Symbol.search"),
         "split" => (SYM_SPLIT, "Symbol.split"),
         "unscopables" => (SYM_UNSCOPABLES, "Symbol.unscopables"),
-        "for" | "keyFor" => return Some(JsValue::UNDEFINED),
+        "for" => return Some(methods::make_method_value(methods::MethodId::SymbolFor)),
+        "keyFor" => return Some(methods::make_method_value(methods::MethodId::SymbolKeyFor)),
         _ => return None,
     };
     Some(make_well_known_symbol(id, desc))
@@ -3558,6 +3559,11 @@ fn dispatch_method(
         // JSON static methods
         MethodId::JsonParse => dispatch_json_parse(runtime, args, state, ctx),
         MethodId::JsonStringify => dispatch_json_stringify(runtime, args, state, ctx),
+        // Symbol static methods
+        MethodId::SymbolFor => dispatch_symbol_for(runtime, args),
+        MethodId::SymbolKeyFor => dispatch_symbol_key_for(runtime, args),
+        // String.prototype.substr (Annex B)
+        MethodId::StringSubstr => dispatch_string_substr(receiver, args),
     }
 }
 
@@ -3838,6 +3844,96 @@ fn json_reviver_walk(
 }
 
 /// `JSON.stringify(value [, replacer [, space]])`
+/// `Symbol.for(key)` — look up or create a symbol in the global registry.
+fn dispatch_symbol_for(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let key = to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    if let Some(&existing) = runtime.global_symbol_registry.get(&key) {
+        return Ok(existing);
+    }
+    let sym = Box::new(JsSymbol::new(Some(key.clone())));
+    // Mark it as a global-registry symbol so keyFor can find it.
+    let ptr = Box::into_raw(sym).cast::<u8>();
+    let val = JsValue::new_ptr(JsTag::Symbol, ptr);
+    runtime.global_symbol_registry.insert(key, val);
+    Ok(val)
+}
+
+/// `Symbol.keyFor(sym)` — return the key for a registered symbol, or undefined.
+fn dispatch_symbol_key_for(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let sym_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if sym_val.tag() != JsTag::Symbol as i32 {
+        return Err(JsError::Type(
+            "Symbol.keyFor requires a symbol argument".into(),
+        ));
+    }
+    // Walk the global registry to find this symbol value.
+    for (key, &stored) in &runtime.global_symbol_registry {
+        // Compare by pointer identity — Symbol.for always returns the same symbol.
+        if stored.as_ptr() == sym_val.as_ptr() {
+            return Ok(make_string_value(key));
+        }
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+/// `String.prototype.substr(start, length)` — Annex B legacy method.
+fn dispatch_string_substr(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = methods::js_value_to_rust_string(receiver);
+    let chars: Vec<char> = s.chars().collect();
+    #[allow(clippy::cast_possible_wrap)]
+    let len = chars.len() as i64;
+
+    let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let mut start = to_number_i64(arg0);
+    if start < 0 {
+        start = (len + start).max(0);
+    }
+    if start >= len {
+        return Ok(make_string_value(""));
+    }
+
+    let arg1 = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let count = if arg1.is_undefined() {
+        len - start
+    } else {
+        to_number_i64(arg1).clamp(0, len - start)
+    };
+
+    #[allow(clippy::cast_sign_loss)]
+    let result: String = chars
+        .iter()
+        .skip(start as usize)
+        .take(count as usize)
+        .collect();
+    Ok(make_string_value(&result))
+}
+
+/// Convert a JsValue to an i64 number, treating NaN as 0.
+fn to_number_i64(val: JsValue) -> i64 {
+    if let Some(i) = val.as_int() {
+        return i64::from(i);
+    }
+    if let Some(f) = val.as_float64() {
+        if f.is_nan() {
+            return 0;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        return f as i64;
+    }
+    if val.is_undefined() || val.is_null() {
+        return 0;
+    }
+    let s = to_string(val);
+    s.parse::<f64>().map_or(0, |f| {
+        if f.is_nan() {
+            0
+        } else {
+            #[allow(clippy::cast_possible_truncation)]
+            { f as i64 }
+        }
+    })
+}
+
 fn dispatch_json_stringify(
     runtime: &mut JsRuntime,
     args: &[JsValue],

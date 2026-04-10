@@ -306,6 +306,11 @@ pub enum MethodId {
     // JSON static methods
     JsonParse = 750,
     JsonStringify = 751,
+    // Symbol static methods
+    SymbolFor = 760,
+    SymbolKeyFor = 761,
+    // String.prototype.substr (Annex B legacy)
+    StringSubstr = 762,
 }
 
 /// Create a `JsValue` representing a bound built-in method.
@@ -586,6 +591,9 @@ fn method_id_from_u16(id: u16) -> Option<MethodId> {
         716 => Some(MethodId::IsPrototypeOf),
         750 => Some(MethodId::JsonParse),
         751 => Some(MethodId::JsonStringify),
+        760 => Some(MethodId::SymbolFor),
+        761 => Some(MethodId::SymbolKeyFor),
+        762 => Some(MethodId::StringSubstr),
         _ => None,
     }
 }
@@ -631,6 +639,7 @@ pub fn resolve_string_method(val: JsValue, name: &str) -> Option<JsValue> {
         "normalize" => Some(make_method_value(MethodId::StringNormalize)),
         "codePointAt" => Some(make_method_value(MethodId::StringCodePointAt)),
         "localeCompare" => Some(make_method_value(MethodId::StringLocaleCompare)),
+        "substr" => Some(make_method_value(MethodId::StringSubstr)),
         "toString" => Some(make_method_value(MethodId::ToString)),
         "valueOf" => Some(make_method_value(MethodId::ValueOf)),
         _ => None,
@@ -667,6 +676,7 @@ fn resolve_string_method_name(name: &str) -> Option<JsValue> {
         "normalize" => Some(make_method_value(MethodId::StringNormalize)),
         "codePointAt" => Some(make_method_value(MethodId::StringCodePointAt)),
         "localeCompare" => Some(make_method_value(MethodId::StringLocaleCompare)),
+        "substr" => Some(make_method_value(MethodId::StringSubstr)),
         "toString" => Some(make_method_value(MethodId::ToString)),
         "valueOf" => Some(make_method_value(MethodId::ValueOf)),
         _ => None,
