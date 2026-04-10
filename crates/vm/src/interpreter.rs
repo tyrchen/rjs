@@ -5901,9 +5901,7 @@ fn call_js_function_with_this(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    // For now, ignore this_val and call normally (thisArg support is limited)
-    let _ = this_val;
-    call_js_function(func_val, args, state, ctx, runtime)
+    invoke_callable(func_val, this_val, args, state, ctx, runtime)
 }
 
 /// Call a JS function value with arguments (handles both user-defined and builtin).
