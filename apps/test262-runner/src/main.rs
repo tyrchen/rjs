@@ -129,7 +129,6 @@ fn build_harness(includes: &[String], cache: &HashMap<String, String>) -> String
     /// Harness files whose functionality is already provided by `MINIMAL_HARNESS`.
     const COVERED_BY_MINIMAL: &[&str] = &[
         "sta.js",
-        "assert.js",
         "propertyHelper.js",
         "compareArray.js",
         "testTypedArray.js",
