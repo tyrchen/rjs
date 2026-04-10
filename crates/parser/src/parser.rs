@@ -3116,6 +3116,11 @@ impl<'src> Parser<'src> {
 
         self.expect(&Token::LBrace)?;
 
+        // Class bodies are implicitly strict per ES2024 §15.7.1.
+        let outer_strict = self.strict_mode;
+        self.strict_mode = true;
+        self.lexer.strict_mode = true;
+
         // Push a new private name scope for this class body
         self.private_name_scopes.push(Vec::new());
 
@@ -3123,6 +3128,10 @@ impl<'src> Parser<'src> {
         let elements = self.parse_class_elements()?;
 
         self.expect(&Token::RBrace)?;
+
+        // Restore outer strict mode after parsing class body.
+        self.strict_mode = outer_strict;
+        self.lexer.strict_mode = outer_strict;
 
         // Pop the private name scope
         let private_names = self.private_name_scopes.pop().unwrap_or_default();
