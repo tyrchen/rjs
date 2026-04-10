@@ -226,7 +226,6 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "Reflect",
     "SharedArrayBuffer",
     "Atomics",
-    "Array.prototype.values",
     "String.prototype.matchAll",
     "globalThis",
     "FinalizationRegistry",
@@ -237,10 +236,6 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "import-assertions",
     "json-modules",
     "AggregateError",
-    "Array.prototype.at",
-    "change-array-by-copy",
-    "Array.prototype.flat",
-    "Array.prototype.flatMap",
     "Object.hasOwn",
 ];
 

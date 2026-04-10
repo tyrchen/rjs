@@ -2742,6 +2742,48 @@ fn dispatch_method(
         MethodId::ArrayFilter => dispatch_array_filter(receiver, args, state, ctx, runtime),
         MethodId::ArrayForEach => dispatch_array_foreach(receiver, args, state, ctx, runtime),
         MethodId::ArraySlice => dispatch_array_slice(runtime, receiver, args),
+        MethodId::ArrayShift => dispatch_array_shift(receiver),
+        MethodId::ArrayUnshift => dispatch_array_unshift(receiver, args),
+        MethodId::ArraySplice => dispatch_array_splice(runtime, receiver, args),
+        MethodId::ArraySort => dispatch_array_sort(receiver, args, state, ctx, runtime),
+        MethodId::ArrayReverse => dispatch_array_reverse(receiver),
+        MethodId::ArrayConcat => dispatch_array_concat(runtime, receiver, args),
+        MethodId::ArrayEvery => dispatch_array_every(receiver, args, state, ctx, runtime),
+        MethodId::ArraySome => dispatch_array_some(receiver, args, state, ctx, runtime),
+        MethodId::ArrayReduce => dispatch_array_reduce(receiver, args, state, ctx, runtime),
+        MethodId::ArrayReduceRight => {
+            dispatch_array_reduce_right(receiver, args, state, ctx, runtime)
+        }
+        MethodId::ArrayFill => dispatch_array_fill(receiver, args),
+        MethodId::ArrayCopyWithin => dispatch_array_copy_within(receiver, args),
+        MethodId::ArrayLastIndexOf => dispatch_array_last_index_of(receiver, args),
+        MethodId::ArrayFind => dispatch_array_find(receiver, args, state, ctx, runtime),
+        MethodId::ArrayFindIndex => dispatch_array_find_index(receiver, args, state, ctx, runtime),
+        MethodId::ArrayFindLast => dispatch_array_find_last(receiver, args, state, ctx, runtime),
+        MethodId::ArrayFindLastIndex => {
+            dispatch_array_find_last_index(receiver, args, state, ctx, runtime)
+        }
+        MethodId::ArrayToSorted => dispatch_array_to_sorted(runtime, receiver, args, state, ctx),
+        MethodId::ArrayToReversed => dispatch_array_to_reversed(runtime, receiver),
+        MethodId::ArrayToSpliced => dispatch_array_to_spliced(runtime, receiver, args),
+        MethodId::ArrayWith => dispatch_array_with(runtime, receiver, args),
+        MethodId::ArrayFlat => dispatch_array_flat(runtime, receiver, args),
+        MethodId::ArrayFlatMap => dispatch_array_flat_map(runtime, receiver, args, state, ctx),
+        MethodId::ArrayAt => dispatch_array_at(receiver, args),
+        MethodId::ArrayToString => dispatch_array_to_string(receiver),
+        MethodId::ArrayKeys => Ok(make_iterator_object(
+            runtime,
+            ITER_KIND_ARRAY_KEYS,
+            receiver,
+        )),
+        MethodId::ArrayValues => Ok(make_iterator_object(runtime, ITER_KIND_ARRAY, receiver)),
+        MethodId::ArrayEntries => Ok(make_iterator_object(
+            runtime,
+            ITER_KIND_ARRAY_ENTRIES,
+            receiver,
+        )),
+        MethodId::ArrayFrom => dispatch_array_from(runtime, args, state, ctx),
+        MethodId::ArrayOf => dispatch_array_of(runtime, args),
         MethodId::StringCharAt => dispatch_string_char_at(receiver, args),
         MethodId::StringCharCodeAt => dispatch_string_char_code_at(receiver, args),
         MethodId::StringIndexOf => dispatch_string_index_of(receiver, args),
@@ -3316,6 +3358,930 @@ fn dispatch_array_foreach(
         call_js_function(callback, &[*elem, idx_val, receiver], state, ctx, runtime)?;
     }
     Ok(JsValue::UNDEFINED)
+}
+
+// -- Additional Array methods --
+
+fn dispatch_array_shift(receiver: JsValue) -> Result<JsValue, JsError> {
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+    let len = get_array_length(obj);
+    if len == 0 {
+        return Ok(JsValue::UNDEFINED);
+    }
+    let first = obj
+        .get_own_property_by_name("0")
+        .unwrap_or(JsValue::UNDEFINED);
+    // Shift all elements down by one
+    for i in 1..len {
+        let val = obj
+            .get_own_property_by_name(&i.to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        obj.set_property_by_name((i - 1).to_string(), val);
+    }
+    obj.set_property_by_name("length".to_owned(), JsValue::new_int(len - 1));
+    Ok(first)
+}
+
+fn dispatch_array_unshift(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+    let len = get_array_length(obj);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let argc = args.len() as i32;
+    // Shift existing elements up
+    for i in (0..len).rev() {
+        let val = obj
+            .get_own_property_by_name(&i.to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        obj.set_property_by_name((i + argc).to_string(), val);
+    }
+    // Insert new elements at front
+    for (i, arg) in args.iter().enumerate() {
+        obj.set_property_by_name(i.to_string(), *arg);
+    }
+    let new_len = len + argc;
+    obj.set_property_by_name("length".to_owned(), JsValue::new_int(new_len));
+    Ok(JsValue::new_int(new_len))
+}
+
+fn dispatch_array_splice(
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+    let len = get_array_length(obj);
+
+    // Parse start
+    let start_raw = args.first().copied().map_or(0.0, value_to_number);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let start = if start_raw.is_nan() {
+        0
+    } else {
+        let s = start_raw as i32;
+        if s < 0 { (len + s).max(0) } else { s.min(len) }
+    };
+
+    // Parse delete count
+    let delete_count = if args.len() < 2 {
+        len - start
+    } else {
+        let dc = args.get(1).copied().map_or(0.0, value_to_number);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let dc_i = (dc as i32).max(0).min(len - start);
+        dc_i
+    };
+
+    // Collect deleted elements
+    let mut deleted = Vec::with_capacity(delete_count as usize);
+    for i in 0..delete_count {
+        let val = obj
+            .get_own_property_by_name(&(start + i).to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        deleted.push(val);
+    }
+
+    let items = if args.len() > 2 { &args[2..] } else { &[] };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let item_count = items.len() as i32;
+    let shift = item_count - delete_count;
+
+    if shift > 0 {
+        // Move elements right to make room
+        for i in (start + delete_count..len).rev() {
+            let val = obj
+                .get_own_property_by_name(&i.to_string())
+                .unwrap_or(JsValue::UNDEFINED);
+            obj.set_property_by_name((i + shift).to_string(), val);
+        }
+    } else if shift < 0 {
+        // Move elements left
+        for i in (start + delete_count)..len {
+            let val = obj
+                .get_own_property_by_name(&i.to_string())
+                .unwrap_or(JsValue::UNDEFINED);
+            obj.set_property_by_name((i + shift).to_string(), val);
+        }
+    }
+
+    // Insert new items
+    for (i, item) in items.iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        obj.set_property_by_name((start + i as i32).to_string(), *item);
+    }
+
+    let new_len = len + shift;
+    obj.set_property_by_name("length".to_owned(), JsValue::new_int(new_len));
+    Ok(build_array_from_vec(runtime, &deleted))
+}
+
+fn dispatch_array_sort(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let compare_fn = args.first().copied().filter(|v| !v.is_undefined());
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+    let mut elements = collect_array_elements(obj);
+
+    // Stable sort using a comparison that may call user JS
+    // Use a simple insertion sort to allow calling JS compareFn
+    for i in 1..elements.len() {
+        let key = elements[i];
+        let mut j = i;
+        while j > 0 {
+            let cmp = array_sort_compare(elements[j - 1], key, compare_fn, state, ctx, runtime)?;
+            if cmp <= 0.0 {
+                break;
+            }
+            elements[j] = elements[j - 1];
+            j -= 1;
+        }
+        elements[j] = key;
+    }
+
+    // Write back sorted elements
+    for (i, elem) in elements.iter().enumerate() {
+        obj.set_property_by_name(i.to_string(), *elem);
+    }
+    Ok(receiver)
+}
+
+/// Compare two values for Array.prototype.sort.
+/// Default comparison is lexicographic (ToString), NOT numeric.
+fn array_sort_compare(
+    a: JsValue,
+    b: JsValue,
+    compare_fn: Option<JsValue>,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<f64, JsError> {
+    // undefined sorts to end
+    let a_undef = a.is_undefined();
+    let b_undef = b.is_undefined();
+    if a_undef && b_undef {
+        return Ok(0.0);
+    }
+    if a_undef {
+        return Ok(1.0);
+    }
+    if b_undef {
+        return Ok(-1.0);
+    }
+
+    if let Some(cmp) = compare_fn {
+        let result = call_js_function(cmp, &[a, b], state, ctx, runtime)?;
+        return Ok(value_to_number(result));
+    }
+
+    // Default: lexicographic (ToString)
+    let sa = value_to_string(a);
+    let sb = value_to_string(b);
+    Ok(match sa.cmp(&sb) {
+        std::cmp::Ordering::Less => -1.0,
+        std::cmp::Ordering::Equal => 0.0,
+        std::cmp::Ordering::Greater => 1.0,
+    })
+}
+
+fn dispatch_array_reverse(receiver: JsValue) -> Result<JsValue, JsError> {
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+    let len = get_array_length(obj);
+    let mut elements = collect_array_elements(obj);
+    elements.reverse();
+    for (i, elem) in elements.iter().enumerate() {
+        obj.set_property_by_name(i.to_string(), *elem);
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let _ = len; // length doesn't change
+    Ok(receiver)
+}
+
+fn dispatch_array_concat(
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let mut result = collect_array_elements(obj);
+
+    for arg in args {
+        if arg.is_object()
+            && let Some(arg_ptr) = arg.as_ptr()
+        {
+            let arg_obj: &JsObject = unsafe { &*arg_ptr.cast::<JsObject>() };
+            if arg_obj.class_id() == rjs_core::CLASS_ARRAY {
+                let elems = collect_array_elements(arg_obj);
+                result.extend_from_slice(&elems);
+                continue;
+            }
+        }
+        result.push(*arg);
+    }
+    Ok(build_array_from_vec(runtime, &result))
+}
+
+fn dispatch_array_every(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let elements = collect_array_elements(obj);
+
+    for (i, elem) in elements.iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let idx_val = JsValue::new_int(i as i32);
+        let result = call_js_function_with_this(
+            callback,
+            this_arg,
+            &[*elem, idx_val, receiver],
+            state,
+            ctx,
+            runtime,
+        )?;
+        if !is_truthy(result) {
+            return Ok(JsValue::FALSE);
+        }
+    }
+    Ok(JsValue::TRUE)
+}
+
+fn dispatch_array_some(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let elements = collect_array_elements(obj);
+
+    for (i, elem) in elements.iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let idx_val = JsValue::new_int(i as i32);
+        let result = call_js_function_with_this(
+            callback,
+            this_arg,
+            &[*elem, idx_val, receiver],
+            state,
+            ctx,
+            runtime,
+        )?;
+        if is_truthy(result) {
+            return Ok(JsValue::TRUE);
+        }
+    }
+    Ok(JsValue::FALSE)
+}
+
+fn dispatch_array_reduce(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let elements = collect_array_elements(obj);
+
+    if elements.is_empty() && args.len() < 2 {
+        return Err(JsError::Type(
+            "Reduce of empty array with no initial value".into(),
+        ));
+    }
+
+    let (mut accumulator, start_idx) = if args.len() >= 2 {
+        (args[1], 0)
+    } else {
+        (elements[0], 1)
+    };
+
+    for (i, elem) in elements.iter().enumerate().skip(start_idx) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let idx_val = JsValue::new_int(i as i32);
+        accumulator = call_js_function(
+            callback,
+            &[accumulator, *elem, idx_val, receiver],
+            state,
+            ctx,
+            runtime,
+        )?;
+    }
+    Ok(accumulator)
+}
+
+fn dispatch_array_reduce_right(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let elements = collect_array_elements(obj);
+
+    if elements.is_empty() && args.len() < 2 {
+        return Err(JsError::Type(
+            "Reduce of empty array with no initial value".into(),
+        ));
+    }
+
+    let (mut accumulator, start_idx) = if args.len() >= 2 {
+        (args[1], elements.len())
+    } else {
+        (elements[elements.len() - 1], elements.len() - 1)
+    };
+
+    for i in (0..start_idx).rev() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let idx_val = JsValue::new_int(i as i32);
+        accumulator = call_js_function(
+            callback,
+            &[accumulator, elements[i], idx_val, receiver],
+            state,
+            ctx,
+            runtime,
+        )?;
+    }
+    Ok(accumulator)
+}
+
+fn dispatch_array_fill(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+    let len = get_array_length(obj);
+
+    let start_raw = args.get(1).copied().map_or(0.0, value_to_number);
+    let end_raw = args.get(2).copied().map_or(f64::from(len), value_to_number);
+
+    let start = normalize_array_index(start_raw, len);
+    let end = normalize_array_index(end_raw, len);
+
+    for i in start..end {
+        obj.set_property_by_name(i.to_string(), value);
+    }
+    Ok(receiver)
+}
+
+fn dispatch_array_copy_within(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+    let len = get_array_length(obj);
+    let elements = collect_array_elements(obj);
+
+    let target_raw = args.first().copied().map_or(0.0, value_to_number);
+    let start_raw = args.get(1).copied().map_or(0.0, value_to_number);
+    let end_raw = args.get(2).copied().map_or(f64::from(len), value_to_number);
+
+    let target = normalize_array_index(target_raw, len);
+    let start = normalize_array_index(start_raw, len);
+    let end = normalize_array_index(end_raw, len);
+
+    let count = (end.saturating_sub(start)).min(elements.len().saturating_sub(target));
+
+    // Copy to temp to handle overlapping
+    let mut temp = Vec::with_capacity(count);
+    for i in start..(start + count) {
+        temp.push(if i < elements.len() {
+            elements[i]
+        } else {
+            JsValue::UNDEFINED
+        });
+    }
+    for (i, val) in temp.into_iter().enumerate() {
+        obj.set_property_by_name((target + i).to_string(), val);
+    }
+    Ok(receiver)
+}
+
+fn dispatch_array_last_index_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let search = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let elements = collect_array_elements(obj);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let from = if args.len() >= 2 {
+        let raw = value_to_number(args[1]);
+        #[allow(clippy::cast_possible_truncation)]
+        let idx = raw as i32;
+        if idx < 0 {
+            (elements.len() as i32 + idx).max(-1)
+        } else {
+            idx.min(elements.len() as i32 - 1)
+        }
+    } else {
+        elements.len() as i32 - 1
+    };
+
+    for i in (0..=from).rev() {
+        if strict_equal(elements[i as usize], search) {
+            return Ok(JsValue::new_int(i));
+        }
+    }
+    Ok(JsValue::new_int(-1))
+}
+
+fn dispatch_array_find(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let elements = collect_array_elements(obj);
+
+    for (i, elem) in elements.iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let idx_val = JsValue::new_int(i as i32);
+        let result = call_js_function_with_this(
+            callback,
+            this_arg,
+            &[*elem, idx_val, receiver],
+            state,
+            ctx,
+            runtime,
+        )?;
+        if is_truthy(result) {
+            return Ok(*elem);
+        }
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn dispatch_array_find_index(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let elements = collect_array_elements(obj);
+
+    for (i, elem) in elements.iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let idx_val = JsValue::new_int(i as i32);
+        let result = call_js_function_with_this(
+            callback,
+            this_arg,
+            &[*elem, idx_val, receiver],
+            state,
+            ctx,
+            runtime,
+        )?;
+        if is_truthy(result) {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            return Ok(JsValue::new_int(i as i32));
+        }
+    }
+    Ok(JsValue::new_int(-1))
+}
+
+fn dispatch_array_find_last(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let elements = collect_array_elements(obj);
+
+    for i in (0..elements.len()).rev() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let idx_val = JsValue::new_int(i as i32);
+        let result = call_js_function_with_this(
+            callback,
+            this_arg,
+            &[elements[i], idx_val, receiver],
+            state,
+            ctx,
+            runtime,
+        )?;
+        if is_truthy(result) {
+            return Ok(elements[i]);
+        }
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+fn dispatch_array_find_last_index(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let elements = collect_array_elements(obj);
+
+    for i in (0..elements.len()).rev() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let idx_val = JsValue::new_int(i as i32);
+        let result = call_js_function_with_this(
+            callback,
+            this_arg,
+            &[elements[i], idx_val, receiver],
+            state,
+            ctx,
+            runtime,
+        )?;
+        if is_truthy(result) {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            return Ok(JsValue::new_int(i as i32));
+        }
+    }
+    Ok(JsValue::new_int(-1))
+}
+
+fn dispatch_array_to_sorted(
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+) -> Result<JsValue, JsError> {
+    let compare_fn = args.first().copied().filter(|v| !v.is_undefined());
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let mut elements = collect_array_elements(obj);
+
+    // Stable insertion sort (same as sort but on a copy)
+    for i in 1..elements.len() {
+        let key = elements[i];
+        let mut j = i;
+        while j > 0 {
+            let cmp = array_sort_compare(elements[j - 1], key, compare_fn, state, ctx, runtime)?;
+            if cmp <= 0.0 {
+                break;
+            }
+            elements[j] = elements[j - 1];
+            j -= 1;
+        }
+        elements[j] = key;
+    }
+
+    Ok(build_array_from_vec(runtime, &elements))
+}
+
+fn dispatch_array_to_reversed(
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+) -> Result<JsValue, JsError> {
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let mut elements = collect_array_elements(obj);
+    elements.reverse();
+    Ok(build_array_from_vec(runtime, &elements))
+}
+
+fn dispatch_array_to_spliced(
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let elements = collect_array_elements(obj);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let len = elements.len() as i32;
+
+    let start_raw = args.first().copied().map_or(0.0, value_to_number);
+    #[allow(clippy::cast_possible_truncation)]
+    let start = if start_raw.is_nan() {
+        0
+    } else {
+        let s = start_raw as i32;
+        if s < 0 { (len + s).max(0) } else { s.min(len) }
+    };
+
+    let delete_count = if args.len() < 2 {
+        len - start
+    } else {
+        let dc = args.get(1).copied().map_or(0.0, value_to_number);
+        #[allow(clippy::cast_possible_truncation)]
+        let dc_i = (dc as i32).max(0).min(len - start);
+        dc_i
+    };
+
+    let items = if args.len() > 2 { &args[2..] } else { &[] };
+
+    let mut result = Vec::with_capacity((len - delete_count) as usize + items.len());
+    for i in 0..start {
+        result.push(elements[i as usize]);
+    }
+    for item in items {
+        result.push(*item);
+    }
+    for i in (start + delete_count)..len {
+        result.push(elements[i as usize]);
+    }
+    Ok(build_array_from_vec(runtime, &result))
+}
+
+fn dispatch_array_with(
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let mut elements = collect_array_elements(obj);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let len = elements.len() as i32;
+
+    let index_raw = args.first().copied().map_or(0.0, value_to_number);
+    #[allow(clippy::cast_possible_truncation)]
+    let mut index = index_raw as i32;
+    if index < 0 {
+        index += len;
+    }
+    if index < 0 || index >= len {
+        return Err(JsError::Range("Invalid index".into()));
+    }
+    let value = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    elements[index as usize] = value;
+    Ok(build_array_from_vec(runtime, &elements))
+}
+
+fn dispatch_array_flat(
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let depth_raw = args.first().copied().map_or(1.0, value_to_number);
+    #[allow(clippy::cast_possible_truncation)]
+    let depth = if depth_raw.is_nan() || depth_raw < 0.0 {
+        0_usize
+    } else {
+        depth_raw as usize
+    };
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let elements = collect_array_elements(obj);
+
+    let mut result = Vec::new();
+    flatten_array_elements(&elements, depth, &mut result);
+    Ok(build_array_from_vec(runtime, &result))
+}
+
+/// Recursively flatten array elements to a given depth.
+fn flatten_array_elements(elements: &[JsValue], depth: usize, result: &mut Vec<JsValue>) {
+    for elem in elements {
+        if depth > 0
+            && elem.is_object()
+            && let Some(ptr) = elem.as_ptr()
+        {
+            let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+            if obj.class_id() == rjs_core::CLASS_ARRAY {
+                let inner = collect_array_elements(obj);
+                flatten_array_elements(&inner, depth - 1, result);
+                continue;
+            }
+        }
+        result.push(*elem);
+    }
+}
+
+fn dispatch_array_flat_map(
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+) -> Result<JsValue, JsError> {
+    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let elements = collect_array_elements(obj);
+
+    let mut result = Vec::new();
+    for (i, elem) in elements.iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let idx_val = JsValue::new_int(i as i32);
+        let mapped = call_js_function_with_this(
+            callback,
+            this_arg,
+            &[*elem, idx_val, receiver],
+            state,
+            ctx,
+            runtime,
+        )?;
+        // Flatten one level
+        if mapped.is_object()
+            && let Some(mp) = mapped.as_ptr()
+        {
+            let mapped_obj: &JsObject = unsafe { &*mp.cast::<JsObject>() };
+            if mapped_obj.class_id() == rjs_core::CLASS_ARRAY {
+                let inner = collect_array_elements(mapped_obj);
+                result.extend_from_slice(&inner);
+                continue;
+            }
+        }
+        result.push(mapped);
+    }
+    Ok(build_array_from_vec(runtime, &result))
+}
+
+fn dispatch_array_at(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let elements = collect_array_elements(obj);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let len = elements.len() as i32;
+
+    let index_raw = args.first().copied().map_or(0.0, value_to_number);
+    #[allow(clippy::cast_possible_truncation)]
+    let mut index = index_raw as i32;
+    if index < 0 {
+        index += len;
+    }
+    if index < 0 || index >= len {
+        return Ok(JsValue::UNDEFINED);
+    }
+    Ok(elements[index as usize])
+}
+
+fn dispatch_array_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    Ok(methods::make_string_value(&array_join_impl(obj, ",")))
+}
+
+fn dispatch_array_from(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+) -> Result<JsValue, JsError> {
+    let source = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let map_fn = args.get(1).copied().filter(|v| !v.is_undefined());
+    let this_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+
+    // Handle string source
+    if source.is_string() {
+        let s = methods::js_value_to_rust_string(source);
+        let chars: Vec<JsValue> = s
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                let val = methods::make_string_value(&c.to_string());
+                if let Some(mf) = map_fn {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                    let idx = JsValue::new_int(i as i32);
+                    call_js_function_with_this(mf, this_arg, &[val, idx], state, ctx, runtime)
+                        .unwrap_or(JsValue::UNDEFINED)
+                } else {
+                    val
+                }
+            })
+            .collect();
+        return Ok(build_array_from_vec(runtime, &chars));
+    }
+
+    // Handle array-like or iterable objects
+    if source.is_object()
+        && let Some(ptr) = source.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+
+        // If it's an array or has length, treat as array-like
+        let len = if obj.class_id() == rjs_core::CLASS_ARRAY {
+            get_array_length(obj)
+        } else {
+            obj.get_own_property_by_name("length")
+                .and_then(|v| {
+                    v.as_int().or_else(|| {
+                        #[allow(clippy::cast_possible_truncation)]
+                        v.as_float64().map(|f| f as i32)
+                    })
+                })
+                .unwrap_or(0)
+        };
+
+        let mut result = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            let val = obj
+                .get_own_property_by_name(&i.to_string())
+                .unwrap_or(JsValue::UNDEFINED);
+            let mapped = if let Some(mf) = map_fn {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                let idx = JsValue::new_int(i);
+                call_js_function_with_this(mf, this_arg, &[val, idx], state, ctx, runtime)
+                    .unwrap_or(JsValue::UNDEFINED)
+            } else {
+                val
+            };
+            result.push(mapped);
+        }
+        return Ok(build_array_from_vec(runtime, &result));
+    }
+
+    Ok(build_array_from_vec(runtime, &[]))
+}
+
+fn dispatch_array_of(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
+    Ok(build_array_from_vec(runtime, args))
+}
+
+/// Call a JS function with a specified `this` value.
+fn call_js_function_with_this(
+    func_val: JsValue,
+    this_val: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // For now, ignore this_val and call normally (thisArg support is limited)
+    let _ = this_val;
+    call_js_function(func_val, args, state, ctx, runtime)
 }
 
 /// Call a JS function value with arguments (handles both user-defined and builtin).
@@ -7015,6 +7981,8 @@ const ITER_KIND_SET_ENTRIES: i32 = 6;
 const ITER_KIND_TYPED_ARRAY_VALUES: i32 = 7;
 const ITER_KIND_TYPED_ARRAY_KEYS: i32 = 8;
 const ITER_KIND_TYPED_ARRAY_ENTRIES: i32 = 9;
+const ITER_KIND_ARRAY_KEYS: i32 = 10;
+const ITER_KIND_ARRAY_ENTRIES: i32 = 11;
 
 /// Build an iterator object wrapping a target value at a given index/kind.
 fn make_iterator_object(runtime: &mut JsRuntime, kind: i32, target: JsValue) -> JsValue {
@@ -7282,6 +8250,34 @@ fn builtin_iter_next(runtime: &mut JsRuntime, iter: JsValue, kind: i32) -> JsVal
                 .unwrap_or(JsValue::UNDEFINED);
             obj.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(index + 1));
             make_iter_result(runtime, v, false)
+        }
+        ITER_KIND_ARRAY_KEYS => {
+            let target_obj = match obj_ref(target) {
+                Some(o) => o,
+                None => return make_iter_result(runtime, JsValue::UNDEFINED, true),
+            };
+            let len = get_array_length(target_obj);
+            if index >= len {
+                return make_iter_result(runtime, JsValue::UNDEFINED, true);
+            }
+            obj.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(index + 1));
+            make_iter_result(runtime, JsValue::new_int(index), false)
+        }
+        ITER_KIND_ARRAY_ENTRIES => {
+            let target_obj = match obj_ref(target) {
+                Some(o) => o,
+                None => return make_iter_result(runtime, JsValue::UNDEFINED, true),
+            };
+            let len = get_array_length(target_obj);
+            if index >= len {
+                return make_iter_result(runtime, JsValue::UNDEFINED, true);
+            }
+            let v = target_obj
+                .get_own_property_by_name(&index.to_string())
+                .unwrap_or(JsValue::UNDEFINED);
+            obj.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(index + 1));
+            let pair = build_array_from_vec(runtime, &[JsValue::new_int(index), v]);
+            make_iter_result(runtime, pair, false)
         }
         ITER_KIND_STRING => {
             let s = if target.is_string() {
