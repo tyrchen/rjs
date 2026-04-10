@@ -6178,6 +6178,15 @@ impl<'src> Parser<'src> {
         self.advance()?; // skip 'super'
 
         if self.check(&Token::LParen) {
+            // super() is only valid in derived class constructors.
+            if !self.in_class_ctor {
+                return Err(self.error("'super()' is only valid in a class constructor"));
+            }
+            if !self.in_derived_ctor {
+                return Err(
+                    self.error("'super()' is only valid in a constructor of a derived class"),
+                );
+            }
             // super(...args) - constructor call
             self.advance()?; // skip '('
             let argc = self.parse_arguments()?;
@@ -6185,13 +6194,19 @@ impl<'src> Parser<'src> {
             self.emit_op(Op::SuperCall);
             self.emit_u16(argc);
         } else if self.eat(&Token::Dot)? {
-            // super.prop
+            // super.prop is only valid in class methods.
+            if !self.in_class_method {
+                return Err(self.error("'super' property access is only valid in class methods"));
+            }
             let name = self.expect_identifier()?;
             let atom = self.add_string_constant(&name);
             self.emit_op(Op::SuperGet);
             self.emit_u32(atom);
         } else if self.eat(&Token::LBracket)? {
-            // super[expr] - computed property access
+            // super[expr] is only valid in class methods.
+            if !self.in_class_method {
+                return Err(self.error("'super' property access is only valid in class methods"));
+            }
             self.parse_expression()?;
             self.expect(&Token::RBracket)?;
             self.emit_op(Op::SuperGetComputed);
