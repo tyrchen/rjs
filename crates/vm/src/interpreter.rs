@@ -1401,6 +1401,31 @@ fn exec_get_prop(
         } else {
             state.stack.push(JsValue::UNDEFINED);
         }
+    } else if obj_val.tag() == JsTag::Symbol as i32 {
+        // Symbol property access: description, toString, valueOf
+        match name.as_str() {
+            "description" => {
+                if let Some(sym) = as_symbol(obj_val) {
+                    state.stack.push(sym.description.as_ref().map_or(
+                        JsValue::UNDEFINED,
+                        |d| methods::make_string_value(d),
+                    ));
+                } else {
+                    state.stack.push(JsValue::UNDEFINED);
+                }
+            }
+            "toString" => {
+                state
+                    .stack
+                    .push(methods::make_method_value(MethodId::ToString));
+            }
+            "valueOf" => {
+                state
+                    .stack
+                    .push(methods::make_method_value(MethodId::ValueOf));
+            }
+            _ => state.stack.push(JsValue::UNDEFINED),
+        }
     } else {
         state.stack.push(JsValue::UNDEFINED);
     }
