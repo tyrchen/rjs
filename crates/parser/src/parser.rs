@@ -640,8 +640,8 @@ pub struct Parser<'src> {
     template_entries: Vec<TemplateEntry>,
     /// Tracks lexically-declared names inside a switch block to detect
     /// duplicate declarations (ES2024 §14.12.1 Early Errors).
-    /// `Some(set)` while parsing inside a switch body, `None` otherwise.
-    switch_lexical_names: Option<Vec<String>>,
+    /// `Some((lexical, var))` while parsing inside a switch body, `None` otherwise.
+    switch_lexical_names: Option<(Vec<String>, Vec<String>)>,
 }
 
 impl<'src> Parser<'src> {
@@ -913,15 +913,29 @@ impl<'src> Parser<'src> {
     }
 
     /// Register a lexical name in the current switch block scope.
-    /// Returns an error if the name is already declared (duplicate binding).
+    /// Returns an error if the name duplicates a lexical or var name.
     fn check_switch_lexical_name(&mut self, name: &str) -> Result<(), ParseError> {
-        if let Some(ref mut names) = self.switch_lexical_names {
-            if names.iter().any(|n| n == name) {
+        if let Some((ref mut lexical, ref var_names)) = self.switch_lexical_names {
+            if lexical.iter().any(|n| n == name) || var_names.iter().any(|n| n == name) {
                 return Err(self.error(&format!(
                     "identifier '{name}' has already been declared in this switch block"
                 )));
             }
-            names.push(name.to_owned());
+            lexical.push(name.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Register a var-declared name in the current switch block scope.
+    /// Returns an error if the name conflicts with a lexical name.
+    fn check_switch_var_name(&mut self, name: &str) -> Result<(), ParseError> {
+        if let Some((ref lexical, ref mut var_names)) = self.switch_lexical_names {
+            if lexical.iter().any(|n| n == name) {
+                return Err(self.error(&format!(
+                    "identifier '{name}' has already been declared in this switch block"
+                )));
+            }
+            var_names.push(name.to_owned());
         }
         Ok(())
     }
@@ -981,8 +995,10 @@ impl<'src> Parser<'src> {
 
             let name = self.expect_identifier()?;
             self.check_strict_binding_name(&name)?;
-            // Reject duplicate lexical names in switch blocks.
-            if !is_var {
+            // Reject duplicate lexical names / var-lexical conflicts in switch blocks.
+            if is_var {
+                self.check_switch_var_name(&name)?;
+            } else {
                 self.check_switch_lexical_name(&name)?;
             }
             // At script level (function_depth == 0), `var` declarations bind
@@ -2151,7 +2167,7 @@ impl<'src> Parser<'src> {
 
         // Track lexical names across the entire switch block for duplicate detection.
         let outer_switch_names = self.switch_lexical_names.take();
-        self.switch_lexical_names = Some(Vec::new());
+        self.switch_lexical_names = Some((Vec::new(), Vec::new()));
 
         let break_label = self.emit_label();
         self.loop_stack.push(LoopContext {
