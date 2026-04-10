@@ -638,6 +638,10 @@ pub struct Parser<'src> {
     /// Template-strings table populated during parsing, transferred to
     /// `ParsedFunction::template_entries`.
     template_entries: Vec<TemplateEntry>,
+    /// Tracks lexically-declared names inside a switch block to detect
+    /// duplicate declarations (ES2024 §14.12.1 Early Errors).
+    /// `Some(set)` while parsing inside a switch body, `None` otherwise.
+    switch_lexical_names: Option<Vec<String>>,
 }
 
 impl<'src> Parser<'src> {
@@ -677,6 +681,7 @@ impl<'src> Parser<'src> {
             in_class_method: false,
             private_name_scopes: Vec::new(),
             template_entries: Vec::new(),
+            switch_lexical_names: None,
         })
     }
 
@@ -907,6 +912,20 @@ impl<'src> Parser<'src> {
         Ok(())
     }
 
+    /// Register a lexical name in the current switch block scope.
+    /// Returns an error if the name is already declared (duplicate binding).
+    fn check_switch_lexical_name(&mut self, name: &str) -> Result<(), ParseError> {
+        if let Some(ref mut names) = self.switch_lexical_names {
+            if names.iter().any(|n| n == name) {
+                return Err(self.error(&format!(
+                    "identifier '{name}' has already been declared in this switch block"
+                )));
+            }
+            names.push(name.to_owned());
+        }
+        Ok(())
+    }
+
     /// Check if a binding name is forbidden in strict mode.
     fn check_strict_binding_name(&self, name: &str) -> Result<(), ParseError> {
         if self.strict_mode && (name == "eval" || name == "arguments") {
@@ -962,6 +981,10 @@ impl<'src> Parser<'src> {
 
             let name = self.expect_identifier()?;
             self.check_strict_binding_name(&name)?;
+            // Reject duplicate lexical names in switch blocks.
+            if !is_var {
+                self.check_switch_lexical_name(&name)?;
+            }
             // At script level (function_depth == 0), `var` declarations bind
             // to the global object so that nested functions can read and
             // mutate them via global lookups.
@@ -2126,6 +2149,10 @@ impl<'src> Parser<'src> {
         self.expect(&Token::RParen)?;
         self.expect(&Token::LBrace)?;
 
+        // Track lexical names across the entire switch block for duplicate detection.
+        let outer_switch_names = self.switch_lexical_names.take();
+        self.switch_lexical_names = Some(Vec::new());
+
         let break_label = self.emit_label();
         self.loop_stack.push(LoopContext {
             break_label,
@@ -2204,6 +2231,9 @@ impl<'src> Parser<'src> {
         }
 
         self.loop_stack.pop();
+
+        // Restore outer switch lexical names tracking.
+        self.switch_lexical_names = outer_switch_names;
 
         // Pop the discriminant
         self.emit_op(Op::Pop);
@@ -2616,6 +2646,12 @@ impl<'src> Parser<'src> {
 
         let func = self.parse_function_body(&name, is_generator, is_async)?;
 
+        // Reject duplicate lexical names in switch blocks for function declarations.
+        // Function declarations are lexically scoped in switch blocks.
+        if !name.is_empty() {
+            self.check_switch_lexical_name(&name)?;
+        }
+
         // Store nested function and emit closure creation
         let func_idx = self.functions.len();
         self.functions.push(func);
@@ -2984,6 +3020,9 @@ impl<'src> Parser<'src> {
         };
 
         self.parse_class_body_and_emit(&name)?;
+
+        // Reject duplicate lexical names in switch blocks (class declarations are lexical).
+        self.check_switch_lexical_name(&name)?;
 
         // Bind the class name (block-scoped like `let`)
         if self.function_depth == 0 {
