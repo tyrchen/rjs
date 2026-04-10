@@ -1454,6 +1454,9 @@ fn resolve_builtin_object_prop(builtin_id: usize, name: &str) -> Option<JsValue>
     if builtin_id == BuiltinFn::Date as usize {
         return methods::resolve_date_static(name);
     }
+    if builtin_id == BuiltinFn::BigInt as usize {
+        return resolve_bigint_static(name);
+    }
     // TypedArray constructor properties
     if let Some(kind) = TypedArrayKind::from_builtin(builtin_id) {
         return resolve_typed_array_ctor_prop(kind, name);
@@ -3594,6 +3597,9 @@ fn dispatch_method(
         MethodId::DecodeURIComponent => dispatch_decode_uri_component(args),
         MethodId::EncodeURI => dispatch_encode_uri(args),
         MethodId::DecodeURI => dispatch_decode_uri(args),
+        // BigInt static methods
+        MethodId::BigIntAsUintN => dispatch_bigint_as_uint_n(args),
+        MethodId::BigIntAsIntN => dispatch_bigint_as_int_n(args),
     }
 }
 
@@ -3915,6 +3921,65 @@ fn hex_digit(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+/// Resolve BigInt static methods: `BigInt.asUintN`, `BigInt.asIntN`.
+fn resolve_bigint_static(name: &str) -> Option<JsValue> {
+    match name {
+        "asUintN" => Some(methods::make_method_value(MethodId::BigIntAsUintN)),
+        "asIntN" => Some(methods::make_method_value(MethodId::BigIntAsIntN)),
+        _ => None,
+    }
+}
+
+/// `BigInt.asUintN(bits, bigint)` — wrap to unsigned N-bit value.
+fn dispatch_bigint_as_uint_n(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let bits_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let bigint_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let bits = value_to_number(bits_val);
+    if !(0.0..=128.0).contains(&bits) || bits.fract() != 0.0 {
+        return Err(JsError::Range("Invalid bit count for BigInt.asUintN".into()));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let bits = bits as u32;
+    let n = get_bigint_value(bigint_val)
+        .ok_or_else(|| JsError::Type("argument must be a BigInt".into()))?;
+    if bits == 0 {
+        return Ok(make_bigint_value(0));
+    }
+    if bits >= 128 {
+        return Ok(make_bigint_value(n));
+    }
+    let mask = (1_i128 << bits) - 1;
+    Ok(make_bigint_value(n & mask))
+}
+
+/// `BigInt.asIntN(bits, bigint)` — wrap to signed N-bit value.
+fn dispatch_bigint_as_int_n(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let bits_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let bigint_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let bits = value_to_number(bits_val);
+    if !(0.0..=128.0).contains(&bits) || bits.fract() != 0.0 {
+        return Err(JsError::Range("Invalid bit count for BigInt.asIntN".into()));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let bits = bits as u32;
+    let n = get_bigint_value(bigint_val)
+        .ok_or_else(|| JsError::Type("argument must be a BigInt".into()))?;
+    if bits == 0 {
+        return Ok(make_bigint_value(0));
+    }
+    if bits >= 128 {
+        return Ok(make_bigint_value(n));
+    }
+    let mask = (1_i128 << bits) - 1;
+    let half = 1_i128 << (bits - 1);
+    let val = n & mask;
+    if val >= half {
+        Ok(make_bigint_value(val - (1_i128 << bits)))
+    } else {
+        Ok(make_bigint_value(val))
     }
 }
 

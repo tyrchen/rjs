@@ -318,6 +318,9 @@ pub enum MethodId {
     DecodeURIComponent = 771,
     EncodeURI = 772,
     DecodeURI = 773,
+    // BigInt static methods
+    BigIntAsUintN = 780,
+    BigIntAsIntN = 781,
 }
 
 /// Create a `JsValue` representing a bound built-in method.
@@ -606,6 +609,8 @@ fn method_id_from_u16(id: u16) -> Option<MethodId> {
         771 => Some(MethodId::DecodeURIComponent),
         772 => Some(MethodId::EncodeURI),
         773 => Some(MethodId::DecodeURI),
+        780 => Some(MethodId::BigIntAsUintN),
+        781 => Some(MethodId::BigIntAsIntN),
         _ => None,
     }
 }
