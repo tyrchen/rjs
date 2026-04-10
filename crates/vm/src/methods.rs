@@ -321,6 +321,8 @@ pub enum MethodId {
     // BigInt static methods
     BigIntAsUintN = 780,
     BigIntAsIntN = 781,
+    // ArrayBuffer static methods
+    ArrayBufferIsView = 790,
 }
 
 /// Create a `JsValue` representing a bound built-in method.
@@ -611,6 +613,7 @@ fn method_id_from_u16(id: u16) -> Option<MethodId> {
         773 => Some(MethodId::DecodeURI),
         780 => Some(MethodId::BigIntAsUintN),
         781 => Some(MethodId::BigIntAsIntN),
+        790 => Some(MethodId::ArrayBufferIsView),
         _ => None,
     }
 }

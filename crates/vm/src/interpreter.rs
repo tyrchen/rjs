@@ -1473,6 +1473,9 @@ fn resolve_builtin_object_prop(builtin_id: usize, name: &str) -> Option<JsValue>
     if builtin_id == BuiltinFn::BigInt as usize {
         return resolve_bigint_static(name);
     }
+    if builtin_id == BuiltinFn::ArrayBuffer as usize {
+        return resolve_array_buffer_static(name);
+    }
     // TypedArray constructor properties
     if let Some(kind) = TypedArrayKind::from_builtin(builtin_id) {
         return resolve_typed_array_ctor_prop(kind, name);
@@ -3632,6 +3635,8 @@ fn dispatch_method(
         // BigInt static methods
         MethodId::BigIntAsUintN => dispatch_bigint_as_uint_n(args),
         MethodId::BigIntAsIntN => dispatch_bigint_as_int_n(args),
+        // ArrayBuffer static methods
+        MethodId::ArrayBufferIsView => dispatch_array_buffer_is_view(args),
     }
 }
 
@@ -3954,6 +3959,31 @@ fn resolve_bigint_static(name: &str) -> Option<JsValue> {
         "asIntN" => Some(methods::make_method_value(MethodId::BigIntAsIntN)),
         _ => None,
     }
+}
+
+/// Resolve ArrayBuffer static methods: `ArrayBuffer.isView`.
+fn resolve_array_buffer_static(name: &str) -> Option<JsValue> {
+    match name {
+        "isView" => Some(methods::make_method_value(MethodId::ArrayBufferIsView)),
+        _ => None,
+    }
+}
+
+/// `ArrayBuffer.isView(arg)` — returns true if arg is a TypedArray or DataView.
+fn dispatch_array_buffer_is_view(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !arg.is_object() {
+        return Ok(JsValue::FALSE);
+    }
+    if let Some(ptr) = arg.as_ptr() {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if obj.has_own_property_by_name("$$is_typed_array")
+            || obj.has_own_property_by_name("$$dataview_buffer")
+        {
+            return Ok(JsValue::TRUE);
+        }
+    }
+    Ok(JsValue::FALSE)
 }
 
 /// `BigInt.asUintN(bits, bigint)` — wrap to unsigned N-bit value.
