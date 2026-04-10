@@ -846,6 +846,26 @@ impl JsObject {
         None
     }
 
+    /// Look up an own accessor property (does not walk prototype chain).
+    #[inline]
+    pub fn get_own_accessor(&self, name: &str) -> Option<(JsValue, JsValue)> {
+        self.accessors.get(name).copied()
+    }
+
+    /// Remove a data property by name (from simple_props and simple_prop_flags).
+    /// Used when converting a data property to an accessor.
+    pub fn remove_data_property(&mut self, name: &str) {
+        self.simple_props.remove(name);
+        // Keep the flags since they may carry enumerable/configurable state
+    }
+
+    /// Remove an accessor property by name.
+    /// Used when converting an accessor property to a data property.
+    pub fn remove_accessor_property(&mut self, name: &str) {
+        self.accessors.remove(name);
+        // Keep the flags since they may carry enumerable/configurable state
+    }
+
     /// Define a getter for the given property name.
     pub fn define_getter(&mut self, name: String, getter: JsValue) {
         // Remove any data property with the same name (accessor replaces data)
@@ -930,17 +950,26 @@ impl JsObject {
         &self.simple_prop_flags
     }
 
-    /// Freeze this object: make all own properties non-writable and
-    /// non-configurable, then prevent extensions.
+    /// Freeze this object: make all own data properties non-writable and
+    /// non-configurable, make all accessor properties non-configurable,
+    /// then prevent extensions.
     pub fn freeze(&mut self) {
+        // Freeze data properties: remove WRITABLE and CONFIGURABLE
         let keys: Vec<String> = self.simple_props.keys().cloned().collect();
         for key in keys {
-            // Remove WRITABLE and CONFIGURABLE from existing flags
             let existing = self.get_property_flags(&key);
             let new_flags = PropertyFlags::from_raw(
                 existing.bits()
                     & !(PropertyFlags::WRITABLE.bits() | PropertyFlags::CONFIGURABLE.bits()),
             );
+            self.simple_prop_flags.insert(key, new_flags);
+        }
+        // Freeze accessor properties: remove CONFIGURABLE (accessors have no writable)
+        let accessor_keys: Vec<String> = self.accessors.keys().cloned().collect();
+        for key in accessor_keys {
+            let existing = self.get_property_flags(&key);
+            let new_flags =
+                PropertyFlags::from_raw(existing.bits() & !PropertyFlags::CONFIGURABLE.bits());
             self.simple_prop_flags.insert(key, new_flags);
         }
         self.extensible = false;
@@ -956,6 +985,14 @@ impl JsObject {
                 PropertyFlags::from_raw(existing.bits() & !PropertyFlags::CONFIGURABLE.bits());
             self.simple_prop_flags.insert(key, new_flags);
         }
+        // Seal accessor properties too
+        let accessor_keys: Vec<String> = self.accessors.keys().cloned().collect();
+        for key in accessor_keys {
+            let existing = self.get_property_flags(&key);
+            let new_flags =
+                PropertyFlags::from_raw(existing.bits() & !PropertyFlags::CONFIGURABLE.bits());
+            self.simple_prop_flags.insert(key, new_flags);
+        }
         self.extensible = false;
     }
 
@@ -965,9 +1002,22 @@ impl JsObject {
         if self.extensible {
             return false;
         }
-        self.simple_props.keys().all(|key| {
+        // Check data properties
+        let data_ok = self.simple_props.keys().all(|key| {
             let flags = self.get_property_flags(key);
             !flags.contains(PropertyFlags::CONFIGURABLE) && !flags.contains(PropertyFlags::WRITABLE)
+        });
+        if !data_ok {
+            return false;
+        }
+        // Check accessor properties (no writable check needed for accessors)
+        self.accessors.keys().all(|key| {
+            // Only check accessors not already covered by simple_props
+            if self.simple_props.contains_key(key) {
+                return true;
+            }
+            let flags = self.get_property_flags(key);
+            !flags.contains(PropertyFlags::CONFIGURABLE)
         })
     }
 
@@ -977,7 +1027,18 @@ impl JsObject {
         if self.extensible {
             return false;
         }
-        self.simple_props.keys().all(|key| {
+        let data_ok = self.simple_props.keys().all(|key| {
+            let flags = self.get_property_flags(key);
+            !flags.contains(PropertyFlags::CONFIGURABLE)
+        });
+        if !data_ok {
+            return false;
+        }
+        // Check accessor properties
+        self.accessors.keys().all(|key| {
+            if self.simple_props.contains_key(key) {
+                return true;
+            }
             let flags = self.get_property_flags(key);
             !flags.contains(PropertyFlags::CONFIGURABLE)
         })

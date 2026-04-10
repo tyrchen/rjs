@@ -602,6 +602,9 @@ fn dispatch_op(
         Some(Op::DefineGetter) => exec_define_getter(state)?,
         Some(Op::DefineSetter) => exec_define_setter(state)?,
         Some(Op::DeleteProp) => exec_delete_prop(state)?,
+        Some(Op::SuperGetComputed) => exec_super_get_computed(state)?,
+        Some(Op::SuperSetComputed) => exec_super_set_computed(state)?,
+        Some(Op::CallNewSpread) => exec_call_new_spread(state, ctx, runtime)?,
         None => {
             return Err(JsError::Internal(format!(
                 "unknown opcode: {op_byte} at pc {}",
@@ -716,6 +719,9 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         134 => Some(Op::DefineGetter),
         135 => Some(Op::DefineSetter),
         136 => Some(Op::DeleteProp),
+        137 => Some(Op::SuperGetComputed),
+        138 => Some(Op::SuperSetComputed),
+        139 => Some(Op::CallNewSpread),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -1507,6 +1513,17 @@ fn exec_set_prop(
                 state.stack.push(val);
                 return Ok(());
             }
+        } else if !obj.is_extensible() {
+            // Non-extensible: cannot add new properties (silently fail)
+            state.stack.push(val);
+            return Ok(());
+        } else {
+            // Check prototype chain for non-writable properties
+            let proto_non_writable = check_proto_non_writable(obj, &name);
+            if proto_non_writable {
+                state.stack.push(val);
+                return Ok(());
+            }
         }
         // Reify function values so they survive context switches.
         let val = reify_func_value(val, state);
@@ -1531,6 +1548,25 @@ fn exec_set_prop(
     // SetProp leaves the value on the stack (assignment expression value).
     state.stack.push(val);
     Ok(())
+}
+
+/// Check if a non-writable data property exists on the prototype chain for
+/// the given name. Returns true if such a property is found (which should
+/// prevent creating a new own property per the spec).
+fn check_proto_non_writable(obj: &JsObject, name: &str) -> bool {
+    let mut proto = obj.get_proto();
+    while let Some(p) = proto {
+        let proto_obj = unsafe { &*p };
+        if proto_obj.has_own_property_by_name(name) {
+            let flags = proto_obj.get_property_flags(name);
+            if !flags.contains(PropertyFlags::WRITABLE) && !flags.contains(PropertyFlags::GETSET) {
+                return true;
+            }
+            return false;
+        }
+        proto = proto_obj.get_proto();
+    }
+    false
 }
 
 /// Convert a `FunctionBytecode`-tagged value from an index-based encoding to a
@@ -1648,6 +1684,18 @@ fn exec_set_elem(
                 state.stack.push(val);
                 return Ok(());
             }
+        }
+        // Enforce writable flag: if property exists and is non-writable, skip
+        if obj.has_own_property_by_name(&key_name) {
+            let flags = obj.get_property_flags(&key_name);
+            if !flags.contains(PropertyFlags::WRITABLE) && !flags.contains(PropertyFlags::GETSET) {
+                state.stack.push(val);
+                return Ok(());
+            }
+        } else if !obj.is_extensible() {
+            // Non-extensible: cannot add new properties
+            state.stack.push(val);
+            return Ok(());
         }
         obj.set_property_by_name(key_name.clone(), val);
         // If this is an array and the key is a numeric index, update length.
@@ -2370,12 +2418,15 @@ fn exec_instanceof(state: &mut VmState<'_>) -> Result<(), JsError> {
     let lhs = stack_pop(&mut state.stack)?;
 
     // Class constructor objects are stored as regular objects with $$class_func_ptr.
-    // They also need to be checked for instanceof via prototype chain.
+    // Bound functions have $$bound_target.
+    // Reified closures are objects with $$closure_func_ptr.
     let is_callable = rhs.tag() == JsTag::FunctionBytecode as i32
         || (rhs.is_object()
             && rhs.as_ptr().is_some_and(|p| {
                 let obj: &JsObject = unsafe { &*p.cast::<JsObject>() };
                 obj.has_own_property_by_name("$$class_func_ptr")
+                    || obj.has_own_property_by_name("$$bound_target")
+                    || obj.has_own_property_by_name("$$closure_func_ptr")
             }));
 
     if !is_callable {
@@ -2461,8 +2512,22 @@ fn instanceof_check(lhs: JsValue, rhs: JsValue, rhs_builtin_id: Option<usize>) -
 
     // User-defined constructor: check prototype chain.
     // Get rhs.prototype and walk lhs.__proto__ chain.
-    let rhs_proto = if rhs.is_object()
-        && let Some(ptr) = rhs.as_ptr()
+    // For bound functions, follow $$bound_target to find the real prototype.
+    let mut effective_rhs = rhs;
+    for _ in 0..20 {
+        if effective_rhs.is_object()
+            && let Some(ptr) = effective_rhs.as_ptr()
+        {
+            let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+            if let Some(target) = obj.get_own_property_by_name("$$bound_target") {
+                effective_rhs = target;
+                continue;
+            }
+        }
+        break;
+    }
+    let rhs_proto = if effective_rhs.is_object()
+        && let Some(ptr) = effective_rhs.as_ptr()
     {
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
         obj.get_own_property_by_name("prototype")
@@ -6258,7 +6323,9 @@ fn dispatch_object_keys(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsV
         return Ok(build_array_from_vec(runtime, &key_vals));
     }
     if obj_val.is_null() || obj_val.is_undefined() {
-        return Err(JsError::Type("Object.keys called on non-object".into()));
+        return Err(JsError::Type(
+            "Cannot convert undefined or null to object".into(),
+        ));
     }
     if !obj_val.is_object() {
         // Numbers, booleans — no enumerable own properties
@@ -6297,7 +6364,9 @@ fn dispatch_object_values(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<J
         return Ok(build_array_from_vec(runtime, &vals));
     }
     if obj_val.is_null() || obj_val.is_undefined() {
-        return Err(JsError::Type("Object.values called on non-object".into()));
+        return Err(JsError::Type(
+            "Cannot convert undefined or null to object".into(),
+        ));
     }
     if !obj_val.is_object() {
         return Ok(build_array_from_vec(runtime, &[]));
@@ -6324,8 +6393,29 @@ fn dispatch_object_values(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<J
 
 fn dispatch_object_entries(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    // ES2015+: Object.entries coerces argument to object first.
+    if obj_val.is_string() {
+        let s = methods::js_value_to_rust_string(obj_val);
+        let entries: Vec<JsValue> = s
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                let key = methods::make_string_value(&i.to_string());
+                let val = methods::make_string_value(&c.to_string());
+                let pair = vec![key, val];
+                build_array_from_vec(runtime, &pair)
+            })
+            .collect();
+        return Ok(build_array_from_vec(runtime, &entries));
+    }
+    if obj_val.is_null() || obj_val.is_undefined() {
+        return Err(JsError::Type(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
     if !obj_val.is_object() {
-        return Err(JsError::Type("Object.entries called on non-object".into()));
+        // Numbers, booleans — no enumerable own properties
+        return Ok(build_array_from_vec(runtime, &[]));
     }
     let ptr = obj_val
         .as_ptr()
@@ -9380,7 +9470,7 @@ fn create_empty_array(runtime: &mut JsRuntime) -> JsValue {
 ///
 /// The resulting object has numeric indexed properties (`0`, `1`, ...)
 /// and a `length` property, mimicking the array-like `arguments` object.
-fn create_arguments_object(runtime: &mut JsRuntime, args: &[JsValue]) -> JsValue {
+pub(crate) fn create_arguments_object(runtime: &mut JsRuntime, args: &[JsValue]) -> JsValue {
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
     for (i, arg) in args.iter().enumerate() {
@@ -9654,6 +9744,156 @@ fn exec_call_new(
         }
     } else {
         // Not a function constructor: throw TypeError
+        return Err(JsError::Type("not a constructor".into()));
+    }
+    Ok(())
+}
+
+/// `CallNewSpread` — construct with spread arguments.
+/// Stack: ... constructor argsArr -> ... result
+fn exec_call_new_spread(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let args_arr = stack_pop(&mut state.stack)?;
+    let args = if args_arr.is_object()
+        && let Some(ptr) = args_arr.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        collect_array_elements(obj)
+    } else {
+        Vec::new()
+    };
+
+    let constructor = stack_pop(&mut state.stack)?;
+
+    // Re-push constructor and args as if CallNew was used
+    state.stack.push(constructor);
+    for arg in &args {
+        state.stack.push(*arg);
+    }
+    // Write a synthetic argc into the bytecode stream by adjusting pc
+    // Actually, we need to call exec_call_new logic directly.
+    // Simpler: inline the same logic as exec_call_new but with our args.
+
+    // Remove the items we just pushed (they were for illustration)
+    for _ in 0..args.len() {
+        stack_pop(&mut state.stack)?;
+    }
+    stack_pop(&mut state.stack)?; // pop constructor we pushed
+
+    // Now do the actual construction with the args
+    // Check for class constructor object
+    if constructor.is_object()
+        && let Some(ptr) = constructor.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(func_ptr_val) = obj.get_own_property_by_name("$$class_func_ptr")
+            && let Some(raw_ptr) = func_ptr_val.as_ptr()
+        {
+            let proto_val = obj
+                .get_own_property_by_name("prototype")
+                .unwrap_or(JsValue::UNDEFINED);
+            let shape = rjs_core::Shape::new(None);
+            let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+            if proto_val.is_object()
+                && let Some(proto_ptr) = proto_val.as_ptr()
+            {
+                new_obj.set_proto(proto_ptr.cast::<JsObject>());
+            }
+            let this_val = leak_object(runtime, new_obj);
+            let func: &ParsedFunction = unsafe { &*raw_ptr.cast::<ParsedFunction>() };
+            if let Some(init_ptr_val) = obj.get_own_property_by_name("$$field_init_ptr")
+                && let Some(init_raw_ptr) = init_ptr_val.as_ptr()
+            {
+                let init_func: &ParsedFunction = unsafe { &*init_raw_ptr.cast::<ParsedFunction>() };
+                let _ =
+                    call_parsed_function_with_this(init_func, this_val, &[], state, ctx, runtime);
+            }
+            let result =
+                call_parsed_function_with_this(func, this_val, &args, state, ctx, runtime)?;
+            state.stack.push(result);
+            return Ok(());
+        }
+    }
+
+    if constructor.tag() == JsTag::FunctionBytecode as i32 {
+        let func_idx = constructor.as_ptr().map_or(0, |p| p as usize);
+        if func_idx >= CLOSURE_PTR_THRESHOLD {
+            let shape = rjs_core::Shape::new(None);
+            let new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+            let this_val = leak_object(runtime, new_obj);
+            let result = call_reified_closure(func_idx, &args, this_val, state, ctx, runtime)?;
+            if result.is_object() {
+                state.stack.push(result);
+            } else {
+                state.stack.push(this_val);
+            }
+            return Ok(());
+        }
+        if func_idx >= BUILTIN_FN_MARKER {
+            let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            let result = new_builtin(runtime, builtin_id, &args)?;
+            state.stack.push(result);
+            return Ok(());
+        }
+        if func_idx >= state.functions.len() {
+            return Err(JsError::Internal(format!(
+                "function index {func_idx} out of bounds (len {})",
+                state.functions.len()
+            )));
+        }
+        let child_func = &state.functions[func_idx];
+        let shape = rjs_core::Shape::new(None);
+        let new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+        let this_val = leak_object(runtime, new_obj);
+        let mut child_locals = vec![JsValue::UNDEFINED; child_func.var_count as usize];
+        for (i, arg) in args.iter().enumerate() {
+            if i < child_locals.len() {
+                child_locals[i] = *arg;
+            }
+        }
+        let arguments_obj = create_arguments_object(runtime, &args);
+        let globals = unsafe { &mut *state.globals };
+        let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
+        let mut child_state = VmState {
+            pc: 0,
+            stack: Vec::with_capacity(32),
+            locals: child_locals,
+            bytecode: &child_func.bytecode,
+            constants: &child_func.constants,
+            catch_stack: Vec::new(),
+            last_exception: JsValue::UNDEFINED,
+            last_pop: JsValue::UNDEFINED,
+            functions: &child_func.functions,
+            globals: state.globals,
+            this_val,
+            with_stack: Vec::new(),
+            last_prop_receiver: JsValue::UNDEFINED,
+            kind: FrameKind::Function,
+            suspended: false,
+            yielded: None,
+            is_generator_frame: false,
+            pending_throw: None,
+            pending_abrupt_return: None,
+            template_entries: &child_func.template_entries,
+            func_identity: std::ptr::from_ref(child_func) as usize,
+        };
+        let result = run_vm_loop(&mut child_state, ctx, runtime);
+        let globals = unsafe { &mut *state.globals };
+        if let Some(prev) = old_arguments {
+            globals.insert("arguments".to_owned(), prev);
+        } else {
+            globals.remove("arguments");
+        }
+        let result = result?;
+        if result.is_object() {
+            state.stack.push(result);
+        } else {
+            state.stack.push(this_val);
+        }
+    } else {
         return Err(JsError::Type("not a constructor".into()));
     }
     Ok(())
@@ -11987,6 +12227,49 @@ fn exec_super_set(state: &mut VmState<'_>) -> Result<(), JsError> {
     let name = get_constant_string_name(state, atom_idx);
 
     // super.prop = val => set on `this`
+    if state.this_val.is_object()
+        && let Some(ptr) = state.this_val.as_ptr()
+    {
+        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        obj.set_property_by_name(name, val);
+    }
+    state.stack.push(val);
+    Ok(())
+}
+
+/// `SuperGetComputed` — load `super[expr]`.
+/// Stack: ... key -> ... value
+fn exec_super_get_computed(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let key = stack_pop(&mut state.stack)?;
+    let name = methods::value_to_string(key);
+
+    if state.this_val.is_object()
+        && let Some(this_ptr) = state.this_val.as_ptr()
+    {
+        let this_obj: &JsObject = unsafe { &*this_ptr.cast::<JsObject>() };
+        if let Some(proto) = this_obj.get_proto() {
+            let proto_obj: &JsObject = unsafe { &*proto };
+            if let Some(parent_proto) = proto_obj.get_proto() {
+                let parent_proto_obj: &JsObject = unsafe { &*parent_proto };
+                if let Some(val) = parent_proto_obj.get_property_by_name(&name) {
+                    state.last_prop_receiver = state.this_val;
+                    state.stack.push(val);
+                    return Ok(());
+                }
+            }
+        }
+    }
+    state.stack.push(JsValue::UNDEFINED);
+    Ok(())
+}
+
+/// `SuperSetComputed` — set `super[expr] = val`.
+/// Stack: ... key value -> ... value
+fn exec_super_set_computed(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let val = stack_pop(&mut state.stack)?;
+    let key = stack_pop(&mut state.stack)?;
+    let name = methods::value_to_string(key);
+
     if state.this_val.is_object()
         && let Some(ptr) = state.this_val.as_ptr()
     {

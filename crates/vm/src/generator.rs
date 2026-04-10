@@ -60,6 +60,9 @@ pub struct SavedGeneratorFrame {
     pub template_entries: &'static [TemplateEntry],
     /// Identity key for template object caching.
     pub func_identity: usize,
+    /// Saved `arguments` object for this generator call. Set up at creation
+    /// time and installed into globals on each resume.
+    pub arguments_obj: JsValue,
 }
 
 impl SavedGeneratorFrame {
@@ -67,7 +70,12 @@ impl SavedGeneratorFrame {
     ///
     /// The PC is positioned at 0 (before `InitialYield`). `locals` already
     /// contain the caller's parameters.
-    pub fn new_initial(func: &ParsedFunction, locals: Vec<JsValue>, this_val: JsValue) -> Self {
+    pub fn new_initial(
+        func: &ParsedFunction,
+        locals: Vec<JsValue>,
+        this_val: JsValue,
+        arguments_obj: JsValue,
+    ) -> Self {
         let bytecode: &[u8] = &func.bytecode;
         let constants: &[JsValue] = &func.constants;
         let functions: &[ParsedFunction] = &func.functions;
@@ -93,6 +101,7 @@ impl SavedGeneratorFrame {
                 )
             },
             func_identity: std::ptr::from_ref(func) as usize,
+            arguments_obj,
         }
     }
 }
@@ -174,6 +183,10 @@ pub fn resume_generator(
         saved.stack.push(sent);
     }
 
+    // Install the `arguments` object in globals for the generator body.
+    let globals_map = unsafe { &mut *globals };
+    let old_arguments = globals_map.insert("arguments".to_owned(), saved.arguments_obj);
+
     let mut frame = CallFrame {
         pc: saved.pc,
         stack: std::mem::take(&mut saved.stack),
@@ -199,6 +212,14 @@ pub fn resume_generator(
     };
 
     let result = crate::interpreter::run_vm_loop(&mut frame, ctx, runtime);
+
+    // Restore the previous `arguments` binding.
+    let globals_map = unsafe { &mut *globals };
+    if let Some(prev) = old_arguments {
+        globals_map.insert("arguments".to_owned(), prev);
+    } else {
+        globals_map.remove("arguments");
+    }
 
     match result {
         Ok(val) => {
@@ -268,6 +289,10 @@ pub fn resume_generator_abrupt(
         crate::interpreter::AbruptKind::Return(v) => (None, Some(v)),
     };
 
+    // Install the `arguments` object in globals for the generator body.
+    let globals_map = unsafe { &mut *globals };
+    let old_arguments = globals_map.insert("arguments".to_owned(), saved.arguments_obj);
+
     let mut frame = CallFrame {
         pc: saved.pc,
         stack: std::mem::take(&mut saved.stack),
@@ -293,6 +318,15 @@ pub fn resume_generator_abrupt(
     };
 
     let result = crate::interpreter::run_vm_loop(&mut frame, ctx, runtime);
+
+    // Restore the previous `arguments` binding.
+    let globals_map = unsafe { &mut *globals };
+    if let Some(prev) = old_arguments {
+        globals_map.insert("arguments".to_owned(), prev);
+    } else {
+        globals_map.remove("arguments");
+    }
+
     match result {
         Ok(val) => {
             if let Some(yield_val) = frame.yielded.take() {
@@ -340,7 +374,16 @@ pub fn make_generator_object(
     locals: Vec<JsValue>,
     this_val: JsValue,
 ) -> JsValue {
-    let saved = Box::new(SavedGeneratorFrame::new_initial(func, locals, this_val));
+    // Create an arguments object from the parameters stored in locals.
+    let arg_count = func.arg_count as usize;
+    let args: Vec<JsValue> = locals.iter().take(arg_count).copied().collect();
+    let arguments_obj = crate::interpreter::create_arguments_object(runtime, &args);
+    let saved = Box::new(SavedGeneratorFrame::new_initial(
+        func,
+        locals,
+        this_val,
+        arguments_obj,
+    ));
     let mut gen_state = GeneratorState {
         status: GenStatus::SuspendedStart,
         inner: std::ptr::null_mut(),

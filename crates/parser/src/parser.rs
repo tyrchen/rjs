@@ -380,6 +380,18 @@ pub enum Op {
     DefineSetter = 135,
     /// Delete a property from an object. Stack: ... obj key -> ... bool
     DeleteProp = 136,
+    /// Computed super property read: `super[expr]`.
+    /// Stack: ... key -> ... value
+    /// No operands. The key is popped from the stack.
+    SuperGetComputed = 137,
+    /// Computed super property write: `super[expr] = val`.
+    /// Stack: ... key value -> ... value
+    /// No operands.
+    SuperSetComputed = 138,
+    /// Construct with spread arguments: `new F(...args)`.
+    /// Stack: ... constructor argsArr -> ... result
+    /// No operands.
+    CallNewSpread = 139,
 
     /// Jump if top of stack is null or undefined (pops). `JumpIfNullish <i32 offset>`.
     /// Used by optional chaining `?.` to short-circuit to `undefined`.
@@ -609,6 +621,10 @@ pub struct Parser<'src> {
     /// `parse_yield_expression` to validate that `yield` appears only inside
     /// a generator body.
     in_generator: bool,
+    /// Whether the current function body being compiled is an async function.
+    /// When `true`, `await` is treated as the await operator.
+    /// When `false`, `await` is treated as an identifier (in sloppy mode).
+    in_async: bool,
     /// Whether the current function is a class constructor.
     in_class_ctor: bool,
     /// Whether the current class is a derived class (has `extends`).
@@ -655,6 +671,7 @@ impl<'src> Parser<'src> {
             pending_label: None,
             function_depth: 0,
             in_generator: false,
+            in_async: false,
             in_class_ctor: false,
             in_derived_ctor: false,
             in_class_method: false,
@@ -755,6 +772,19 @@ impl<'src> Parser<'src> {
 
     fn check(&self, token: &Token) -> bool {
         std::mem::discriminant(&self.current) == std::mem::discriminant(token)
+    }
+
+    /// Returns `true` if the current token is a contextual keyword that can be
+    /// used as an identifier (e.g. `async`, `yield` outside generators, `await`
+    /// outside async functions, `let` in sloppy mode).
+    fn is_contextual_keyword_as_identifier(&self) -> bool {
+        match &self.current {
+            Token::Async => true,
+            Token::Yield if !self.in_generator && !self.strict_mode => true,
+            Token::Await if !self.in_async && !self.strict_mode => true,
+            Token::Let if !self.strict_mode => true,
+            _ => false,
+        }
     }
 
     fn error(&self, message: &str) -> ParseError {
@@ -1280,7 +1310,9 @@ impl<'src> Parser<'src> {
             }
             self.parse_expression()?;
             self.emit_op(Op::Pop);
-        } else if self.check(&Token::Ident(String::new())) {
+        } else if self.check(&Token::Ident(String::new()))
+            || self.is_contextual_keyword_as_identifier()
+        {
             // for (x in obj) or for (x of arr) — bare identifier LHS.
             if let Some(()) = self.try_parse_for_in_of_bare()? {
                 return Ok(());
@@ -1507,6 +1539,10 @@ impl<'src> Parser<'src> {
 
         let name = match &self.current {
             Token::Ident(s) => s.clone(),
+            Token::Async => "async".to_owned(),
+            Token::Yield if !self.in_generator && !self.strict_mode => "yield".to_owned(),
+            Token::Await if !self.strict_mode => "await".to_owned(),
+            Token::Let if !self.strict_mode => "let".to_owned(),
             _ => return Ok(None),
         };
         self.advance()?;
@@ -2563,20 +2599,22 @@ impl<'src> Parser<'src> {
 
     fn parse_function_declaration(&mut self) -> Result<(), ParseError> {
         // Optional 'async' prefix
-        let _is_async = self.eat(&Token::Async)?;
+        let is_async = self.eat(&Token::Async)?;
         self.advance()?; // skip 'function'
 
         // Optional generator '*'
         let is_generator = self.eat(&Token::Star)?;
 
         // Function name (required for declarations)
-        let name = if let Token::Ident(_) = &self.current {
+        let name = if matches!(&self.current, Token::Ident(_))
+            || self.is_contextual_keyword_as_identifier()
+        {
             self.expect_identifier()?
         } else {
             String::new()
         };
 
-        let func = self.parse_function_body(&name, is_generator)?;
+        let func = self.parse_function_body(&name, is_generator, is_async)?;
 
         // Store nested function and emit closure creation
         let func_idx = self.functions.len();
@@ -2618,13 +2656,15 @@ impl<'src> Parser<'src> {
         let is_generator = self.eat(&Token::Star)?;
 
         // Optional name for named function expressions
-        let name = if let Token::Ident(_) = &self.current {
+        let name = if matches!(&self.current, Token::Ident(_))
+            || self.is_contextual_keyword_as_identifier()
+        {
             self.expect_identifier()?
         } else {
             String::new()
         };
 
-        let func = self.parse_function_body(&name, is_generator)?;
+        let func = self.parse_function_body(&name, is_generator, false)?;
 
         let func_idx = self.functions.len();
         self.functions.push(func);
@@ -2721,6 +2761,7 @@ impl<'src> Parser<'src> {
         &mut self,
         name: &str,
         is_generator: bool,
+        is_async: bool,
     ) -> Result<ParsedFunction, ParseError> {
         self.expect(&Token::LParen)?;
 
@@ -2738,7 +2779,9 @@ impl<'src> Parser<'src> {
         let outer_loop_stack = std::mem::take(&mut self.loop_stack);
         let outer_function_depth = self.function_depth;
         let outer_in_generator = self.in_generator;
+        let outer_in_async = self.in_async;
         self.in_generator = is_generator;
+        self.in_async = is_async;
 
         self.bytecode = Vec::with_capacity(64);
         self.constants = Vec::new();
@@ -2918,6 +2961,7 @@ impl<'src> Parser<'src> {
         self.loop_stack = outer_loop_stack;
         self.function_depth = outer_function_depth;
         self.in_generator = outer_in_generator;
+        self.in_async = outer_in_async;
         self.strict_mode = outer_strict;
         self.lexer.strict_mode = outer_strict;
 
@@ -3408,7 +3452,7 @@ impl<'src> Parser<'src> {
                 name.clone()
             };
 
-            let func = self.parse_function_body(&func_name, _is_generator)?;
+            let func = self.parse_function_body(&func_name, _is_generator, _is_async)?;
             let func_idx = self.functions.len();
             self.functions.push(func);
 
@@ -4772,7 +4816,7 @@ impl<'src> Parser<'src> {
                 }
                 Ok(())
             }
-            Token::Await => {
+            Token::Await if self.in_async => {
                 // `await expr` is currently compiled as a pass-through:
                 // the operand is evaluated and its value left on the stack.
                 // If the operand is a Promise, the simple Promise builtin
@@ -5186,10 +5230,6 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_arguments(&mut self) -> Result<u16, ParseError> {
-        // Backward-compatible variant for `new X(...)`: spread is allowed
-        // but generates a CallSpread-equivalent path that the caller must
-        // adapt to. For now, `new` does not support spread; emit a parse
-        // error if spread is encountered here.
         match self.parse_arguments_maybe_spread()? {
             Some(n) => Ok(n),
             None => Err(self.error("spread arguments are not supported in `new` expressions")),
@@ -5662,7 +5702,7 @@ impl<'src> Parser<'src> {
             let idx = self.add_string_constant(&name);
             self.emit_op(Op::LoadConst);
             self.emit_u32(idx);
-            let func = self.parse_function_body(&name, true)?;
+            let func = self.parse_function_body(&name, true, false)?;
             let func_idx = self.functions.len();
             self.functions.push(func);
             self.emit_op(Op::MakeClosure);
@@ -5678,7 +5718,7 @@ impl<'src> Parser<'src> {
             self.expect(&Token::RBracket)?;
             if self.check(&Token::LParen) {
                 // Computed method shorthand: [expr]() { ... }
-                let func = self.parse_function_body("<computed>", false)?;
+                let func = self.parse_function_body("<computed>", false, false)?;
                 let func_idx = self.functions.len();
                 self.functions.push(func);
                 self.emit_op(Op::MakeClosure);
@@ -5818,7 +5858,7 @@ impl<'src> Parser<'src> {
             // Recover the property name from the constant we just emitted
             accessor.to_string()
         };
-        let func = self.parse_function_body(&func_name, false)?;
+        let func = self.parse_function_body(&func_name, false, false)?;
         let func_idx = self.functions.len();
         self.functions.push(func);
         self.emit_op(Op::MakeClosure);
@@ -5839,7 +5879,7 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::LoadConst);
         self.emit_u32(idx);
 
-        let func = self.parse_function_body(name, false)?;
+        let func = self.parse_function_body(name, false, false)?;
         let func_idx = self.functions.len();
         self.functions.push(func);
         self.emit_op(Op::MakeClosure);
@@ -5860,7 +5900,7 @@ impl<'src> Parser<'src> {
 
         // Parse as a regular function body (async semantics are not fully
         // implemented yet, but the function structure is correct).
-        let func = self.parse_function_body(&name, false)?;
+        let func = self.parse_function_body(&name, false, true)?;
         let func_idx = self.functions.len();
         self.functions.push(func);
         self.emit_op(Op::MakeClosure);
@@ -5966,16 +6006,23 @@ impl<'src> Parser<'src> {
         self.parse_primary_expr()?;
 
         // Arguments
-        let argc = if self.eat(&Token::LParen)? {
-            let count = self.parse_arguments()?;
-            self.expect(&Token::RParen)?;
-            count
+        if self.eat(&Token::LParen)? {
+            match self.parse_arguments_maybe_spread()? {
+                Some(argc) => {
+                    self.expect(&Token::RParen)?;
+                    self.emit_op(Op::CallNew);
+                    self.emit_u16(argc);
+                }
+                None => {
+                    // Spread in new: emit CallNewSpread
+                    self.expect(&Token::RParen)?;
+                    self.emit_op(Op::CallNewSpread);
+                }
+            }
         } else {
-            0
-        };
-
-        self.emit_op(Op::CallNew);
-        self.emit_u16(argc);
+            self.emit_op(Op::CallNew);
+            self.emit_u16(0);
+        }
         Ok(())
     }
 
@@ -5997,8 +6044,10 @@ impl<'src> Parser<'src> {
             self.emit_op(Op::SuperGet);
             self.emit_u32(atom);
         } else if self.eat(&Token::LBracket)? {
-            // super[expr] - not yet supported, emit error
-            return Err(self.error("super[expr] is not yet supported"));
+            // super[expr] - computed property access
+            self.parse_expression()?;
+            self.expect(&Token::RBracket)?;
+            self.emit_op(Op::SuperGetComputed);
         } else {
             return Err(self.error("'super' keyword must be followed by '(' or '.'"));
         }

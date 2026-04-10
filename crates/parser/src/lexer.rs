@@ -1346,7 +1346,63 @@ impl<'src> Lexer<'src> {
             });
         }
         let ch = self.source[self.pos];
-        if !ch.is_ascii_alphabetic() && ch != b'_' && ch != b'$' && ch < 0x80 {
+
+        // Handle Unicode escape sequences after #: #\u0078 or #\u{78}
+        if ch == b'\\' && self.pos + 1 < self.source.len() && self.source[self.pos + 1] == b'u' {
+            let mut decoded = String::new();
+            let c = self.scan_unicode_escape_in_ident()?;
+            decoded.push(c);
+            // Continue scanning identifier characters
+            while self.pos < self.source.len() {
+                let b = self.source[self.pos];
+                if b == b'\\'
+                    && self.pos + 1 < self.source.len()
+                    && self.source[self.pos + 1] == b'u'
+                {
+                    let c = self.scan_unicode_escape_in_ident()?;
+                    decoded.push(c);
+                } else if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+                    decoded.push(b as char);
+                    self.pos += 1;
+                    self.col += 1;
+                } else if b >= 0x80 && is_utf8_id_continue(self.source, self.pos) {
+                    let (c, len) = decode_utf8_char(self.source, self.pos);
+                    decoded.push(c);
+                    self.pos += len;
+                    self.col += 1;
+                } else {
+                    break;
+                }
+            }
+            return Ok(Token::PrivateName(decoded));
+        }
+
+        // Handle multi-byte Unicode identifier starts
+        if ch >= 0x80 && is_utf8_id_start(self.source, self.pos) {
+            let mut decoded = String::new();
+            let (c, len) = decode_utf8_char(self.source, self.pos);
+            decoded.push(c);
+            self.pos += len;
+            self.col += 1;
+            while self.pos < self.source.len() {
+                let b = self.source[self.pos];
+                if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+                    decoded.push(b as char);
+                    self.pos += 1;
+                    self.col += 1;
+                } else if b >= 0x80 && is_utf8_id_continue(self.source, self.pos) {
+                    let (c, len) = decode_utf8_char(self.source, self.pos);
+                    decoded.push(c);
+                    self.pos += len;
+                    self.col += 1;
+                } else {
+                    break;
+                }
+            }
+            return Ok(Token::PrivateName(decoded));
+        }
+
+        if !ch.is_ascii_alphabetic() && ch != b'_' && ch != b'$' {
             return Err(LexError::Syntax {
                 line: self.line,
                 col: self.col,
@@ -1755,14 +1811,13 @@ mod tests {
     #[test]
     fn test_should_tokenize_float_literals() {
         let tokens = tokenize("3.14 1e10 2.5e-3").unwrap();
-        assert_eq!(
-            tokens,
-            vec![
-                Token::Number(3.14),
-                Token::Number(1e10),
-                Token::Number(2.5e-3)
-            ]
-        );
+        assert_eq!(tokens.len(), 3);
+        match &tokens[0] {
+            Token::Number(n) => assert!((*n - 3.14_f64).abs() < f64::EPSILON),
+            other => panic!("expected Number, got {other:?}"),
+        }
+        assert_eq!(tokens[1], Token::Number(1e10));
+        assert_eq!(tokens[2], Token::Number(2.5e-3));
     }
 
     #[test]
