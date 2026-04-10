@@ -8158,10 +8158,7 @@ fn call_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<
             Ok(create_empty_array(runtime))
         }
         id if id == BuiltinFn::Function as usize => {
-            // Function constructor: return a no-op function value.
-            // Full dynamic compilation is not supported; this prevents
-            // "Function is not defined" errors in test262.
-            Ok(JsValue::UNDEFINED)
+            new_function_constructor(runtime, args)
         }
         id if id == BuiltinFn::AggregateError as usize => Ok(create_aggregate_error(runtime, args)),
         id if is_error_builtin(id) => {
@@ -8299,6 +8296,61 @@ fn call_eval(
     };
 
     run_vm_loop(&mut eval_state, ctx, runtime)
+}
+
+/// Implement `new Function(p1, p2, ..., body)` and `Function(p1, p2, ..., body)`.
+///
+/// Constructs a function by concatenating parameters and body into a source
+/// string, parsing it, and returning a closure value.
+fn new_function_constructor(
+    _runtime: &mut JsRuntime,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    // Build the source: "function anonymous(params) { body }"
+    let (params_str, body_str) = if args.is_empty() {
+        (String::new(), String::new())
+    } else if args.len() == 1 {
+        (String::new(), to_string(args[0]))
+    } else {
+        let param_parts: Vec<String> = args[..args.len() - 1]
+            .iter()
+            .map(|a| to_string(*a))
+            .collect();
+        let params = param_parts.join(",");
+        let body = to_string(args[args.len() - 1]);
+        (params, body)
+    };
+
+    let source = format!("function anonymous({params_str}) {{ {body_str} }}");
+    let mut parser =
+        Parser::new(source.as_bytes()).map_err(|e| JsError::Syntax(format!("{e}")))?;
+    let script = parser
+        .parse_script()
+        .map_err(|e| JsError::Syntax(format!("{e}")))?;
+
+    // The script should contain exactly one function declaration. Extract it.
+    if script.functions.is_empty() {
+        return Err(JsError::Syntax(
+            "Function constructor: failed to parse body".into(),
+        ));
+    }
+
+    // Leak the ParsedFunction onto the heap so the closure pointer stays valid.
+    // We verified functions is non-empty above.
+    let func = Box::new(script.functions.into_iter().next().ok_or_else(|| {
+        JsError::Syntax("Function constructor: failed to extract function".into())
+    })?);
+    let func_ptr = Box::into_raw(func);
+    let ptr_val = func_ptr as usize;
+
+    // Create a FunctionBytecode-tagged value with a real pointer.
+    let closure_val = JsValue::new_ptr(JsTag::FunctionBytecode, func_ptr as *mut u8);
+
+    // Ensure the pointer is in the "real pointer" range so exec_call
+    // dispatches through call_reified_closure.
+    debug_assert!(ptr_val >= CLOSURE_PTR_THRESHOLD);
+
+    Ok(closure_val)
 }
 
 /// Dispatch a built-in constructor call (via `new` operator).
