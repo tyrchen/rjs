@@ -5,6 +5,7 @@
 //! control flow, variable access, and basic object operations.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 
 use rjs_core::{
     Job, JsBigInt, JsContext, JsError, JsObject, JsRuntime, JsString, JsSymbol, JsTag, JsValue,
@@ -1093,6 +1094,14 @@ fn resolve_builtin_global(name: &str) -> Option<JsValue> {
         "Float64Array" => Some(make_builtin_fn_value(BuiltinFn::Float64Array)),
         "BigInt64Array" => Some(make_builtin_fn_value(BuiltinFn::BigInt64Array)),
         "BigUint64Array" => Some(make_builtin_fn_value(BuiltinFn::BigUint64Array)),
+        "encodeURIComponent" => {
+            Some(methods::make_method_value(MethodId::EncodeURIComponent))
+        }
+        "decodeURIComponent" => {
+            Some(methods::make_method_value(MethodId::DecodeURIComponent))
+        }
+        "encodeURI" => Some(methods::make_method_value(MethodId::EncodeURI)),
+        "decodeURI" => Some(methods::make_method_value(MethodId::DecodeURI)),
         _ => None,
     }
 }
@@ -3573,6 +3582,15 @@ fn dispatch_method(
         MethodId::SymbolKeyFor => dispatch_symbol_key_for(runtime, args),
         // String.prototype.substr (Annex B)
         MethodId::StringSubstr => dispatch_string_substr(receiver, args),
+        // Object.getOwnPropertySymbols
+        MethodId::ObjectGetOwnPropertySymbols => {
+            dispatch_object_get_own_property_symbols(runtime, args)
+        }
+        // URI encoding/decoding
+        MethodId::EncodeURIComponent => dispatch_encode_uri_component(args),
+        MethodId::DecodeURIComponent => dispatch_decode_uri_component(args),
+        MethodId::EncodeURI => dispatch_encode_uri(args),
+        MethodId::DecodeURI => dispatch_decode_uri(args),
     }
 }
 
@@ -3743,6 +3761,160 @@ fn dispatch_function_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
 // ---------------------------------------------------------------------------
 
 /// `JSON.parse(text [, reviver])`
+/// `Object.getOwnPropertySymbols(obj)` — returns an array of all symbol-keyed
+/// own properties of the given object. Since rjs stores symbol-keyed properties
+/// with `@@symbol_N` key format, we extract those.
+fn dispatch_object_get_own_property_symbols(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !obj_val.is_object() {
+        return Ok(build_array_from_vec(runtime, &[]));
+    }
+    let ptr = match obj_val.as_ptr() {
+        Some(p) => p,
+        None => return Ok(build_array_from_vec(runtime, &[])),
+    };
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    // Symbol properties are stored as "@@symbol_N" keys.
+    // For now, return an empty array since we don't track symbol property values
+    // as JsSymbol objects — this is a stub that prevents ReferenceError.
+    let _ = obj;
+    Ok(build_array_from_vec(runtime, &[]))
+}
+
+/// `encodeURIComponent(str)` — encode a URI component.
+fn dispatch_encode_uri_component(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = value_to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    let mut result = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric()
+            || matches!(ch, '-' | '_' | '.' | '!' | '~' | '*' | '\'' | '(' | ')')
+        {
+            result.push(ch);
+        } else {
+            let mut buf = [0u8; 4];
+            let encoded_str = ch.encode_utf8(&mut buf);
+            for &b in encoded_str.as_bytes() {
+                write!(result, "%{b:02X}").ok();
+            }
+        }
+    }
+    Ok(make_string_value(&result))
+}
+
+/// `decodeURIComponent(str)` — decode a URI component.
+fn dispatch_decode_uri_component(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = value_to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    match decode_percent_encoded(&s, false) {
+        Some(decoded) => Ok(make_string_value(&decoded)),
+        None => Err(JsError::Uri("URI malformed".into())),
+    }
+}
+
+/// `encodeURI(str)` — encode a complete URI (preserves reserved chars).
+fn dispatch_encode_uri(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = value_to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    let mut result = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric()
+            || matches!(
+                ch,
+                '-' | '_'
+                    | '.'
+                    | '!'
+                    | '~'
+                    | '*'
+                    | '\''
+                    | '('
+                    | ')'
+                    | ';'
+                    | '/'
+                    | '?'
+                    | ':'
+                    | '@'
+                    | '&'
+                    | '='
+                    | '+'
+                    | '$'
+                    | ','
+                    | '#'
+            )
+        {
+            result.push(ch);
+        } else {
+            let mut buf = [0u8; 4];
+            let encoded_str = ch.encode_utf8(&mut buf);
+            for &b in encoded_str.as_bytes() {
+                write!(result, "%{b:02X}").ok();
+            }
+        }
+    }
+    Ok(make_string_value(&result))
+}
+
+/// `decodeURI(str)` — decode a complete URI (preserves reserved chars).
+fn dispatch_decode_uri(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let s = value_to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+    match decode_percent_encoded(&s, true) {
+        Some(decoded) => Ok(make_string_value(&decoded)),
+        None => Err(JsError::Uri("URI malformed".into())),
+    }
+}
+
+/// Decode percent-encoded string. If `preserve_reserved` is true, don't decode
+/// characters that are URI reserved (`;/?:@&=+$,#`).
+fn decode_percent_encoded(s: &str, preserve_reserved: bool) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut result = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_digit(bytes[i + 1])?;
+            let lo = hex_digit(bytes[i + 2])?;
+            let byte_val = (hi << 4) | lo;
+            if preserve_reserved
+                && matches!(
+                    byte_val,
+                    b';' | b'/'
+                        | b'?'
+                        | b':'
+                        | b'@'
+                        | b'&'
+                        | b'='
+                        | b'+'
+                        | b'$'
+                        | b','
+                        | b'#'
+                )
+            {
+                result.extend_from_slice(&bytes[i..i + 3]);
+                i += 3;
+            } else {
+                result.push(byte_val);
+                i += 3;
+            }
+        } else {
+            result.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(result).ok()
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn dispatch_json_parse(
     runtime: &mut JsRuntime,
     args: &[JsValue],

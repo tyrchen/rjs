@@ -311,6 +311,13 @@ pub enum MethodId {
     SymbolKeyFor = 761,
     // String.prototype.substr (Annex B legacy)
     StringSubstr = 762,
+    // Object.getOwnPropertySymbols
+    ObjectGetOwnPropertySymbols = 763,
+    // encodeURIComponent / decodeURIComponent / encodeURI / decodeURI
+    EncodeURIComponent = 770,
+    DecodeURIComponent = 771,
+    EncodeURI = 772,
+    DecodeURI = 773,
 }
 
 /// Create a `JsValue` representing a bound built-in method.
@@ -594,6 +601,11 @@ fn method_id_from_u16(id: u16) -> Option<MethodId> {
         760 => Some(MethodId::SymbolFor),
         761 => Some(MethodId::SymbolKeyFor),
         762 => Some(MethodId::StringSubstr),
+        763 => Some(MethodId::ObjectGetOwnPropertySymbols),
+        770 => Some(MethodId::EncodeURIComponent),
+        771 => Some(MethodId::DecodeURIComponent),
+        772 => Some(MethodId::EncodeURI),
+        773 => Some(MethodId::DecodeURI),
         _ => None,
     }
 }
@@ -886,6 +898,9 @@ pub fn resolve_object_static(name: &str) -> Option<JsValue> {
             Some(make_method_value(MethodId::ObjectGetOwnPropertyDescriptors))
         }
         "getOwnPropertyNames" => Some(make_method_value(MethodId::ObjectGetOwnPropertyNames)),
+        "getOwnPropertySymbols" => {
+            Some(make_method_value(MethodId::ObjectGetOwnPropertySymbols))
+        }
         "getPrototypeOf" => Some(make_method_value(MethodId::ObjectGetPrototypeOf)),
         "setPrototypeOf" => Some(make_method_value(MethodId::ObjectSetPrototypeOf)),
         "assign" => Some(make_method_value(MethodId::ObjectAssign)),

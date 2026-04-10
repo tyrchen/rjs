@@ -24,6 +24,10 @@ pub enum JsError {
     #[error("SyntaxError: {0}")]
     Syntax(String),
 
+    /// URI error (e.g., malformed URI in `decodeURIComponent`).
+    #[error("URIError: {0}")]
+    Uri(String),
+
     /// Internal error for unrecoverable engine bugs.
     #[error("InternalError: {0}")]
     Internal(String),
