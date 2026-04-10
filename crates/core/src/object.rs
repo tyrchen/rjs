@@ -587,6 +587,9 @@ pub struct JsObject {
     /// in this map default to `PropertyFlags::DEFAULT_DATA` (configurable,
     /// enumerable, writable).
     simple_prop_flags: HashMap<String, PropertyFlags>,
+    /// Accessor (getter/setter) property map. Entries store `(getter, setter)`
+    /// pairs where either may be `JsValue::UNDEFINED` if not defined.
+    accessors: HashMap<String, (JsValue, JsValue)>,
     /// Prototype chain link. Points to the prototype object, if any.
     /// Uses a raw pointer because the GC manages object lifetimes.
     proto: Option<*mut JsObject>,
@@ -610,6 +613,7 @@ impl JsObject {
             data: ObjectData::None,
             simple_props: HashMap::new(),
             simple_prop_flags: HashMap::new(),
+            accessors: HashMap::new(),
             proto: None,
             buffer_bytes: None,
         }
@@ -627,6 +631,7 @@ impl JsObject {
             data,
             simple_props: HashMap::new(),
             simple_prop_flags: HashMap::new(),
+            accessors: HashMap::new(),
             proto: None,
             buffer_bytes: None,
         }
@@ -815,13 +820,52 @@ impl JsObject {
     /// Check if a property exists by string name (walks prototype chain).
     #[inline]
     pub fn has_property_by_name(&self, name: &str) -> bool {
-        self.get_property_by_name(name).is_some()
+        self.get_property_by_name(name).is_some() || self.get_accessor(name).is_some()
     }
 
     /// Check if an own property exists by string name (does not walk prototype chain).
     #[inline]
     pub fn has_own_property_by_name(&self, name: &str) -> bool {
-        self.simple_props.contains_key(name)
+        self.simple_props.contains_key(name) || self.accessors.contains_key(name)
+    }
+
+    /// Look up an accessor property (getter/setter pair) by name, walking
+    /// the prototype chain. Returns `Some((getter, setter))` if found.
+    pub fn get_accessor(&self, name: &str) -> Option<(JsValue, JsValue)> {
+        if let Some(&(g, s)) = self.accessors.get(name) {
+            return Some((g, s));
+        }
+        let mut proto = self.proto;
+        while let Some(p) = proto {
+            let proto_obj = unsafe { &*p };
+            if let Some(&(g, s)) = proto_obj.accessors.get(name) {
+                return Some((g, s));
+            }
+            proto = proto_obj.proto;
+        }
+        None
+    }
+
+    /// Define a getter for the given property name.
+    pub fn define_getter(&mut self, name: String, getter: JsValue) {
+        // Remove any data property with the same name (accessor replaces data)
+        self.simple_props.remove(&name);
+        let entry = self
+            .accessors
+            .entry(name)
+            .or_insert((JsValue::UNDEFINED, JsValue::UNDEFINED));
+        entry.0 = getter;
+    }
+
+    /// Define a setter for the given property name.
+    pub fn define_setter(&mut self, name: String, setter: JsValue) {
+        // Remove any data property with the same name (accessor replaces data)
+        self.simple_props.remove(&name);
+        let entry = self
+            .accessors
+            .entry(name)
+            .or_insert((JsValue::UNDEFINED, JsValue::UNDEFINED));
+        entry.1 = setter;
     }
 
     /// Get a reference to the simple properties map.
@@ -869,11 +913,14 @@ impl JsObject {
     /// was configurable (i.e. the deletion succeeded).
     pub fn delete_property_by_name(&mut self, name: &str) -> bool {
         let flags = self.get_property_flags(name);
-        if !flags.contains(PropertyFlags::CONFIGURABLE) && self.simple_props.contains_key(name) {
+        if !flags.contains(PropertyFlags::CONFIGURABLE)
+            && (self.simple_props.contains_key(name) || self.accessors.contains_key(name))
+        {
             return false;
         }
         self.simple_props.remove(name);
         self.simple_prop_flags.remove(name);
+        self.accessors.remove(name);
         true
     }
 
@@ -938,19 +985,38 @@ impl JsObject {
 
     /// Return all own string-keyed property names (including non-enumerable).
     pub fn own_property_names(&self) -> Vec<String> {
-        self.simple_props.keys().cloned().collect()
+        let mut names: Vec<String> = self.simple_props.keys().cloned().collect();
+        for k in self.accessors.keys() {
+            if !names.contains(k) {
+                names.push(k.clone());
+            }
+        }
+        names
     }
 
     /// Return own enumerable string-keyed property names.
     pub fn own_enumerable_keys(&self) -> Vec<String> {
-        self.simple_props
+        let mut keys: Vec<String> = self
+            .simple_props
             .keys()
             .filter(|k| {
                 let flags = self.get_property_flags(k);
                 flags.contains(PropertyFlags::ENUMERABLE)
             })
             .cloned()
-            .collect()
+            .collect();
+        // Accessor properties are enumerable by default
+        for k in self.accessors.keys() {
+            if !keys.contains(k) {
+                let flags = self.get_property_flags(k);
+                if flags.contains(PropertyFlags::ENUMERABLE)
+                    || !self.simple_prop_flags.contains_key(k)
+                {
+                    keys.push(k.clone());
+                }
+            }
+        }
+        keys
     }
 }
 
@@ -998,6 +1064,12 @@ impl GcThing for JsObject {
         // Trace simple_props values that hold object pointers.
         for val in self.simple_props.values() {
             trace_value(val, visitor);
+        }
+
+        // Trace accessor property values (getter/setter closures).
+        for (getter, setter) in self.accessors.values() {
+            trace_value(getter, visitor);
+            trace_value(setter, visitor);
         }
 
         // Trace prototype.

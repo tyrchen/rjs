@@ -349,6 +349,13 @@ pub enum Op {
     /// Stack: ... obj src -> ... obj
     ObjectSpread = 133,
 
+    /// Define a getter on an object. Stack: ... obj key closure -> ... obj
+    DefineGetter = 134,
+    /// Define a setter on an object. Stack: ... obj key closure -> ... obj
+    DefineSetter = 135,
+    /// Delete a property from an object. Stack: ... obj key -> ... bool
+    DeleteProp = 136,
+
     /// Jump if top of stack is null or undefined (pops). `JumpIfNullish <i32 offset>`.
     /// Used by optional chaining `?.` to short-circuit to `undefined`.
     JumpIfNullish = 63,
@@ -4565,9 +4572,31 @@ impl<'src> Parser<'src> {
             }
             Token::Delete => {
                 self.advance()?;
+                let bc_start = self.bytecode.len();
                 self.parse_unary_expr()?;
                 self.check_no_exponentiation()?;
-                self.emit_op(Op::Delete);
+                // Analyze what was parsed to emit the correct delete form.
+                let lhs = self.extract_lhs_target(bc_start);
+                match lhs {
+                    LhsTarget::Property { obj_end, atom_idx } => {
+                        // delete obj.prop → truncate GetProp, push key string, emit DeleteProp
+                        self.bytecode.truncate(obj_end);
+                        let idx = self.add_string_constant(&self.get_constant_string(atom_idx));
+                        self.emit_op(Op::LoadConst);
+                        self.emit_u32(idx);
+                        self.emit_op(Op::DeleteProp);
+                    }
+                    LhsTarget::Element { elem_start } => {
+                        // delete obj[key] → truncate GetElem, emit DeleteProp
+                        self.bytecode.truncate(elem_start);
+                        self.emit_op(Op::DeleteProp);
+                    }
+                    _ => {
+                        // delete <other> → evaluate and discard, push true
+                        self.emit_op(Op::Pop);
+                        self.emit_op(Op::LoadTrue);
+                    }
+                }
                 Ok(())
             }
             Token::Await => {
@@ -5395,13 +5424,40 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_property_definition(&mut self) -> Result<(), ParseError> {
-        // Handle computed property names
+        // Handle generator method shorthand: *name() { ... }
+        if self.eat(&Token::Star)? {
+            let name = self.parse_property_name_string()?;
+            let idx = self.add_string_constant(&name);
+            self.emit_op(Op::LoadConst);
+            self.emit_u32(idx);
+            let func = self.parse_function_body(&name, true)?;
+            let func_idx = self.functions.len();
+            self.functions.push(func);
+            self.emit_op(Op::MakeClosure);
+            #[allow(clippy::cast_possible_truncation)]
+            self.emit_u32(func_idx as u32);
+            self.emit_op(Op::DefineProperty);
+            return Ok(());
+        }
+
+        // Handle computed property names: [expr]: value, [expr]() {}, [expr]
         if self.eat(&Token::LBracket)? {
             self.parse_assignment_expr()?;
             self.expect(&Token::RBracket)?;
-            self.expect(&Token::Colon)?;
-            self.parse_assignment_expr()?;
-            self.emit_op(Op::DefineProperty);
+            if self.check(&Token::LParen) {
+                // Computed method shorthand: [expr]() { ... }
+                let func = self.parse_function_body("<computed>", false)?;
+                let func_idx = self.functions.len();
+                self.functions.push(func);
+                self.emit_op(Op::MakeClosure);
+                #[allow(clippy::cast_possible_truncation)]
+                self.emit_u32(func_idx as u32);
+                self.emit_op(Op::DefineProperty);
+            } else {
+                self.expect(&Token::Colon)?;
+                self.parse_assignment_expr()?;
+                self.emit_op(Op::DefineProperty);
+            }
             return Ok(());
         }
 
@@ -5454,6 +5510,14 @@ impl<'src> Parser<'src> {
             return self.parse_getter_setter_method(&key);
         }
 
+        // Check for async method: `async name() { ... }`
+        if key == "async" && self.is_property_name_start() && !self.had_newline {
+            return self.parse_async_method_shorthand();
+        }
+
+        // Check for generator method: `*name() { ... }`
+        // (handled later if we get a `*` token)
+
         // Check for method shorthand: `name() { ... }`
         if self.check(&Token::LParen) {
             return self.parse_method_shorthand(&key);
@@ -5496,12 +5560,25 @@ impl<'src> Parser<'src> {
     /// The `get`/`set` keyword has already been consumed. We parse the property name,
     /// parameter list, and body using `parse_function_body`.
     fn parse_getter_setter_method(&mut self, accessor: &str) -> Result<(), ParseError> {
-        let prop_name = self.parse_property_name_string()?;
-        let idx = self.add_string_constant(&prop_name);
-        self.emit_op(Op::LoadConst);
-        self.emit_u32(idx);
+        // Handle computed property name: get [expr]() { ... }
+        let is_computed = self.check(&Token::LBracket);
+        if is_computed {
+            self.advance()?; // skip [
+            self.parse_assignment_expr()?;
+            self.expect(&Token::RBracket)?;
+        } else {
+            let prop_name = self.parse_property_name_string()?;
+            let idx = self.add_string_constant(&prop_name);
+            self.emit_op(Op::LoadConst);
+            self.emit_u32(idx);
+        }
 
-        let func_name = format!("{accessor} {prop_name}");
+        let func_name = if is_computed {
+            format!("{accessor} <computed>")
+        } else {
+            // Recover the property name from the constant we just emitted
+            accessor.to_string()
+        };
         let func = self.parse_function_body(&func_name, false)?;
         let func_idx = self.functions.len();
         self.functions.push(func);
@@ -5509,7 +5586,11 @@ impl<'src> Parser<'src> {
         #[allow(clippy::cast_possible_truncation)]
         self.emit_u32(func_idx as u32);
 
-        self.emit_op(Op::DefineProperty);
+        if accessor == "get" {
+            self.emit_op(Op::DefineGetter);
+        } else {
+            self.emit_op(Op::DefineSetter);
+        }
         Ok(())
     }
 
@@ -5520,6 +5601,27 @@ impl<'src> Parser<'src> {
         self.emit_u32(idx);
 
         let func = self.parse_function_body(name, false)?;
+        let func_idx = self.functions.len();
+        self.functions.push(func);
+        self.emit_op(Op::MakeClosure);
+        #[allow(clippy::cast_possible_truncation)]
+        self.emit_u32(func_idx as u32);
+
+        self.emit_op(Op::DefineProperty);
+        Ok(())
+    }
+
+    /// Parse an async method shorthand `async name() { ... }` in an object literal.
+    /// The `async` keyword has already been consumed.
+    fn parse_async_method_shorthand(&mut self) -> Result<(), ParseError> {
+        let name = self.parse_property_name_string()?;
+        let idx = self.add_string_constant(&name);
+        self.emit_op(Op::LoadConst);
+        self.emit_u32(idx);
+
+        // Parse as a regular function body (async semantics are not fully
+        // implemented yet, but the function structure is correct).
+        let func = self.parse_function_body(&name, false)?;
         let func_idx = self.functions.len();
         self.functions.push(func);
         self.emit_op(Op::MakeClosure);

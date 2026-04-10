@@ -471,10 +471,10 @@ fn dispatch_op(
         Some(Op::SetLocal) => exec_set_local(state)?,
         Some(Op::GetGlobal) => exec_get_global(state, ctx, runtime)?,
         Some(Op::SetGlobal) => exec_set_global(state, ctx, runtime)?,
-        Some(Op::GetProp) => exec_get_prop(state)?,
-        Some(Op::SetProp) => exec_set_prop(state)?,
-        Some(Op::GetElem) => exec_get_elem(state)?,
-        Some(Op::SetElem) => exec_set_elem(state)?,
+        Some(Op::GetProp) => exec_get_prop(state, ctx, runtime)?,
+        Some(Op::SetProp) => exec_set_prop(state, ctx, runtime)?,
+        Some(Op::GetElem) => exec_get_elem(state, ctx, runtime)?,
+        Some(Op::SetElem) => exec_set_elem(state, ctx, runtime)?,
         Some(Op::Add) => exec_add(state, ctx, runtime)?,
         Some(Op::Sub) => exec_sub(state, ctx, runtime)?,
         Some(Op::Mul) => exec_mul(state, ctx, runtime)?,
@@ -598,6 +598,9 @@ fn dispatch_op(
         Some(Op::ClassFieldInit) => exec_class_field_init(state, ctx, runtime)?,
         Some(Op::TemplateObject) => exec_template_object(state, runtime)?,
         Some(Op::ObjectSpread) => exec_object_spread(state)?,
+        Some(Op::DefineGetter) => exec_define_getter(state)?,
+        Some(Op::DefineSetter) => exec_define_setter(state)?,
+        Some(Op::DeleteProp) => exec_delete_prop(state)?,
         None => {
             return Err(JsError::Internal(format!(
                 "unknown opcode: {op_byte} at pc {}",
@@ -708,6 +711,9 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         131 => Some(Op::ClassFieldInit),
         132 => Some(Op::TemplateObject),
         133 => Some(Op::ObjectSpread),
+        134 => Some(Op::DefineGetter),
+        135 => Some(Op::DefineSetter),
+        136 => Some(Op::DeleteProp),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -1311,7 +1317,11 @@ fn exec_set_global(
     Ok(())
 }
 
-fn exec_get_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_get_prop(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let atom_idx = read_u32(state)?;
     let obj_val = stack_pop(&mut state.stack)?;
     let name = get_constant_string_name(state, atom_idx);
@@ -1324,8 +1334,16 @@ fn exec_get_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
-        // Check own + prototype chain properties
-        if let Some(val) = obj.get_property_by_name(&name) {
+        // Check for accessor property (getter)
+        if let Some((getter, _setter)) = obj.get_accessor(&name) {
+            if !getter.is_undefined() {
+                let result = invoke_callable(getter, obj_val, &[], state, ctx, runtime)?;
+                state.stack.push(result);
+            } else {
+                state.stack.push(JsValue::UNDEFINED);
+            }
+        } else if let Some(val) = obj.get_property_by_name(&name) {
+            // Check own + prototype chain properties
             state.stack.push(val);
         } else if let Some(method_val) = resolve_object_method(obj, &name) {
             // Built-in method for this object type
@@ -1452,7 +1470,11 @@ fn resolve_function_property(name: &str, func_idx: usize, state: &VmState<'_>) -
     }
 }
 
-fn exec_set_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_set_prop(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let atom_idx = read_u32(state)?;
     let val = stack_pop(&mut state.stack)?;
     let obj_val = stack_pop(&mut state.stack)?;
@@ -1462,6 +1484,18 @@ fn exec_set_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
         let obj_ptr = obj_val
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
+        let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+        // Check for accessor property (setter)
+        if let Some((_getter, setter)) = obj.get_accessor(&name) {
+            if !setter.is_undefined() {
+                invoke_callable(setter, obj_val, &[val], state, ctx, runtime)?;
+                state.stack.push(val);
+                return Ok(());
+            }
+            // No setter defined - silently fail
+            state.stack.push(val);
+            return Ok(());
+        }
         let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
         // Check writability: if the property exists and is non-writable, skip
         if obj.has_own_property_by_name(&name) {
@@ -1517,7 +1551,11 @@ fn reify_func_value(val: JsValue, state: &VmState<'_>) -> JsValue {
     val
 }
 
-fn exec_get_elem(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_get_elem(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let key = stack_pop(&mut state.stack)?;
     let obj_val = stack_pop(&mut state.stack)?;
 
@@ -1547,7 +1585,15 @@ fn exec_get_elem(state: &mut VmState<'_>) -> Result<(), JsError> {
             }
         }
         let name = js_value_to_property_key(key);
-        if let Some(val) = obj.get_property_by_name(&name) {
+        // Check for accessor property (getter)
+        if let Some((getter, _setter)) = obj.get_accessor(&name) {
+            if !getter.is_undefined() {
+                let result = invoke_callable(getter, obj_val, &[], state, ctx, runtime)?;
+                state.stack.push(result);
+            } else {
+                state.stack.push(JsValue::UNDEFINED);
+            }
+        } else if let Some(val) = obj.get_property_by_name(&name) {
             state.stack.push(val);
         } else {
             state.stack.push(JsValue::UNDEFINED);
@@ -1558,7 +1604,11 @@ fn exec_get_elem(state: &mut VmState<'_>) -> Result<(), JsError> {
     Ok(())
 }
 
-fn exec_set_elem(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_set_elem(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let val = stack_pop(&mut state.stack)?;
     let key = stack_pop(&mut state.stack)?;
     let obj_val = stack_pop(&mut state.stack)?;
@@ -1567,6 +1617,16 @@ fn exec_set_elem(state: &mut VmState<'_>) -> Result<(), JsError> {
         let obj_ptr = obj_val
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
+        let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+        // Check for accessor property (setter) first
+        let key_name = js_value_to_property_key(key);
+        if let Some((_getter, setter)) = obj.get_accessor(&key_name) {
+            if !setter.is_undefined() {
+                invoke_callable(setter, obj_val, &[val], state, ctx, runtime)?;
+            }
+            state.stack.push(val);
+            return Ok(());
+        }
         let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
         if obj.has_own_property_by_name("$$is_typed_array") {
             let idx_opt = if let Some(i) = key.as_int() {
@@ -1587,11 +1647,10 @@ fn exec_set_elem(state: &mut VmState<'_>) -> Result<(), JsError> {
                 return Ok(());
             }
         }
-        let name = js_value_to_property_key(key);
-        obj.set_property_by_name(name.clone(), val);
+        obj.set_property_by_name(key_name.clone(), val);
         // If this is an array and the key is a numeric index, update length.
         if obj.class_id() == rjs_core::CLASS_ARRAY
-            && let Ok(idx) = name.parse::<i32>()
+            && let Ok(idx) = key_name.parse::<i32>()
         {
             let new_len = idx + 1;
             let cur_len = obj
@@ -6355,10 +6414,13 @@ fn apply_property_descriptor(
             .get_own_property_by_name("set")
             .unwrap_or(JsValue::UNDEFINED);
 
-        // Store getter/setter as a special property
-        // We store them as $$get_<prop> and $$set_<prop>
-        obj.set_property_by_name(format!("$$get_{prop_name}"), getter);
-        obj.set_property_by_name(format!("$$set_{prop_name}"), setter);
+        // Use proper accessor property storage
+        if has_get {
+            obj.define_getter(prop_name.to_owned(), getter);
+        }
+        if has_set {
+            obj.define_setter(prop_name.to_owned(), setter);
+        }
 
         // Build flags for accessor
         let mut flags = PropertyFlags::GETSET;
@@ -6375,11 +6437,6 @@ fn apply_property_descriptor(
             flags |= PropertyFlags::ENUMERABLE;
         }
         obj.set_property_flags(prop_name.to_owned(), flags);
-
-        // If no value set yet, leave it undefined
-        if !obj.has_own_property_by_name(prop_name) {
-            obj.set_property_by_name(prop_name.to_owned(), JsValue::UNDEFINED);
-        }
     } else {
         // Data descriptor
         let value = desc.get_own_property_by_name("value");
@@ -6514,8 +6571,12 @@ fn build_property_descriptor(runtime: &mut JsRuntime, obj: &JsObject, prop_name:
     let shape = rjs_core::Shape::new(None);
     let mut desc = JsObject::new(shape, rjs_core::CLASS_OBJECT);
 
-    if flags.contains(PropertyFlags::GETSET) {
-        // Accessor descriptor
+    // Check for accessor properties in the accessor storage
+    if let Some((getter, setter)) = obj.get_accessor(prop_name) {
+        desc.set_property_by_name("get".to_owned(), getter);
+        desc.set_property_by_name("set".to_owned(), setter);
+    } else if flags.contains(PropertyFlags::GETSET) {
+        // Legacy: accessor descriptor stored with $$get_/$$set_ prefix
         let getter = obj
             .get_own_property_by_name(&format!("$$get_{prop_name}"))
             .unwrap_or(JsValue::UNDEFINED);
@@ -9746,6 +9807,64 @@ fn exec_define_property(state: &mut VmState<'_>) -> Result<(), JsError> {
     Ok(())
 }
 
+/// Define a getter on an object.
+/// Stack: ... obj key closure -> ... obj
+fn exec_define_getter(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let closure = stack_pop(&mut state.stack)?;
+    let key = stack_pop(&mut state.stack)?;
+    let obj_val = stack_peek(&state.stack)?;
+
+    if obj_val.is_object() {
+        let name = js_value_to_property_key(key);
+        let obj_ptr = obj_val
+            .as_ptr()
+            .ok_or_else(|| JsError::Type("not an object".into()))?;
+        let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+        let closure = reify_func_value(closure, state);
+        obj.define_getter(name, closure);
+    }
+    Ok(())
+}
+
+/// Define a setter on an object.
+/// Stack: ... obj key closure -> ... obj
+fn exec_define_setter(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let closure = stack_pop(&mut state.stack)?;
+    let key = stack_pop(&mut state.stack)?;
+    let obj_val = stack_peek(&state.stack)?;
+
+    if obj_val.is_object() {
+        let name = js_value_to_property_key(key);
+        let obj_ptr = obj_val
+            .as_ptr()
+            .ok_or_else(|| JsError::Type("not an object".into()))?;
+        let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+        let closure = reify_func_value(closure, state);
+        obj.define_setter(name, closure);
+    }
+    Ok(())
+}
+
+/// Delete a property from an object.
+/// Stack: ... obj key -> ... bool
+fn exec_delete_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let key = stack_pop(&mut state.stack)?;
+    let obj_val = stack_pop(&mut state.stack)?;
+
+    if obj_val.is_object() {
+        let name = js_value_to_property_key(key);
+        let obj_ptr = obj_val
+            .as_ptr()
+            .ok_or_else(|| JsError::Type("not an object".into()))?;
+        let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+        let result = obj.delete_property_by_name(&name);
+        state.stack.push(JsValue::new_bool(result));
+    } else {
+        state.stack.push(JsValue::TRUE);
+    }
+    Ok(())
+}
+
 /// Object spread: copy all own enumerable properties from source to target.
 /// Stack: ... obj src -> ... obj
 fn exec_object_spread(state: &mut VmState<'_>) -> Result<(), JsError> {
@@ -11548,6 +11667,7 @@ fn exec_define_class_method(state: &mut VmState<'_>) -> Result<(), JsError> {
     let obj_val = stack_peek(&state.stack)?;
 
     let name = js_value_to_property_key(key_val);
+    let closure_val = reify_func_value(closure_val, state);
 
     if let Some(ptr) = obj_val.as_ptr() {
         let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
@@ -11557,14 +11677,12 @@ fn exec_define_class_method(state: &mut VmState<'_>) -> Result<(), JsError> {
                 obj.set_property_by_name(name, closure_val);
             }
             1 | 4 => {
-                // Getter: store with a special naming convention
-                // For now, just store as a regular property
-                obj.set_property_by_name(name, closure_val);
+                // Getter: define as accessor property
+                obj.define_getter(name, closure_val);
             }
             2 | 5 => {
-                // Setter: store with naming convention
-                let setter_key = format!("$$setter_{name}");
-                obj.set_property_by_name(setter_key, closure_val);
+                // Setter: define as accessor property
+                obj.define_setter(name, closure_val);
             }
             _ => {}
         }
