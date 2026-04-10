@@ -11,6 +11,7 @@ use rjs_core::{
     ObjectData, PromiseReaction, PromiseState, PromiseStateKind, PropertyFlags,
 };
 use rjs_parser::{Op, ParsedFunction, Parser};
+use rjs_regexp::{CompiledRegExp, RegExpFlags};
 
 use crate::{
     frame::{CallFrame, CatchHandler, FrameKind, HandlerKind},
@@ -99,6 +100,8 @@ enum BuiltinFn {
     Float64Array = 50,
     BigInt64Array = 51,
     BigUint64Array = 52,
+    // RegExp constructor
+    RegExp = 55,
 }
 
 /// TypedArray element kinds. The numeric value is encoded as a property on the
@@ -1080,6 +1083,7 @@ fn resolve_builtin_global(name: &str) -> Option<JsValue> {
         "Map" => Some(make_builtin_fn_value(BuiltinFn::Map)),
         "Set" => Some(make_builtin_fn_value(BuiltinFn::Set)),
         "Promise" => Some(make_builtin_fn_value(BuiltinFn::Promise)),
+        "RegExp" => Some(make_builtin_fn_value(BuiltinFn::RegExp)),
         "ArrayBuffer" => Some(make_builtin_fn_value(BuiltinFn::ArrayBuffer)),
         "DataView" => Some(make_builtin_fn_value(BuiltinFn::DataView)),
         "Int8Array" => Some(make_builtin_fn_value(BuiltinFn::Int8Array)),
@@ -3637,6 +3641,9 @@ fn dispatch_method(
         MethodId::BigIntAsIntN => dispatch_bigint_as_int_n(args),
         // ArrayBuffer static methods
         MethodId::ArrayBufferIsView => dispatch_array_buffer_is_view(args),
+        MethodId::RegExpTest => dispatch_regexp_test(receiver, args, runtime),
+        MethodId::RegExpExec => dispatch_regexp_exec(receiver, args, runtime),
+        MethodId::RegExpToString => dispatch_regexp_to_string(receiver),
     }
 }
 
@@ -3984,6 +3991,125 @@ fn dispatch_array_buffer_is_view(args: &[JsValue]) -> Result<JsValue, JsError> {
         }
     }
     Ok(JsValue::FALSE)
+}
+
+/// `RegExp.prototype.test(string)` — returns true if the regexp matches.
+fn dispatch_regexp_test(
+    receiver: JsValue,
+    args: &[JsValue],
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let result = dispatch_regexp_exec(receiver, args, runtime)?;
+    Ok(JsValue::new_bool(!result.is_null()))
+}
+
+/// `RegExp.prototype.exec(string)` — returns match array or null.
+fn dispatch_regexp_exec(
+    receiver: JsValue,
+    args: &[JsValue],
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let obj_ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("RegExp.prototype.exec requires a RegExp receiver".into()))?;
+    let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+
+    let compiled = get_compiled_regexp(obj)
+        .ok_or_else(|| JsError::Type("not a RegExp object".into()))?;
+
+    let input = args
+        .first()
+        .copied()
+        .map(to_string)
+        .unwrap_or_default();
+
+    // Get lastIndex for global/sticky regexps.
+    let last_index = obj
+        .get_property_by_name("lastIndex")
+        .and_then(|v| v.as_int())
+        .unwrap_or(0);
+
+    let is_global = compiled.flags.global;
+    let is_sticky = compiled.flags.sticky;
+
+    let start = if is_global || is_sticky {
+        last_index.max(0) as usize
+    } else {
+        0
+    };
+
+    let result = rjs_regexp::exec(compiled, &input, start);
+
+    if !result.matched {
+        if is_global || is_sticky {
+            // Reset lastIndex to 0 on failure.
+            let obj_mut: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+            obj_mut.set_property_by_name("lastIndex".to_owned(), JsValue::new_int(0));
+        }
+        return Ok(JsValue::NULL);
+    }
+
+    // Update lastIndex for global/sticky.
+    if is_global || is_sticky {
+        let obj_mut: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        obj_mut.set_property_by_name(
+            "lastIndex".to_owned(),
+            JsValue::new_int(result.end_index as i32),
+        );
+    }
+
+    // Build the match result array.
+    let arr_val = create_empty_array(runtime);
+    let arr_ptr = arr_val
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("internal".into()))?;
+    let arr: &mut JsObject = unsafe { &mut *arr_ptr.cast::<JsObject>() };
+
+    for (i, capture) in result.captures.iter().enumerate() {
+        let val = match capture {
+            Some((s, e)) => make_string_value(&input[*s..*e]),
+            None => JsValue::UNDEFINED,
+        };
+        arr.set_property_by_name(i.to_string(), val);
+    }
+
+    // Set length.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    arr.set_property_by_name(
+        "length".to_owned(),
+        JsValue::new_int(result.captures.len() as i32),
+    );
+
+    // Set the `index` property (byte offset of the match start).
+    if let Some(Some((start_idx, _))) = result.captures.first() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        arr.set_property_by_name("index".to_owned(), JsValue::new_int(*start_idx as i32));
+    }
+
+    // Set the `input` property.
+    arr.set_property_by_name("input".to_owned(), make_string_value(&input));
+
+    Ok(arr_val)
+}
+
+/// `RegExp.prototype.toString()` — returns `/pattern/flags`.
+fn dispatch_regexp_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
+    let obj_ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("RegExp.prototype.toString requires an object".into()))?;
+    let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+
+    let source = obj
+        .get_property_by_name("source")
+        .map(to_string)
+        .unwrap_or_default();
+    let flags = obj
+        .get_property_by_name("flags")
+        .map(to_string)
+        .unwrap_or_default();
+
+    Ok(make_string_value(&format!("/{source}/{flags}")))
 }
 
 /// `BigInt.asUintN(bits, bigint)` — wrap to unsigned N-bit value.
@@ -8160,6 +8286,7 @@ fn call_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<
         id if id == BuiltinFn::Function as usize => {
             new_function_constructor(runtime, args)
         }
+        id if id == BuiltinFn::RegExp as usize => construct_regexp(runtime, args),
         id if id == BuiltinFn::AggregateError as usize => Ok(create_aggregate_error(runtime, args)),
         id if is_error_builtin(id) => {
             // Error constructors also work as functions (same as new)
@@ -8353,6 +8480,149 @@ fn new_function_constructor(
     Ok(closure_val)
 }
 
+/// Parse a flags string into [`RegExpFlags`].
+fn parse_regexp_flags(flags_str: &str) -> Result<RegExpFlags, JsError> {
+    let mut flags = RegExpFlags::default();
+    let mut seen = [false; 128];
+    for ch in flags_str.chars() {
+        let idx = ch as usize;
+        if idx < 128 && seen[idx] {
+            return Err(JsError::Syntax(format!("duplicate regexp flag '{ch}'")));
+        }
+        if idx < 128 {
+            seen[idx] = true;
+        }
+        match ch {
+            'g' => flags.global = true,
+            'i' => flags.ignore_case = true,
+            'm' => flags.multiline = true,
+            's' => flags.dot_all = true,
+            'u' => flags.unicode = true,
+            'y' => flags.sticky = true,
+            'd' => flags.has_indices = true,
+            _ => {
+                return Err(JsError::Syntax(format!(
+                    "invalid regular expression flag '{ch}'"
+                )));
+            }
+        }
+    }
+    Ok(flags)
+}
+
+/// Construct a RegExp object from `new RegExp(pattern, flags)`.
+fn construct_regexp(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let pattern_str = if let Some(&arg) = args.first() {
+        if arg.is_undefined() {
+            String::new()
+        } else {
+            to_string(arg)
+        }
+    } else {
+        String::new()
+    };
+
+    let flags_str = if let Some(&arg) = args.get(1) {
+        if arg.is_undefined() {
+            String::new()
+        } else {
+            to_string(arg)
+        }
+    } else {
+        String::new()
+    };
+
+    let flags = parse_regexp_flags(&flags_str)?;
+
+    // Compile the pattern using the regexp engine.
+    let compiled = rjs_regexp::compile(&pattern_str, &flags)
+        .map_err(|e| JsError::Syntax(format!("invalid regular expression: {e}")))?;
+
+    create_regexp_object(runtime, &pattern_str, &flags_str, compiled)
+}
+
+/// Create a RegExp object from an already-compiled regexp.
+fn create_regexp_object(
+    runtime: &mut JsRuntime,
+    source: &str,
+    flags_str: &str,
+    compiled: CompiledRegExp,
+) -> Result<JsValue, JsError> {
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_REGEXP);
+
+    // Store the compiled regexp as internal data.
+    let compiled_box = Box::new(compiled);
+    let compiled_ptr = Box::into_raw(compiled_box) as usize;
+    obj.set_property_by_name(
+        "$$regexp_compiled".to_owned(),
+        JsValue::new_int(compiled_ptr as i32),
+    );
+    // Store the compiled ptr as two i32s to avoid truncation
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    {
+        obj.set_property_by_name(
+            "$$regexp_ptr_lo".to_owned(),
+            JsValue::new_int((compiled_ptr & 0xFFFF_FFFF) as i32),
+        );
+        obj.set_property_by_name(
+            "$$regexp_ptr_hi".to_owned(),
+            JsValue::new_int(((compiled_ptr >> 32) & 0xFFFF_FFFF) as i32),
+        );
+    }
+
+    // Store source and flags as string properties.
+    obj.set_property_by_name("source".to_owned(), make_string_value(source));
+    obj.set_property_by_name("flags".to_owned(), make_string_value(flags_str));
+
+    // Individual flag properties.
+    obj.set_property_by_name(
+        "global".to_owned(),
+        JsValue::new_bool(flags_str.contains('g')),
+    );
+    obj.set_property_by_name(
+        "ignoreCase".to_owned(),
+        JsValue::new_bool(flags_str.contains('i')),
+    );
+    obj.set_property_by_name(
+        "multiline".to_owned(),
+        JsValue::new_bool(flags_str.contains('m')),
+    );
+    obj.set_property_by_name(
+        "dotAll".to_owned(),
+        JsValue::new_bool(flags_str.contains('s')),
+    );
+    obj.set_property_by_name(
+        "unicode".to_owned(),
+        JsValue::new_bool(flags_str.contains('u')),
+    );
+    obj.set_property_by_name(
+        "sticky".to_owned(),
+        JsValue::new_bool(flags_str.contains('y')),
+    );
+    obj.set_property_by_name(
+        "hasIndices".to_owned(),
+        JsValue::new_bool(flags_str.contains('d')),
+    );
+
+    // lastIndex is a writable data property, initialized to 0.
+    obj.set_property_by_name("lastIndex".to_owned(), JsValue::new_int(0));
+
+    Ok(leak_object(runtime, obj))
+}
+
+/// Extract the compiled regexp pointer from a RegExp object.
+fn get_compiled_regexp(obj: &JsObject) -> Option<&CompiledRegExp> {
+    let lo = obj.get_property_by_name("$$regexp_ptr_lo")?.as_int()? as u32;
+    let hi = obj.get_property_by_name("$$regexp_ptr_hi")?.as_int()? as u32;
+    let ptr = (lo as usize) | ((hi as usize) << 32);
+    if ptr == 0 {
+        return None;
+    }
+    // SAFETY: ptr was created by Box::into_raw in construct_regexp.
+    Some(unsafe { &*(ptr as *const CompiledRegExp) })
+}
+
 /// Dispatch a built-in constructor call (via `new` operator).
 fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
     match id {
@@ -8403,6 +8673,8 @@ fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<J
         }
         id if id == BuiltinFn::Map as usize => Ok(make_empty_map(runtime)),
         id if id == BuiltinFn::Set as usize => Ok(make_empty_set(runtime)),
+        id if id == BuiltinFn::Function as usize => new_function_constructor(runtime, args),
+        id if id == BuiltinFn::RegExp as usize => construct_regexp(runtime, args),
         id if id == BuiltinFn::Date as usize => construct_date(runtime, args),
         id if id == BuiltinFn::ArrayBuffer as usize => construct_array_buffer(runtime, args),
         id if id == BuiltinFn::DataView as usize => construct_data_view(runtime, args),

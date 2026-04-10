@@ -323,6 +323,10 @@ pub enum MethodId {
     BigIntAsIntN = 781,
     // ArrayBuffer static methods
     ArrayBufferIsView = 790,
+    // RegExp instance methods
+    RegExpTest = 800,
+    RegExpExec = 801,
+    RegExpToString = 802,
 }
 
 /// Create a `JsValue` representing a bound built-in method.
@@ -614,6 +618,9 @@ fn method_id_from_u16(id: u16) -> Option<MethodId> {
         780 => Some(MethodId::BigIntAsUintN),
         781 => Some(MethodId::BigIntAsIntN),
         790 => Some(MethodId::ArrayBufferIsView),
+        800 => Some(MethodId::RegExpTest),
+        801 => Some(MethodId::RegExpExec),
+        802 => Some(MethodId::RegExpToString),
         _ => None,
     }
 }
@@ -785,6 +792,16 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
             "values" | "keys" => return Some(make_method_value(MethodId::SetValues)),
             "entries" => return Some(make_method_value(MethodId::SetEntries)),
             "forEach" => return Some(make_method_value(MethodId::SetForEach)),
+            _ => {}
+        }
+    }
+
+    // RegExp instance methods
+    if obj.class_id() == rjs_core::CLASS_REGEXP {
+        match name {
+            "test" => return Some(make_method_value(MethodId::RegExpTest)),
+            "exec" => return Some(make_method_value(MethodId::RegExpExec)),
+            "toString" => return Some(make_method_value(MethodId::RegExpToString)),
             _ => {}
         }
     }
