@@ -20,7 +20,7 @@ use rjs_parser::Parser;
 use rjs_vm::Interpreter;
 
 /// Maximum time to allow a single test to execute before declaring timeout.
-const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Minimal Test262 harness defining `Test262Error`, `assert`, and helpers.
 ///
@@ -382,14 +382,18 @@ fn run_test(test_base: &Path, rel_path: &str) -> TestResult {
     run_with_timeout(source, meta)
 }
 
-/// Maximum number of concurrent test threads (limit CPU usage).
+/// Maximum number of concurrent test threads (limit CPU usage to ~6 cores).
 const MAX_CONCURRENT_THREADS: usize = 6;
 
-/// Global counter of currently running test threads.
+/// Counter of threads currently occupying a slot (including timed-out zombies).
 static RUNNING_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 /// Execute a test on a separate thread with a timeout guard.
-/// Limits concurrency to `MAX_CONCURRENT_THREADS` to avoid saturating all cores.
+///
+/// Uses a semaphore pattern to limit concurrency. When a test times out,
+/// its slot is released immediately (not when the zombie thread finishes)
+/// to prevent deadlock. The zombie thread is abandoned — it will be cleaned
+/// up when the process exits.
 fn run_with_timeout(source: String, meta: TestMetadata) -> TestResult {
     // Wait until a thread slot is available.
     loop {
@@ -407,25 +411,31 @@ fn run_with_timeout(source: String, meta: TestMetadata) -> TestResult {
     let (tx, rx) = mpsc::channel();
 
     thread::Builder::new()
-        .stack_size(16 * 1024 * 1024) // 16 MB stack to handle deep recursion
+        .stack_size(4 * 1024 * 1024) // 4 MB stack (reduced from 16 MB)
         .spawn(move || {
             let result = run_positive_test(&source, &meta);
-            RUNNING_THREADS.fetch_sub(1, Ordering::Release);
             // Ignore send error -- receiver may have timed out.
             let _ = tx.send(result);
         })
         .expect("failed to spawn test thread");
 
-    match rx.recv_timeout(TEST_TIMEOUT) {
+    let result = match rx.recv_timeout(TEST_TIMEOUT) {
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            // Thread may still be running; decrement will happen when it finishes.
             TestResult::Fail("timeout (possible infinite loop)".into())
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             TestResult::Fail("test thread panicked".into())
         }
-    }
+    };
+
+    // Always release the slot here — whether the test succeeded, failed, or
+    // timed out. This prevents zombie threads from holding slots and causing
+    // deadlock. A timed-out thread may still be running in the background but
+    // it no longer blocks new tests from starting.
+    RUNNING_THREADS.fetch_sub(1, Ordering::Release);
+
+    result
 }
 
 /// For negative parse tests, verify that our parser rejects the source.
