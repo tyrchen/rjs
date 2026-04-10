@@ -233,6 +233,8 @@ pub enum Op {
     Pop = 80,
     /// Duplicate the top of the stack.
     Dup = 81,
+    /// Duplicate the top two stack elements.
+    Dup2 = 83,
     /// Swap the top two stack values.
     Swap = 82,
     /// Create an empty object.
@@ -499,8 +501,10 @@ fn adjust_bytecode(bc: &[u8], const_offset: usize, func_offset: usize) -> Vec<u8
         pc += 1;
         match op {
             // Opcodes with u32 constant pool index: LoadConst, GetGlobal, SetGlobal,
-            // GetProp, SetProp
-            1 | 9 | 10 | 11 | 12 => {
+            // GetProp, SetProp, SuperGet (124), SuperSet (125),
+            // PrivateGet (126), PrivateSet (127), PrivateIn (128),
+            // DefinePrivateField (129)
+            1 | 9 | 10 | 11 | 12 | 124 | 125 | 126 | 127 | 128 | 129 => {
                 if pc + 4 <= out.len() {
                     let idx = u32::from_le_bytes([out[pc], out[pc + 1], out[pc + 2], out[pc + 3]]);
                     #[allow(clippy::cast_possible_truncation)]
@@ -510,8 +514,8 @@ fn adjust_bytecode(bc: &[u8], const_offset: usize, func_offset: usize) -> Vec<u8
                     pc += 4;
                 }
             }
-            // MakeClosure with u32 func index
-            93 => {
+            // MakeClosure (93) and ClassCreate (120) with u32 func index
+            93 | 120 => {
                 if pc + 4 <= out.len() {
                     let idx = u32::from_le_bytes([out[pc], out[pc + 1], out[pc + 2], out[pc + 3]]);
                     #[allow(clippy::cast_possible_truncation)]
@@ -4191,9 +4195,37 @@ impl<'src> Parser<'src> {
                 LhsTarget::Element { elem_start } => {
                     // Truncate the trailing GetElem, leaving object and key on the stack.
                     self.bytecode.truncate(elem_start);
-                    self.parse_assignment_expr()?;
-                    if op != Token::Eq {
-                        self.emit_compound_op(&op);
+                    if op == Token::Eq {
+                        // Simple: stack = [obj, key], emit RHS, SetElem
+                        self.parse_assignment_expr()?;
+                    } else if is_logical_assign {
+                        // Stack: [obj, key]
+                        self.emit_op(Op::Dup2); // [obj, key, obj, key]
+                        self.emit_op(Op::GetElem); // [obj, key, old_val]
+                        let end_label = self.emit_label();
+                        self.emit_op(Op::Dup);
+                        self.emit_logical_assign_jump(&op, end_label);
+                        // Condition not met: pop old, eval RHS, SetElem
+                        self.emit_op(Op::Pop); // [obj, key]
+                        self.parse_assignment_expr()?; // [obj, key, new_val]
+                        self.emit_op(Op::SetElem);
+                        let done_label = self.emit_label();
+                        self.emit_op(Op::Jump);
+                        self.emit_jump_placeholder(done_label);
+                        // Short-circuit: [obj, key, old_val] — remove obj, key
+                        self.patch_label(end_label);
+                        self.emit_op(Op::Swap); // [obj, old_val, key]
+                        self.emit_op(Op::Pop); // [obj, old_val]
+                        self.emit_op(Op::Swap); // [old_val, obj]
+                        self.emit_op(Op::Pop); // [old_val]
+                        self.patch_label(done_label);
+                        return Ok(());
+                    } else {
+                        // Compound: stack = [obj, key]
+                        self.emit_op(Op::Dup2); // [obj, key, obj, key]
+                        self.emit_op(Op::GetElem); // [obj, key, old_val]
+                        self.parse_assignment_expr()?; // [obj, key, old_val, rhs]
+                        self.emit_compound_op(&op); // [obj, key, new_val]
                     }
                     self.emit_op(Op::SetElem);
                 }
@@ -4633,6 +4665,14 @@ impl<'src> Parser<'src> {
                 // Analyze what was parsed to emit the correct delete form.
                 let lhs = self.extract_lhs_target(bc_start);
                 match lhs {
+                    LhsTarget::PrivateProperty { .. } => {
+                        // delete expr.#name is always a SyntaxError (class bodies
+                        // are implicitly strict and private names are never
+                        // deletable).
+                        return Err(self.error(
+                            "applying the 'delete' operator to a private name is not allowed",
+                        ));
+                    }
                     LhsTarget::Property { obj_end, atom_idx } => {
                         // delete obj.prop → truncate GetProp, push key string, emit DeleteProp
                         self.bytecode.truncate(obj_end);
@@ -5197,6 +5237,35 @@ impl<'src> Parser<'src> {
             Token::LBrace => self.parse_object_literal(),
             Token::New => self.parse_new_expr(),
             Token::Function => self.parse_function_expression(),
+            Token::Async => {
+                // `async function ...` or `async () =>` or `async x =>`
+                // in expression position.
+                self.advance()?;
+                if self.check(&Token::Function) {
+                    // async function expression (generator or not)
+                    return self.parse_function_expression();
+                }
+                // Async arrow: `async (params) => body` or `async x => body`
+                if self.check(&Token::LParen) {
+                    if self.is_arrow_with_complex_params() {
+                        return self.parse_arrow_function_full();
+                    }
+                    if let Some(params) = self.try_parse_arrow_params()? {
+                        return self.parse_arrow_function(params);
+                    }
+                }
+                if let Token::Ident(_) = &self.current {
+                    let name = self.expect_identifier()?;
+                    if self.check(&Token::Arrow) {
+                        return self.parse_arrow_function(vec![name]);
+                    }
+                    self.emit_load_name(&name);
+                    return Ok(());
+                }
+                // Bare `async` used as an identifier
+                self.emit_load_name("async");
+                Ok(())
+            }
             Token::Class => self.parse_class_expression(),
             Token::Super => self.parse_super_expression(),
             Token::PrivateName(pn) => {
@@ -5208,6 +5277,18 @@ impl<'src> Parser<'src> {
                 let idx = self.add_constant(JsValue::new_int(atom as i32));
                 self.emit_op(Op::LoadConst);
                 self.emit_u32(idx);
+                Ok(())
+            }
+            // `yield` and `await` are valid identifiers in non-strict mode
+            // outside generators/async functions.
+            Token::Yield if !self.in_generator && !self.strict_mode => {
+                self.advance()?;
+                self.emit_load_name("yield");
+                Ok(())
+            }
+            Token::Await if !self.strict_mode => {
+                self.advance()?;
+                self.emit_load_name("await");
                 Ok(())
             }
             _ => Err(ParseError::UnexpectedToken(TokenDisplay::new(
@@ -6348,7 +6429,7 @@ impl<'src> Parser<'src> {
                 pc += 1;
                 match op {
                     // Opcodes with u32 constant pool index
-                    1 | 9 | 10 | 11 | 12 => {
+                    1 | 9 | 10 | 11 | 12 | 124 | 125 | 126 | 127 | 128 | 129 => {
                         if pc + 4 <= out.len() {
                             let idx = u32::from_le_bytes([
                                 out[pc],
@@ -6363,8 +6444,8 @@ impl<'src> Parser<'src> {
                             pc += 4;
                         }
                     }
-                    // MakeClosure with u32 func index
-                    93 => {
+                    // MakeClosure (93) and ClassCreate (120) with u32 func index
+                    93 | 120 => {
                         if pc + 4 <= out.len() {
                             let idx = u32::from_le_bytes([
                                 out[pc],

@@ -527,6 +527,7 @@ fn dispatch_op(
             state.last_pop = stack_pop(&mut state.stack)?;
         }
         Some(Op::Dup) => exec_dup(state)?,
+        Some(Op::Dup2) => exec_dup2(state)?,
         Some(Op::Swap) => exec_swap(state)?,
         Some(Op::NewObject) => exec_new_object(state, runtime)?,
         Some(Op::NewArray) => exec_new_array(state, runtime)?,
@@ -675,6 +676,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         74 => Some(Op::CallSpread),
         80 => Some(Op::Pop),
         81 => Some(Op::Dup),
+        83 => Some(Op::Dup2),
         82 => Some(Op::Swap),
         90 => Some(Op::NewObject),
         91 => Some(Op::NewArray),
@@ -1893,6 +1895,13 @@ fn call_user_function_with_this(
         }
     }
 
+    // Generator function: return a suspended generator object.
+    if child_func.is_generator {
+        let gen_obj =
+            crate::generator::make_generator_object(runtime, child_func, child_locals, this_val);
+        return Ok(gen_obj);
+    }
+
     let mut child_state = VmState {
         pc: 0,
         stack: Vec::with_capacity(32),
@@ -2923,6 +2932,15 @@ fn call_parsed_function(
         if i < child_locals.len() {
             child_locals[i] = *arg;
         }
+    }
+
+    // Generator functions return a suspended generator object without
+    // executing the body — the first `.next()` call resumes from
+    // `InitialYield`.
+    if func.is_generator {
+        let gen_obj =
+            crate::generator::make_generator_object(runtime, func, child_locals, this_val);
+        return Ok(gen_obj);
     }
 
     let arguments_obj = create_arguments_object(runtime, args);
@@ -6231,8 +6249,20 @@ fn dispatch_string_raw(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsVa
 
 fn dispatch_object_keys(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !obj_val.is_object() {
+    // ES2015+: Object.keys auto-wraps primitives. Strings produce index keys.
+    if obj_val.is_string() {
+        let s = methods::js_value_to_rust_string(obj_val);
+        let key_vals: Vec<JsValue> = (0..s.len())
+            .map(|i| methods::make_string_value(&i.to_string()))
+            .collect();
+        return Ok(build_array_from_vec(runtime, &key_vals));
+    }
+    if obj_val.is_null() || obj_val.is_undefined() {
         return Err(JsError::Type("Object.keys called on non-object".into()));
+    }
+    if !obj_val.is_object() {
+        // Numbers, booleans — no enumerable own properties
+        return Ok(build_array_from_vec(runtime, &[]));
     }
     let ptr = obj_val
         .as_ptr()
@@ -6258,8 +6288,19 @@ fn dispatch_object_keys(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsV
 
 fn dispatch_object_values(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !obj_val.is_object() {
+    if obj_val.is_string() {
+        let s = methods::js_value_to_rust_string(obj_val);
+        let vals: Vec<JsValue> = s
+            .chars()
+            .map(|c: char| methods::make_string_value(&c.to_string()))
+            .collect();
+        return Ok(build_array_from_vec(runtime, &vals));
+    }
+    if obj_val.is_null() || obj_val.is_undefined() {
         return Err(JsError::Type("Object.values called on non-object".into()));
+    }
+    if !obj_val.is_object() {
+        return Ok(build_array_from_vec(runtime, &[]));
     }
     let ptr = obj_val
         .as_ptr()
@@ -9754,6 +9795,19 @@ fn exec_dup(state: &mut VmState<'_>) -> Result<(), JsError> {
     Ok(())
 }
 
+/// Duplicate the top two stack elements: `[..., a, b]` -> `[..., a, b, a, b]`.
+fn exec_dup2(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let len = state.stack.len();
+    if len < 2 {
+        return Err(JsError::Internal("stack underflow on dup2".into()));
+    }
+    let a = state.stack[len - 2];
+    let b = state.stack[len - 1];
+    state.stack.push(a);
+    state.stack.push(b);
+    Ok(())
+}
+
 fn exec_swap(state: &mut VmState<'_>) -> Result<(), JsError> {
     let len = state.stack.len();
     if len < 2 {
@@ -10968,6 +11022,10 @@ fn get_iterator(
                 val,
             ));
         }
+        // Generator objects are their own iterator ([Symbol.iterator]() { return this; })
+        if obj.has_own_property_by_name("__is_generator__") {
+            return Ok(val);
+        }
         // User Symbol.iterator method
         let key = format!("@@symbol_{SYM_ITERATOR}");
         if let Some(method) = obj.get_property_by_name(&key) {
@@ -10993,6 +11051,12 @@ fn iterator_next(
         && let Some(kind) = kind_v.as_int()
     {
         return Ok(builtin_iter_next(runtime, iter, kind));
+    }
+    // Generator objects: call next() via the generator dispatch path.
+    if let Some(obj) = obj_ref(iter)
+        && obj.has_own_property_by_name("__is_generator__")
+    {
+        return dispatch_generator_next(runtime, ctx, state, iter, &[]);
     }
     // Generic: call .next()
     if let Some(obj) = obj_ref(iter) {
@@ -11618,31 +11682,43 @@ fn exec_class_setup(state: &mut VmState<'_>) -> Result<(), JsError> {
     let ctor_val = stack_pop(&mut state.stack)?;
     let parent_val = stack_pop(&mut state.stack)?;
 
-    if parent_val.is_object() {
-        let parent_ptr = parent_val
-            .as_ptr()
-            .ok_or_else(|| JsError::Type("parent is not an object".into()))?;
-        let parent: &JsObject = unsafe { &*parent_ptr.cast::<JsObject>() };
+    // Accept objects and function-bytecode values (builtin constructors like
+    // Object, Array, etc.) as valid parent classes.
+    let is_valid_parent =
+        parent_val.is_object() || parent_val.tag() == JsTag::FunctionBytecode as i32;
+    if is_valid_parent {
+        if parent_val.is_object() {
+            let parent_ptr = parent_val
+                .as_ptr()
+                .ok_or_else(|| JsError::Type("parent is not an object".into()))?;
+            let parent: &JsObject = unsafe { &*parent_ptr.cast::<JsObject>() };
 
-        // Get parent.prototype
-        let parent_proto = parent
-            .get_property_by_name("prototype")
-            .unwrap_or(JsValue::UNDEFINED);
+            // Get parent.prototype
+            let parent_proto = parent
+                .get_property_by_name("prototype")
+                .unwrap_or(JsValue::UNDEFINED);
 
-        // Set child prototype's __proto__ to parent.prototype
-        if parent_proto.is_object()
-            && let Some(proto_ptr) = proto_val.as_ptr()
-        {
-            let proto: &mut JsObject = unsafe { &mut *proto_ptr.cast::<JsObject>() };
-            proto.set_proto(parent_proto.as_ptr().unwrap_or(std::ptr::null_mut()).cast());
-        }
+            // Set child prototype's __proto__ to parent.prototype
+            if parent_proto.is_object()
+                && let Some(proto_ptr) = proto_val.as_ptr()
+            {
+                let proto: &mut JsObject = unsafe { &mut *proto_ptr.cast::<JsObject>() };
+                proto.set_proto(parent_proto.as_ptr().unwrap_or(std::ptr::null_mut()).cast());
+            }
 
-        // Set constructor.__proto__ = parent
-        if let Some(ctor_ptr) = ctor_val.as_ptr() {
-            let ctor: &mut JsObject = unsafe { &mut *ctor_ptr.cast::<JsObject>() };
-            ctor.set_proto(parent_ptr.cast::<JsObject>());
-            // Store parent reference for super calls
-            ctor.set_property_by_name("$$parent_ctor".to_owned(), parent_val);
+            // Set constructor.__proto__ = parent
+            if let Some(ctor_ptr) = ctor_val.as_ptr() {
+                let ctor: &mut JsObject = unsafe { &mut *ctor_ptr.cast::<JsObject>() };
+                ctor.set_proto(parent_ptr.cast::<JsObject>());
+                // Store parent reference for super calls
+                ctor.set_property_by_name("$$parent_ctor".to_owned(), parent_val);
+            }
+        } else {
+            // Builtin function as parent: store reference for super calls
+            if let Some(ctor_ptr) = ctor_val.as_ptr() {
+                let ctor: &mut JsObject = unsafe { &mut *ctor_ptr.cast::<JsObject>() };
+                ctor.set_property_by_name("$$parent_ctor".to_owned(), parent_val);
+            }
         }
     } else if !parent_val.is_null() {
         return Err(JsError::Type(
