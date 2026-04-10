@@ -1569,7 +1569,20 @@ fn exec_set_elem(state: &mut VmState<'_>) -> Result<(), JsError> {
             }
         }
         let name = js_value_to_property_key(key);
-        obj.set_property_by_name(name, val);
+        obj.set_property_by_name(name.clone(), val);
+        // If this is an array and the key is a numeric index, update length.
+        if obj.class_id() == rjs_core::CLASS_ARRAY
+            && let Ok(idx) = name.parse::<i32>()
+        {
+            let new_len = idx + 1;
+            let cur_len = obj
+                .get_own_property_by_name("length")
+                .and_then(|v| v.as_int())
+                .unwrap_or(0);
+            if new_len > cur_len {
+                obj.set_property_by_name("length".to_owned(), JsValue::new_int(new_len));
+            }
+        }
     }
     state.stack.push(val);
     Ok(())
