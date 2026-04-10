@@ -11933,10 +11933,22 @@ fn exec_private_get(state: &mut VmState<'_>) -> Result<(), JsError> {
     if obj_val.is_object()
         && let Some(ptr) = obj_val.as_ptr()
     {
+        // Check own properties first (private fields defined on instances)
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
         if let Some(val) = obj.get_own_property_by_name(&name) {
             state.stack.push(val);
             return Ok(());
+        }
+        // Private methods are defined on the prototype, so walk the
+        // prototype chain to find them.
+        let mut proto_ptr = obj.get_proto();
+        while let Some(p) = proto_ptr {
+            let proto_obj: &JsObject = unsafe { &*p };
+            if let Some(val) = proto_obj.get_own_property_by_name(&name) {
+                state.stack.push(val);
+                return Ok(());
+            }
+            proto_ptr = proto_obj.get_proto();
         }
     }
     // Private field not found — TypeError

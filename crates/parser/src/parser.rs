@@ -3048,15 +3048,28 @@ impl<'src> Parser<'src> {
                     // Store as private property
                     self.emit_op(Op::DefinePrivateField);
                     self.emit_u32(elem.name_atom);
+                    self.emit_op(Op::Pop); // pop the dup'd prototype
                 }
                 ClassElementKind::PrivateField => {
                     // Handled via ClassFieldInit
                 }
                 ClassElementKind::StaticPrivateMethod
                 | ClassElementKind::StaticPrivateGetter
-                | ClassElementKind::StaticPrivateSetter
-                | ClassElementKind::StaticPrivateField => {
-                    // Static private members on constructor
+                | ClassElementKind::StaticPrivateSetter => {
+                    // Define static private methods on the constructor
+                    // Stack: constructor prototype
+                    self.emit_op(Op::Swap); // prototype constructor
+                    self.emit_op(Op::Dup); // prototype constructor constructor
+                    self.emit_op(Op::MakeClosure);
+                    #[allow(clippy::cast_possible_truncation)]
+                    self.emit_u32(elem.func_idx as u32);
+                    self.emit_op(Op::DefinePrivateField);
+                    self.emit_u32(elem.name_atom);
+                    self.emit_op(Op::Pop); // pop the dup'd constructor
+                    self.emit_op(Op::Swap); // constructor prototype
+                }
+                ClassElementKind::StaticPrivateField => {
+                    // Handled via static field initializer
                 }
             }
         }
@@ -3214,6 +3227,42 @@ impl<'src> Parser<'src> {
             self.advance()?;
         }
 
+        // Check for `async` prefix (async methods / async generator methods).
+        // In class bodies, `async` as a method prefix is always recognized
+        // regardless of preceding newlines (unlike statement-level where
+        // newlines separate statements).
+        let mut _is_async = false;
+        if self.current == Token::Async {
+            // Peek ahead: if followed by a property name, `*`, or `#name`, it's
+            // an async method prefix; otherwise `async` is the property name.
+            let saved_pos = self.lexer.save_pos();
+            let saved_current = self.current.clone();
+            let saved_previous = self.previous.clone();
+            let saved_had_newline = self.had_newline;
+            self.advance()?;
+            let next_is_method = matches!(
+                &self.current,
+                Token::Ident(_)
+                    | Token::String(_)
+                    | Token::Number(_)
+                    | Token::LegacyOctal(_)
+                    | Token::LBracket
+                    | Token::PrivateName(_)
+                    | Token::Star
+            ) || self.current.is_keyword();
+
+            if next_is_method {
+                // Consume `async`; leave current at the next token
+                _is_async = true;
+            } else {
+                // Restore — `async` is the property name itself
+                self.lexer.restore_pos(saved_pos);
+                self.current = saved_current;
+                self.previous = saved_previous;
+                self.had_newline = saved_had_newline;
+            }
+        }
+
         // Check for accessor keywords
         if (self.current == Token::Get || self.current == Token::Set)
             && self.peek_is_property_name()
@@ -3225,6 +3274,9 @@ impl<'src> Parser<'src> {
             }
             self.advance()?;
         }
+
+        // Check for generator method `*` prefix
+        let _is_generator = self.eat(&Token::Star)?;
 
         // Parse the property name
         let (name, name_atom) = if let Token::PrivateName(ref pn) = self.current {
@@ -3253,12 +3305,6 @@ impl<'src> Parser<'src> {
             // Store the key bytecode in the element
             let _ = key_bytecode; // will be re-emitted
             (placeholder, 0)
-        } else if self.current == Token::Star {
-            // Generator method - skip * for now
-            self.advance()?;
-            let n = self.parse_class_property_name()?;
-            let a = self.add_string_constant(&n);
-            (n, a)
         } else {
             let n = self.parse_class_property_name()?;
             let a = self.add_string_constant(&n);
@@ -3288,7 +3334,7 @@ impl<'src> Parser<'src> {
                 name.clone()
             };
 
-            let func = self.parse_function_body(&func_name, false)?;
+            let func = self.parse_function_body(&func_name, _is_generator)?;
             let func_idx = self.functions.len();
             self.functions.push(func);
 
@@ -3455,38 +3501,47 @@ impl<'src> Parser<'src> {
     }
 
     /// Check if the next token could be a property name (used for get/set disambiguation).
-    fn peek_is_property_name(&self) -> bool {
-        // We need to check if what follows `get`/`set` is a property name
-        // This is a lookahead check. If followed by `(`, it's the method named get/set.
-        // If followed by an identifier/string/number/[, it's a getter/setter prefix.
-        // We can't easily lookahead without modifying state, so check if current
-        // is already consumed (we're at the next token after get/set).
-        matches!(
-            &self.current,
-            Token::Ident(_)
-                | Token::String(_)
-                | Token::Number(_)
-                | Token::LegacyOctal(_)
-                | Token::LBracket
-                | Token::PrivateName(_)
-        ) || (self.current.is_keyword() && !matches!(self.current, Token::Get | Token::Set))
+    fn peek_is_property_name(&mut self) -> bool {
+        // We need to check if what follows `get`/`set` is a property name.
+        // Save and restore parser state to peek at the next token.
+        let saved_pos = self.lexer.save_pos();
+        let saved_current = self.current.clone();
+        let saved_previous = self.previous.clone();
+        let saved_had_newline = self.had_newline;
+
+        let result = self.advance().is_ok() && {
+            matches!(
+                &self.current,
+                Token::Ident(_)
+                    | Token::String(_)
+                    | Token::Number(_)
+                    | Token::LegacyOctal(_)
+                    | Token::LBracket
+                    | Token::PrivateName(_)
+            ) || self.current.is_keyword()
+        };
+
+        self.lexer.restore_pos(saved_pos);
+        self.current = saved_current;
+        self.previous = saved_previous;
+        self.had_newline = saved_had_newline;
+        result
     }
 
     /// Intern a private name in the current class scope, returning the constant
     /// pool atom used as the property key.
     fn intern_private_name(&mut self, name: &str) -> u32 {
-        // Check if already interned in current scope
-        if let Some(scope) = self.private_name_scopes.last() {
-            for (n, atom) in scope {
-                if n == name {
-                    return *atom;
-                }
-            }
-        }
-        // Create a unique private name atom
+        // Always add the private name string to the CURRENT constant pool.
+        // When inside a nested function body (e.g., a class method), the
+        // constant pool is different from the class definition scope, so we
+        // must add the string anew even if it was interned before.
         let key = format!("$$private_{name}");
         let atom = self.add_string_constant(&key);
-        if let Some(scope) = self.private_name_scopes.last_mut() {
+        // Record in the private name scope (if not already present) so that
+        // PrivateIn and other checks can verify the name is declared.
+        if let Some(scope) = self.private_name_scopes.last_mut()
+            && !scope.iter().any(|(n, _)| n == name)
+        {
             scope.push((name.to_owned(), atom));
         }
         atom
@@ -5510,9 +5565,16 @@ impl<'src> Parser<'src> {
             return self.parse_getter_setter_method(&key);
         }
 
-        // Check for async method: `async name() { ... }`
-        if key == "async" && self.is_property_name_start() && !self.had_newline {
-            return self.parse_async_method_shorthand();
+        // Check for async method: `async name() { ... }` or `async *name() { ... }`
+        if key == "async" && !self.had_newline {
+            if self.current == Token::Star {
+                // async generator method: `async *name() { ... }`
+                self.advance()?;
+                return self.parse_async_method_shorthand();
+            }
+            if self.is_property_name_start() {
+                return self.parse_async_method_shorthand();
+            }
         }
 
         // Check for generator method: `*name() { ... }`
