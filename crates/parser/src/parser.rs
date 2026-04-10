@@ -2741,6 +2741,17 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_function_expression(&mut self) -> Result<(), ParseError> {
+        self.parse_function_expression_with_async(false)
+    }
+
+    fn parse_async_function_expression(&mut self) -> Result<(), ParseError> {
+        self.parse_function_expression_with_async(true)
+    }
+
+    fn parse_function_expression_with_async(
+        &mut self,
+        is_async: bool,
+    ) -> Result<(), ParseError> {
         self.advance()?; // skip 'function'
 
         // Optional generator '*'
@@ -2755,7 +2766,7 @@ impl<'src> Parser<'src> {
             String::new()
         };
 
-        let func = self.parse_function_body(&name, is_generator, false)?;
+        let func = self.parse_function_body(&name, is_generator, is_async)?;
 
         let func_idx = self.functions.len();
         self.functions.push(func);
@@ -5603,7 +5614,7 @@ impl<'src> Parser<'src> {
                 self.advance()?;
                 if self.check(&Token::Function) {
                     // async function expression (generator or not)
-                    return self.parse_function_expression();
+                    return self.parse_async_function_expression();
                 }
                 // Async arrow: set in_async for the arrow body.
                 let outer_in_async = self.in_async;
