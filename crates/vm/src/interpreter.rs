@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use rjs_core::{
     Job, JsBigInt, JsContext, JsError, JsObject, JsRuntime, JsString, JsSymbol, JsTag, JsValue,
-    ObjectData, PromiseReaction, PromiseState, PromiseStateKind,
+    ObjectData, PromiseReaction, PromiseState, PromiseStateKind, PropertyFlags,
 };
 use rjs_parser::{Op, ParsedFunction, Parser};
 
@@ -1435,6 +1435,15 @@ fn exec_set_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+        // Check writability: if the property exists and is non-writable, skip
+        if obj.has_own_property_by_name(&name) {
+            let flags = obj.get_property_flags(&name);
+            if !flags.contains(PropertyFlags::WRITABLE) && !flags.contains(PropertyFlags::GETSET) {
+                // Silently fail in non-strict mode
+                state.stack.push(val);
+                return Ok(());
+            }
+        }
         // Reify function values so they survive context switches.
         let val = reify_func_value(val, state);
         obj.set_property_by_name(name.clone(), val);
@@ -2950,10 +2959,33 @@ fn dispatch_method(
         MethodId::StringEndsWith => dispatch_string_ends_with(receiver, args),
         MethodId::ObjectKeys => dispatch_object_keys(runtime, args),
         MethodId::ObjectValues => dispatch_object_values(runtime, args),
+        MethodId::ObjectEntries => dispatch_object_entries(runtime, args),
         MethodId::ObjectCreate => dispatch_object_create(runtime, args),
-        MethodId::ObjectDefineProperty => dispatch_object_define_property(args),
+        MethodId::ObjectDefineProperty => dispatch_object_define_property(runtime, args),
+        MethodId::ObjectDefineProperties => dispatch_object_define_properties(runtime, args),
+        MethodId::ObjectGetOwnPropertyDescriptor => {
+            dispatch_object_get_own_property_descriptor(runtime, args)
+        }
+        MethodId::ObjectGetOwnPropertyDescriptors => {
+            dispatch_object_get_own_property_descriptors(runtime, args)
+        }
+        MethodId::ObjectGetOwnPropertyNames => {
+            dispatch_object_get_own_property_names(runtime, args)
+        }
         MethodId::ObjectGetPrototypeOf => dispatch_object_get_prototype_of(args),
+        MethodId::ObjectSetPrototypeOf => dispatch_object_set_prototype_of(args),
         MethodId::ObjectAssign => dispatch_object_assign(args),
+        MethodId::ObjectIs => dispatch_object_is(args),
+        MethodId::ObjectHasOwn => dispatch_object_has_own(args),
+        MethodId::ObjectFreeze => dispatch_object_freeze(args),
+        MethodId::ObjectSeal => dispatch_object_seal(args),
+        MethodId::ObjectIsFrozen => dispatch_object_is_frozen(args),
+        MethodId::ObjectIsSealed => dispatch_object_is_sealed(args),
+        MethodId::ObjectPreventExtensions => dispatch_object_prevent_extensions(args),
+        MethodId::ObjectIsExtensible => dispatch_object_is_extensible(args),
+        MethodId::ObjectFromEntries => dispatch_object_from_entries(runtime, args),
+        MethodId::PropertyIsEnumerable => dispatch_property_is_enumerable(receiver, args),
+        MethodId::IsPrototypeOf => dispatch_is_prototype_of(receiver, args),
         MethodId::ArrayIsArray => dispatch_array_is_array(args),
         MethodId::MathAbs => dispatch_math_unary(args, f64::abs),
         MethodId::MathFloor => dispatch_math_unary(args, f64::floor),
@@ -4830,20 +4862,22 @@ fn dispatch_object_keys(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsV
         .as_ptr()
         .ok_or_else(|| JsError::Type("not an object".into()))?;
     let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-    let mut keys: Vec<JsValue> = obj
+    let mut keys: Vec<String> = obj
         .simple_props()
         .keys()
-        .filter(|k| !k.starts_with("$$"))
-        .map(|k| methods::make_string_value(k))
+        .filter(|k| {
+            !k.starts_with("$$")
+                && obj
+                    .get_property_flags(k)
+                    .contains(PropertyFlags::ENUMERABLE)
+        })
+        .cloned()
         .collect();
     // Sort for deterministic output (JS Object.keys returns insertion order,
     // but HashMap doesn't preserve order, so sort for test compatibility)
-    keys.sort_by(|a, b| {
-        let sa = methods::js_value_to_rust_string(*a);
-        let sb = methods::js_value_to_rust_string(*b);
-        sa.cmp(&sb)
-    });
-    Ok(build_array_from_vec(runtime, &keys))
+    keys.sort();
+    let key_vals: Vec<JsValue> = keys.iter().map(|k| methods::make_string_value(k)).collect();
+    Ok(build_array_from_vec(runtime, &key_vals))
 }
 
 fn dispatch_object_values(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
@@ -4858,12 +4892,49 @@ fn dispatch_object_values(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<J
     let mut pairs: Vec<(String, JsValue)> = obj
         .simple_props()
         .iter()
-        .filter(|(k, _)| !k.starts_with("$$"))
+        .filter(|(k, _)| {
+            !k.starts_with("$$")
+                && obj
+                    .get_property_flags(k)
+                    .contains(PropertyFlags::ENUMERABLE)
+        })
         .map(|(k, v)| (k.clone(), *v))
         .collect();
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
     let values: Vec<JsValue> = pairs.into_iter().map(|(_, v)| v).collect();
     Ok(build_array_from_vec(runtime, &values))
+}
+
+fn dispatch_object_entries(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !obj_val.is_object() {
+        return Err(JsError::Type("Object.entries called on non-object".into()));
+    }
+    let ptr = obj_val
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let mut pairs: Vec<(String, JsValue)> = obj
+        .simple_props()
+        .iter()
+        .filter(|(k, _)| {
+            !k.starts_with("$$")
+                && obj
+                    .get_property_flags(k)
+                    .contains(PropertyFlags::ENUMERABLE)
+        })
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let entries: Vec<JsValue> = pairs
+        .into_iter()
+        .map(|(k, v)| {
+            let key_val = methods::make_string_value(&k);
+            build_array_from_vec(runtime, &[key_val, v])
+        })
+        .collect();
+    Ok(build_array_from_vec(runtime, &entries))
 }
 
 fn dispatch_object_create(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
@@ -4878,7 +4949,10 @@ fn dispatch_object_create(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<J
     Ok(leak_object(runtime, obj))
 }
 
-fn dispatch_object_define_property(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_object_define_property(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let prop_name = args
         .get(1)
@@ -4896,16 +4970,584 @@ fn dispatch_object_define_property(args: &[JsValue]) -> Result<JsValue, JsError>
         .ok_or_else(|| JsError::Type("not an object".into()))?;
     let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
 
-    // Extract value from descriptor
-    if desc_val.is_object()
-        && let Some(desc_ptr) = desc_val.as_ptr()
-    {
-        let desc: &JsObject = unsafe { &*desc_ptr.cast::<JsObject>() };
-        if let Some(val) = desc.get_property_by_name("value") {
-            obj.set_property_by_name(prop_name, val);
+    apply_property_descriptor(obj, &prop_name, desc_val, runtime)?;
+    Ok(obj_val)
+}
+
+/// Apply a property descriptor from a JS descriptor object to the target
+/// object's named property. Handles data descriptors (value, writable) and
+/// accessor descriptors (get, set) as well as configurable/enumerable.
+fn apply_property_descriptor(
+    obj: &mut JsObject,
+    prop_name: &str,
+    desc_val: JsValue,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    if !desc_val.is_object() {
+        return Err(JsError::Type(
+            "Property description must be an object".into(),
+        ));
+    }
+    let desc_ptr = desc_val
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let desc: &JsObject = unsafe { &*desc_ptr.cast::<JsObject>() };
+
+    // Check if existing property is non-configurable
+    let existing = obj.has_own_property_by_name(prop_name);
+    if existing {
+        let old_flags = obj.get_property_flags(prop_name);
+        if !old_flags.contains(PropertyFlags::CONFIGURABLE) {
+            // Non-configurable: very limited changes allowed
+            let has_configurable = desc.has_own_property_by_name("configurable");
+            if has_configurable {
+                let c = desc.get_own_property_by_name("configurable");
+                if c.is_some_and(is_truthy) {
+                    return Err(JsError::Type(
+                        "Cannot redefine property: configurable".into(),
+                    ));
+                }
+            }
+            let has_enumerable = desc.has_own_property_by_name("enumerable");
+            if has_enumerable {
+                let e = desc.get_own_property_by_name("enumerable");
+                let new_enum = e.is_some_and(is_truthy);
+                let old_enum = old_flags.contains(PropertyFlags::ENUMERABLE);
+                if new_enum != old_enum {
+                    return Err(JsError::Type("Cannot redefine property: enumerable".into()));
+                }
+            }
+        }
+    } else if !obj.is_extensible() {
+        return Err(JsError::Type(
+            "Cannot add property, object is not extensible".into(),
+        ));
+    }
+
+    // Determine if this is an accessor descriptor
+    let has_get = desc.has_own_property_by_name("get");
+    let has_set = desc.has_own_property_by_name("set");
+    let is_accessor = has_get || has_set;
+
+    if is_accessor {
+        // Accessor descriptor
+        let getter = desc
+            .get_own_property_by_name("get")
+            .unwrap_or(JsValue::UNDEFINED);
+        let setter = desc
+            .get_own_property_by_name("set")
+            .unwrap_or(JsValue::UNDEFINED);
+
+        // Store getter/setter as a special property
+        // We store them as $$get_<prop> and $$set_<prop>
+        obj.set_property_by_name(format!("$$get_{prop_name}"), getter);
+        obj.set_property_by_name(format!("$$set_{prop_name}"), setter);
+
+        // Build flags for accessor
+        let mut flags = PropertyFlags::GETSET;
+        let configurable = desc
+            .get_own_property_by_name("configurable")
+            .is_some_and(is_truthy);
+        let enumerable = desc
+            .get_own_property_by_name("enumerable")
+            .is_some_and(is_truthy);
+        if configurable {
+            flags |= PropertyFlags::CONFIGURABLE;
+        }
+        if enumerable {
+            flags |= PropertyFlags::ENUMERABLE;
+        }
+        obj.set_property_flags(prop_name.to_owned(), flags);
+
+        // If no value set yet, leave it undefined
+        if !obj.has_own_property_by_name(prop_name) {
+            obj.set_property_by_name(prop_name.to_owned(), JsValue::UNDEFINED);
+        }
+    } else {
+        // Data descriptor
+        let value = desc.get_own_property_by_name("value");
+
+        // Build flags
+        let has_writable = desc.has_own_property_by_name("writable");
+        let has_enumerable = desc.has_own_property_by_name("enumerable");
+        let has_configurable = desc.has_own_property_by_name("configurable");
+
+        let base_flags = if existing {
+            obj.get_property_flags(prop_name)
+        } else {
+            // New property via defineProperty: default to all false
+            PropertyFlags::EMPTY
+        };
+
+        let writable = if has_writable {
+            desc.get_own_property_by_name("writable")
+                .is_some_and(is_truthy)
+        } else {
+            base_flags.contains(PropertyFlags::WRITABLE)
+        };
+        let enumerable = if has_enumerable {
+            desc.get_own_property_by_name("enumerable")
+                .is_some_and(is_truthy)
+        } else {
+            base_flags.contains(PropertyFlags::ENUMERABLE)
+        };
+        let configurable = if has_configurable {
+            desc.get_own_property_by_name("configurable")
+                .is_some_and(is_truthy)
+        } else {
+            base_flags.contains(PropertyFlags::CONFIGURABLE)
+        };
+
+        let mut flags = PropertyFlags::EMPTY;
+        if writable {
+            flags |= PropertyFlags::WRITABLE;
+        }
+        if enumerable {
+            flags |= PropertyFlags::ENUMERABLE;
+        }
+        if configurable {
+            flags |= PropertyFlags::CONFIGURABLE;
+        }
+
+        if let Some(val) = value {
+            obj.set_property_with_flags(prop_name.to_owned(), val, flags);
+        } else if !existing {
+            obj.set_property_with_flags(prop_name.to_owned(), JsValue::UNDEFINED, flags);
+        } else {
+            obj.set_property_flags(prop_name.to_owned(), flags);
         }
     }
+
+    let _ = runtime;
+    Ok(())
+}
+
+fn dispatch_object_define_properties(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let props_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+
+    if !obj_val.is_object() {
+        return Err(JsError::Type(
+            "Object.defineProperties called on non-object".into(),
+        ));
+    }
+    if !props_val.is_object() {
+        return Err(JsError::Type(
+            "Property descriptions must be an object".into(),
+        ));
+    }
+
+    let props_ptr = props_val
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let props_obj: &JsObject = unsafe { &*props_ptr.cast::<JsObject>() };
+
+    let keys: Vec<(String, JsValue)> = props_obj
+        .simple_props()
+        .iter()
+        .filter(|(k, _)| !k.starts_with("$$"))
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+
+    for (key, desc_val) in keys {
+        let ptr = obj_val
+            .as_ptr()
+            .ok_or_else(|| JsError::Type("not an object".into()))?;
+        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        apply_property_descriptor(obj, &key, desc_val, runtime)?;
+    }
+
     Ok(obj_val)
+}
+
+fn dispatch_object_get_own_property_descriptor(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let prop_name = args
+        .get(1)
+        .copied()
+        .map_or_else(|| "undefined".to_owned(), value_to_string);
+
+    if !obj_val.is_object() {
+        // Per spec, should call ToObject first — for non-object primitives
+        // and function references that aren't real JsObjects, return undefined.
+        return Ok(JsValue::UNDEFINED);
+    }
+    let ptr = match obj_val.as_ptr() {
+        Some(p) => p,
+        None => return Ok(JsValue::UNDEFINED),
+    };
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+
+    if !obj.has_own_property_by_name(&prop_name) {
+        return Ok(JsValue::UNDEFINED);
+    }
+
+    Ok(build_property_descriptor(runtime, obj, &prop_name))
+}
+
+/// Build a JS descriptor object for a named property of `obj`.
+fn build_property_descriptor(runtime: &mut JsRuntime, obj: &JsObject, prop_name: &str) -> JsValue {
+    let flags = obj.get_property_flags(prop_name);
+    let shape = rjs_core::Shape::new(None);
+    let mut desc = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+
+    if flags.contains(PropertyFlags::GETSET) {
+        // Accessor descriptor
+        let getter = obj
+            .get_own_property_by_name(&format!("$$get_{prop_name}"))
+            .unwrap_or(JsValue::UNDEFINED);
+        let setter = obj
+            .get_own_property_by_name(&format!("$$set_{prop_name}"))
+            .unwrap_or(JsValue::UNDEFINED);
+        desc.set_property_by_name("get".to_owned(), getter);
+        desc.set_property_by_name("set".to_owned(), setter);
+    } else {
+        // Data descriptor
+        let value = obj
+            .get_own_property_by_name(prop_name)
+            .unwrap_or(JsValue::UNDEFINED);
+        desc.set_property_by_name("value".to_owned(), value);
+        desc.set_property_by_name(
+            "writable".to_owned(),
+            JsValue::new_bool(flags.contains(PropertyFlags::WRITABLE)),
+        );
+    }
+    desc.set_property_by_name(
+        "enumerable".to_owned(),
+        JsValue::new_bool(flags.contains(PropertyFlags::ENUMERABLE)),
+    );
+    desc.set_property_by_name(
+        "configurable".to_owned(),
+        JsValue::new_bool(flags.contains(PropertyFlags::CONFIGURABLE)),
+    );
+
+    leak_object(runtime, desc)
+}
+
+fn dispatch_object_get_own_property_descriptors(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !obj_val.is_object() {
+        // Return an empty object for non-object inputs
+        let shape = rjs_core::Shape::new(None);
+        let result = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+        return Ok(leak_object(runtime, result));
+    }
+    let ptr = match obj_val.as_ptr() {
+        Some(p) => p,
+        None => {
+            let shape = rjs_core::Shape::new(None);
+            let result = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+            return Ok(leak_object(runtime, result));
+        }
+    };
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+
+    let keys: Vec<String> = obj
+        .simple_props()
+        .keys()
+        .filter(|k| !k.starts_with("$$"))
+        .cloned()
+        .collect();
+
+    let shape = rjs_core::Shape::new(None);
+    let mut result = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+
+    for key in keys {
+        let desc_val = build_property_descriptor(runtime, obj, &key);
+        result.set_property_by_name(key, desc_val);
+    }
+
+    Ok(leak_object(runtime, result))
+}
+
+fn dispatch_object_get_own_property_names(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !obj_val.is_object() {
+        // Return empty array for non-object inputs
+        return Ok(build_array_from_vec(runtime, &[]));
+    }
+    let ptr = match obj_val.as_ptr() {
+        Some(p) => p,
+        None => return Ok(build_array_from_vec(runtime, &[])),
+    };
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+
+    let mut names: Vec<JsValue> = obj
+        .simple_props()
+        .keys()
+        .filter(|k| !k.starts_with("$$"))
+        .map(|k| methods::make_string_value(k))
+        .collect();
+    names.sort_by(|a, b| {
+        let sa = methods::js_value_to_rust_string(*a);
+        let sb = methods::js_value_to_rust_string(*b);
+        sa.cmp(&sb)
+    });
+    Ok(build_array_from_vec(runtime, &names))
+}
+
+fn dispatch_object_set_prototype_of(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let proto_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+
+    if !obj_val.is_object() {
+        return Err(JsError::Type(
+            "Object.setPrototypeOf called on non-object".into(),
+        ));
+    }
+    let ptr = obj_val
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+
+    if proto_val.is_null() {
+        // Setting prototype to null — clear the prototype chain
+        // We represent "no prototype" by not having a proto pointer
+        // For simplicity, we leave proto as-is since we can't easily clear it
+        // in the current model. The object already tracks this.
+    } else if proto_val.is_object()
+        && let Some(proto_ptr) = proto_val.as_ptr()
+    {
+        obj.set_proto(proto_ptr.cast::<JsObject>());
+    }
+
+    Ok(obj_val)
+}
+
+fn dispatch_object_is(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let a = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let b = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    Ok(JsValue::new_bool(same_value(a, b)))
+}
+
+/// SameValue comparison per ECMAScript spec: NaN === NaN is true, +0 !== -0.
+fn same_value(a: JsValue, b: JsValue) -> bool {
+    // Both undefined
+    if a.is_undefined() && b.is_undefined() {
+        return true;
+    }
+    // Both null
+    if a.is_null() && b.is_null() {
+        return true;
+    }
+    // Both numbers (int or float)
+    if a.is_number() && b.is_number() {
+        let na = value_to_number(a);
+        let nb = value_to_number(b);
+        if na.is_nan() && nb.is_nan() {
+            return true;
+        }
+        // +0 vs -0
+        if na == 0.0 && nb == 0.0 {
+            return na.is_sign_positive() == nb.is_sign_positive();
+        }
+        return na == nb;
+    }
+    // Both booleans
+    if a.is_bool() && b.is_bool() {
+        return a.as_bool() == b.as_bool();
+    }
+    // Both strings
+    if a.is_string() && b.is_string() {
+        return methods::js_value_to_rust_string(a) == methods::js_value_to_rust_string(b);
+    }
+    // Both objects — pointer identity
+    if a.is_object() && b.is_object() {
+        return a.as_ptr() == b.as_ptr();
+    }
+    false
+}
+
+fn dispatch_object_has_own(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let prop_name = args
+        .get(1)
+        .copied()
+        .map_or_else(|| "undefined".to_owned(), value_to_string);
+
+    if !obj_val.is_object() {
+        return Ok(JsValue::FALSE);
+    }
+    let ptr = match obj_val.as_ptr() {
+        Some(p) => p,
+        None => return Ok(JsValue::FALSE),
+    };
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+
+    Ok(JsValue::new_bool(obj.has_own_property_by_name(&prop_name)))
+}
+
+fn dispatch_object_freeze(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !obj_val.is_object() {
+        // Per spec, Object.freeze on a non-object returns the argument
+        return Ok(obj_val);
+    }
+    let ptr = obj_val
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+    obj.freeze();
+    Ok(obj_val)
+}
+
+fn dispatch_object_seal(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !obj_val.is_object() {
+        return Ok(obj_val);
+    }
+    let ptr = obj_val
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+    obj.seal();
+    Ok(obj_val)
+}
+
+fn dispatch_object_is_frozen(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !obj_val.is_object() {
+        // Per spec, non-objects are considered frozen
+        return Ok(JsValue::TRUE);
+    }
+    let ptr = obj_val
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    Ok(JsValue::new_bool(obj.is_frozen()))
+}
+
+fn dispatch_object_is_sealed(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !obj_val.is_object() {
+        return Ok(JsValue::TRUE);
+    }
+    let ptr = obj_val
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    Ok(JsValue::new_bool(obj.is_sealed()))
+}
+
+fn dispatch_object_prevent_extensions(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !obj_val.is_object() {
+        return Ok(obj_val);
+    }
+    let ptr = obj_val
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+    obj.prevent_extensions();
+    Ok(obj_val)
+}
+
+fn dispatch_object_is_extensible(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !obj_val.is_object() {
+        return Ok(JsValue::FALSE);
+    }
+    let ptr = obj_val
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    Ok(JsValue::new_bool(obj.is_extensible()))
+}
+
+fn dispatch_object_from_entries(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let iter_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+
+    // fromEntries expects an iterable of [key, value] pairs
+    // In our engine, handle the common case of an array of arrays
+    if iter_val.is_object()
+        && let Some(ptr) = iter_val.as_ptr()
+    {
+        let arr: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if arr.class_id() == rjs_core::CLASS_ARRAY {
+            let len = get_array_length(arr);
+            for i in 0..len {
+                if let Some(entry_val) = arr.get_own_property_by_name(&i.to_string())
+                    && entry_val.is_object()
+                    && let Some(entry_ptr) = entry_val.as_ptr()
+                {
+                    let entry: &JsObject = unsafe { &*entry_ptr.cast::<JsObject>() };
+                    let key = entry
+                        .get_own_property_by_name("0")
+                        .map_or_else(|| "undefined".to_owned(), value_to_string);
+                    let value = entry
+                        .get_own_property_by_name("1")
+                        .unwrap_or(JsValue::UNDEFINED);
+                    obj.set_property_by_name(key, value);
+                }
+            }
+        }
+    }
+
+    Ok(leak_object(runtime, obj))
+}
+
+fn dispatch_property_is_enumerable(
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let name = args
+        .first()
+        .copied()
+        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    if let Some(ptr) = receiver.as_ptr()
+        && receiver.is_object()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if !obj.has_own_property_by_name(&name) {
+            return Ok(JsValue::FALSE);
+        }
+        let flags = obj.get_property_flags(&name);
+        return Ok(JsValue::new_bool(flags.contains(PropertyFlags::ENUMERABLE)));
+    }
+    Ok(JsValue::FALSE)
+}
+
+fn dispatch_is_prototype_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !target.is_object() || !receiver.is_object() {
+        return Ok(JsValue::FALSE);
+    }
+    let receiver_ptr = receiver.as_ptr().map(|p| p.cast::<JsObject>());
+    if receiver_ptr.is_none() {
+        return Ok(JsValue::FALSE);
+    }
+    let receiver_ptr = receiver_ptr.ok_or_else(|| JsError::Type("not an object".into()))?;
+    let target_ptr = target
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let mut current: &JsObject = unsafe { &*target_ptr.cast::<JsObject>() };
+
+    // Walk the prototype chain of `target` looking for `receiver`
+    loop {
+        match current.get_proto() {
+            Some(proto_ptr) if proto_ptr == receiver_ptr => return Ok(JsValue::TRUE),
+            Some(proto_ptr) => current = unsafe { &*proto_ptr },
+            None => return Ok(JsValue::FALSE),
+        }
+    }
 }
 
 fn dispatch_object_get_prototype_of(args: &[JsValue]) -> Result<JsValue, JsError> {
@@ -4940,11 +5582,21 @@ fn dispatch_object_assign(args: &[JsValue]) -> Result<JsValue, JsError> {
             && let Some(src_ptr) = source_val.as_ptr()
         {
             let src: &JsObject = unsafe { &*src_ptr.cast::<JsObject>() };
+            // Collect enumerable own properties
+            let entries: Vec<(String, JsValue)> = src
+                .simple_props()
+                .iter()
+                .filter(|(k, _)| {
+                    !k.starts_with("$$")
+                        && src
+                            .get_property_flags(k)
+                            .contains(PropertyFlags::ENUMERABLE)
+                })
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
             let target_obj: &mut JsObject = unsafe { &mut *target_ptr.cast::<JsObject>() };
-            for (key, val) in src.simple_props() {
-                if !key.starts_with("$$") {
-                    target_obj.set_property_by_name(key.clone(), *val);
-                }
+            for (key, val) in entries {
+                target_obj.set_property_by_name(key, val);
             }
         }
     }

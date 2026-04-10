@@ -222,14 +222,11 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "String.prototype.matchAll",
     "globalThis",
     "FinalizationRegistry",
-    "Object.fromEntries",
-    "Object.is",
     "well-formed-json-stringify",
     "top-level-await",
     "import-assertions",
     "json-modules",
     "AggregateError",
-    "Object.hasOwn",
 ];
 
 /// Flags that cause a test to be skipped.

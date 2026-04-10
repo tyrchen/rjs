@@ -583,6 +583,10 @@ pub struct JsObject {
     /// property access before the full atom-based property system is wired
     /// through the entire pipeline.
     simple_props: HashMap<String, JsValue>,
+    /// Per-property attribute flags for `simple_props`. Properties not present
+    /// in this map default to `PropertyFlags::DEFAULT_DATA` (configurable,
+    /// enumerable, writable).
+    simple_prop_flags: HashMap<String, PropertyFlags>,
     /// Prototype chain link. Points to the prototype object, if any.
     /// Uses a raw pointer because the GC manages object lifetimes.
     proto: Option<*mut JsObject>,
@@ -605,6 +609,7 @@ impl JsObject {
             extensible: true,
             data: ObjectData::None,
             simple_props: HashMap::new(),
+            simple_prop_flags: HashMap::new(),
             proto: None,
             buffer_bytes: None,
         }
@@ -621,6 +626,7 @@ impl JsObject {
             extensible: true,
             data,
             simple_props: HashMap::new(),
+            simple_prop_flags: HashMap::new(),
             proto: None,
             buffer_bytes: None,
         }
@@ -832,6 +838,117 @@ impl JsObject {
     #[inline]
     pub fn get_proto(&self) -> Option<*mut JsObject> {
         self.proto
+    }
+
+    /// Get the property flags for a named property. Returns
+    /// `PropertyFlags::DEFAULT_DATA` if no explicit flags have been set.
+    #[inline]
+    pub fn get_property_flags(&self, name: &str) -> PropertyFlags {
+        self.simple_prop_flags
+            .get(name)
+            .copied()
+            .unwrap_or(PropertyFlags::DEFAULT_DATA)
+    }
+
+    /// Set property flags for a named property.
+    #[inline]
+    pub fn set_property_flags(&mut self, name: String, flags: PropertyFlags) {
+        self.simple_prop_flags.insert(name, flags);
+    }
+
+    /// Set a property with explicit flags. If the property already exists and
+    /// is non-configurable, the operation may be constrained per the spec.
+    pub fn set_property_with_flags(&mut self, name: String, value: JsValue, flags: PropertyFlags) {
+        self.simple_props.insert(name.clone(), value);
+        self.simple_prop_flags.insert(name, flags);
+    }
+
+    /// Remove a property by name. Returns `true` if the property existed and
+    /// was configurable (i.e. the deletion succeeded).
+    pub fn delete_property_by_name(&mut self, name: &str) -> bool {
+        let flags = self.get_property_flags(name);
+        if !flags.contains(PropertyFlags::CONFIGURABLE) && self.simple_props.contains_key(name) {
+            return false;
+        }
+        self.simple_props.remove(name);
+        self.simple_prop_flags.remove(name);
+        true
+    }
+
+    /// Get a reference to the property flags map.
+    #[inline]
+    pub fn simple_prop_flags(&self) -> &HashMap<String, PropertyFlags> {
+        &self.simple_prop_flags
+    }
+
+    /// Freeze this object: make all own properties non-writable and
+    /// non-configurable, then prevent extensions.
+    pub fn freeze(&mut self) {
+        let keys: Vec<String> = self.simple_props.keys().cloned().collect();
+        for key in keys {
+            // Remove WRITABLE and CONFIGURABLE from existing flags
+            let existing = self.get_property_flags(&key);
+            let new_flags = PropertyFlags::from_raw(
+                existing.bits()
+                    & !(PropertyFlags::WRITABLE.bits() | PropertyFlags::CONFIGURABLE.bits()),
+            );
+            self.simple_prop_flags.insert(key, new_flags);
+        }
+        self.extensible = false;
+    }
+
+    /// Seal this object: make all own properties non-configurable, then
+    /// prevent extensions.
+    pub fn seal(&mut self) {
+        let keys: Vec<String> = self.simple_props.keys().cloned().collect();
+        for key in keys {
+            let existing = self.get_property_flags(&key);
+            let new_flags =
+                PropertyFlags::from_raw(existing.bits() & !PropertyFlags::CONFIGURABLE.bits());
+            self.simple_prop_flags.insert(key, new_flags);
+        }
+        self.extensible = false;
+    }
+
+    /// Check if this object is frozen: non-extensible with all properties
+    /// non-writable and non-configurable.
+    pub fn is_frozen(&self) -> bool {
+        if self.extensible {
+            return false;
+        }
+        self.simple_props.keys().all(|key| {
+            let flags = self.get_property_flags(key);
+            !flags.contains(PropertyFlags::CONFIGURABLE) && !flags.contains(PropertyFlags::WRITABLE)
+        })
+    }
+
+    /// Check if this object is sealed: non-extensible with all properties
+    /// non-configurable.
+    pub fn is_sealed(&self) -> bool {
+        if self.extensible {
+            return false;
+        }
+        self.simple_props.keys().all(|key| {
+            let flags = self.get_property_flags(key);
+            !flags.contains(PropertyFlags::CONFIGURABLE)
+        })
+    }
+
+    /// Return all own string-keyed property names (including non-enumerable).
+    pub fn own_property_names(&self) -> Vec<String> {
+        self.simple_props.keys().cloned().collect()
+    }
+
+    /// Return own enumerable string-keyed property names.
+    pub fn own_enumerable_keys(&self) -> Vec<String> {
+        self.simple_props
+            .keys()
+            .filter(|k| {
+                let flags = self.get_property_flags(k);
+                flags.contains(PropertyFlags::ENUMERABLE)
+            })
+            .cloned()
+            .collect()
     }
 }
 
