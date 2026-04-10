@@ -76,13 +76,16 @@ enum BindingPattern {
 }
 
 /// Pre-compiled default expression for a destructuring binding. Carries the
-/// bytecode together with the constants and nested functions it references so
-/// that the bytecodes can be relocated into an inner function scope.
+/// bytecode together with any nested functions it references. Constants are
+/// kept in the enclosing function's constant pool so bytecode indices are
+/// already absolute and need no relocation.
 #[derive(Debug, Clone)]
 struct DefaultBytecode {
     code: Vec<u8>,
-    constants: Vec<JsValue>,
     functions: Vec<ParsedFunction>,
+    /// Original starting index of the captured functions in the enclosing
+    /// function table, used to compute a relocation delta on re-emission.
+    func_start: usize,
 }
 
 /// A single element of an array destructuring pattern.
@@ -104,13 +107,33 @@ struct ObjectPatternProperty {
     key: String,
     target: BindingTarget,
     default: Option<DefaultBytecode>,
+    /// Pre-compiled bytecode for a computed property key (`[expr]`). When
+    /// present, the `key` field is a placeholder and should be ignored; the
+    /// bytecode leaves the computed key value on the stack.
+    computed_key_bytecode: Option<Vec<u8>>,
 }
 
-/// The target of a destructuring binding: an identifier or a nested pattern.
+/// The target of a destructuring binding: an identifier, nested pattern, or
+/// member expression (only valid in assignment destructuring, not declarations).
 #[derive(Debug, Clone)]
 enum BindingTarget {
     Ident(String),
     Pattern(Box<BindingPattern>),
+    /// A pre-compiled member expression target (e.g. `x.y` or `x[0]`).
+    /// The bytecode pushes `... obj` (for property access) or
+    /// `... obj key` (for element access) onto the stack. Constants
+    /// referenced by the bytecode remain in the enclosing function's
+    /// constant pool, so indices are valid without adjustment.
+    MemberExpr {
+        /// Bytecode to evaluate everything except the final get.
+        object_bytecode: Vec<u8>,
+        /// `true` when the target ends with `GetElem` (computed), `false`
+        /// for `GetProp` (named).
+        is_elem: bool,
+        /// For named access (`GetProp`), the constant pool atom index of
+        /// the property name.
+        prop_atom: u32,
+    },
 }
 
 /// Bytecode opcodes emitted by the parser.
@@ -959,9 +982,34 @@ impl<'src> Parser<'src> {
             let name = name.clone();
             self.check_strict_reserved_word(&name)?;
             self.advance()?;
-            Ok(name)
-        } else if self.strict_mode {
-            // In strict mode, `let`, `yield`, and `await` cannot be identifiers.
+            return Ok(name);
+        }
+        // Contextual keywords that are always valid as identifiers
+        // (they are not reserved words in any mode).
+        match &self.current {
+            Token::Get => {
+                self.advance()?;
+                return Ok("get".to_owned());
+            }
+            Token::Set => {
+                self.advance()?;
+                return Ok("set".to_owned());
+            }
+            Token::Of => {
+                self.advance()?;
+                return Ok("of".to_owned());
+            }
+            Token::From => {
+                self.advance()?;
+                return Ok("from".to_owned());
+            }
+            Token::As => {
+                self.advance()?;
+                return Ok("as".to_owned());
+            }
+            _ => {}
+        }
+        if self.strict_mode {
             match &self.current {
                 Token::Let => {
                     self.advance()?;
@@ -978,8 +1026,6 @@ impl<'src> Parser<'src> {
                 _ => Err(self.error_expected("identifier")),
             }
         } else {
-            // In non-strict mode, contextual keywords `yield`, `await`, and `let`
-            // are valid identifiers (outside of generators / async / module code).
             match &self.current {
                 Token::Yield => {
                     self.advance()?;
@@ -992,6 +1038,10 @@ impl<'src> Parser<'src> {
                 Token::Let => {
                     self.advance()?;
                     Ok("let".to_owned())
+                }
+                Token::Async => {
+                    self.advance()?;
+                    Ok("async".to_owned())
                 }
                 _ => Err(self.error_expected("identifier")),
             }
@@ -1348,9 +1398,9 @@ impl<'src> Parser<'src> {
             self.parse_expression()?;
             self.expect(&Token::RParen)?;
             if is_in {
-                self.emit_for_in_body_destructured(loop_idx, &pattern)?;
+                self.emit_for_in_body_destructured(loop_idx, &pattern, false)?;
             } else {
-                self.emit_for_of_body_destructured(loop_idx, &pattern)?;
+                self.emit_for_of_body_destructured(loop_idx, &pattern, false)?;
             }
             return Ok(Some(()));
         }
@@ -1411,10 +1461,14 @@ impl<'src> Parser<'src> {
         let saved_locals_len = self.locals.len();
         let saved_next_local = self.next_local;
 
+        // Use assignment-pattern parsing which accepts member expression
+        // targets (e.g. `for ([x.y] of ...)`) since these are bare patterns
+        // not variable declarations.
+        let saved_const_len = self.constants.len();
         let pattern = if self.check(&Token::LBracket) {
-            self.parse_array_pattern()?
+            self.parse_array_assign_pattern()?
         } else {
-            self.parse_object_pattern()?
+            self.parse_object_assign_pattern()?
         };
 
         let is_in = self.check(&Token::In);
@@ -1426,6 +1480,7 @@ impl<'src> Parser<'src> {
             self.previous = saved_previous;
             self.had_newline = saved_had_newline;
             self.bytecode.truncate(saved_bc_len);
+            self.constants.truncate(saved_const_len);
             self.locals.truncate(saved_locals_len);
             self.next_local = saved_next_local;
             return Ok(None);
@@ -1436,9 +1491,9 @@ impl<'src> Parser<'src> {
         self.parse_expression()?;
         self.expect(&Token::RParen)?;
         if is_in {
-            self.emit_for_in_body_destructured(loop_idx, &pattern)?;
+            self.emit_for_in_body_destructured(loop_idx, &pattern, true)?;
         } else {
-            self.emit_for_of_body_destructured(loop_idx, &pattern)?;
+            self.emit_for_of_body_destructured(loop_idx, &pattern, true)?;
         }
         Ok(Some(()))
     }
@@ -1656,10 +1711,13 @@ impl<'src> Parser<'src> {
 
     /// Emit for-of body with destructuring. On entry, the iterated value is on
     /// the stack. Each iteration destructures the value into the pattern bindings.
+    /// When `is_assignment` is true, targets are existing variables/member exprs
+    /// (using `compile_assign_destructuring`); otherwise they are new declarations.
     fn emit_for_of_body_destructured(
         &mut self,
         loop_idx: u16,
         pattern: &BindingPattern,
+        is_assignment: bool,
     ) -> Result<(), ParseError> {
         self.emit_op(Op::GetIterator);
         let iter_slot = self.declare_anonymous_local();
@@ -1686,7 +1744,11 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::Pop);
 
         // Destructure the value stored in loop_idx.
-        self.compile_destructuring(pattern, loop_idx)?;
+        if is_assignment {
+            self.compile_assign_destructuring(pattern, loop_idx)?;
+        } else {
+            self.compile_destructuring(pattern, loop_idx)?;
+        }
 
         let continue_label = self.emit_label();
         self.loop_stack.push(LoopContext {
@@ -1716,6 +1778,7 @@ impl<'src> Parser<'src> {
         &mut self,
         loop_idx: u16,
         pattern: &BindingPattern,
+        is_assignment: bool,
     ) -> Result<(), ParseError> {
         let obj_slot = self.declare_anonymous_local();
         self.emit_op(Op::SetLocal);
@@ -1775,7 +1838,11 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::Pop);
 
         // Destructure the value stored in loop_idx.
-        self.compile_destructuring(pattern, loop_idx)?;
+        if is_assignment {
+            self.compile_assign_destructuring(pattern, loop_idx)?;
+        } else {
+            self.compile_destructuring(pattern, loop_idx)?;
+        }
 
         let continue_label = self.emit_label();
         self.loop_stack.push(LoopContext {
@@ -2656,10 +2723,10 @@ impl<'src> Parser<'src> {
         is_generator: bool,
     ) -> Result<ParsedFunction, ParseError> {
         self.expect(&Token::LParen)?;
-        let params = self.parse_parameter_list()?;
-        self.expect(&Token::RParen)?;
 
-        // Save outer parser state
+        // Save outer parser state BEFORE parsing parameters so that
+        // destructuring default expressions are compiled with the inner
+        // function's constant pool (avoiding cross-scope index mismatches).
         let outer_bytecode = std::mem::take(&mut self.bytecode);
         let outer_constants = std::mem::take(&mut self.constants);
         let outer_template_entries = std::mem::take(&mut self.template_entries);
@@ -2682,6 +2749,9 @@ impl<'src> Parser<'src> {
         self.functions = Vec::new();
         self.loop_stack = Vec::new();
         self.function_depth += 1;
+
+        let params = self.parse_parameter_list()?;
+        self.expect(&Token::RParen)?;
 
         // Declare parameters as locals in the new scope. For destructuring
         // patterns, allocate an anonymous slot for the argument.
@@ -3736,9 +3806,13 @@ impl<'src> Parser<'src> {
             }
 
             if field.kind == ClassElementKind::PrivateField {
-                // Use DefinePrivateField
+                // Use DefinePrivateField — re-intern the private name in this
+                // function's own constant pool since `field.name_atom` refers to
+                // the outer (class-body) constant pool which is inaccessible here.
+                let private_key = format!("$$private_{}", field.name);
+                let atom = self.add_string_constant(&private_key);
                 self.emit_op(Op::DefinePrivateField);
-                self.emit_u32(field.name_atom);
+                self.emit_u32(atom);
             } else {
                 // SetProp
                 let atom = self.add_string_constant(&field.name);
@@ -3822,8 +3896,12 @@ impl<'src> Parser<'src> {
                         self.bytecode.extend_from_slice(&adjusted);
                     }
                     if elem.kind == ClassElementKind::StaticPrivateField {
+                        // Re-intern the private name into this function's
+                        // constant pool (same issue as synthesize_field_init).
+                        let private_key = format!("$$private_{}", elem.name);
+                        let atom = self.add_string_constant(&private_key);
                         self.emit_op(Op::DefinePrivateField);
-                        self.emit_u32(elem.name_atom);
+                        self.emit_u32(atom);
                     } else {
                         let atom = self.add_string_constant(&elem.name);
                         self.emit_op(Op::SetProp);
@@ -5218,6 +5296,24 @@ impl<'src> Parser<'src> {
                 self.emit_load_name(&name);
                 Ok(())
             }
+            // Contextual keywords used as variable references
+            Token::Get | Token::Set | Token::Of | Token::From | Token::As => {
+                let name = match &self.current {
+                    Token::Get => "get",
+                    Token::Set => "set",
+                    Token::Of => "of",
+                    Token::From => "from",
+                    Token::As => "as",
+                    _ => unreachable!(),
+                }
+                .to_owned();
+                self.advance()?;
+                if self.check(&Token::Arrow) {
+                    return self.parse_arrow_function(vec![name]);
+                }
+                self.emit_load_name(&name);
+                Ok(())
+            }
             Token::LParen => {
                 // Could be: (expr), or (params) => body
                 // Try to detect arrow function by peeking
@@ -6161,15 +6257,173 @@ impl<'src> Parser<'src> {
     }
 
     /// Parse array pattern for assignment (targets are assignment targets, not declarations).
+    /// Unlike declaration patterns, assignment targets may also be member
+    /// expressions such as `x.y` or `x[0]`.
     fn parse_array_assign_pattern(&mut self) -> Result<BindingPattern, ParseError> {
-        // Reuse the existing parse_array_pattern which creates BindingTargets.
-        // For assignment patterns, the targets refer to existing variables.
-        self.parse_array_pattern()
+        self.expect(&Token::LBracket)?;
+        let mut elements: Vec<ArrayPatternElement> = Vec::new();
+        let mut rest: Option<Box<BindingTarget>> = None;
+
+        while !self.check(&Token::RBracket) {
+            if self.eat(&Token::Comma)? {
+                elements.push(ArrayPatternElement::Hole);
+                continue;
+            }
+            if self.eat(&Token::DotDotDot)? {
+                let target = self.parse_assign_target()?;
+                rest = Some(Box::new(target));
+                break;
+            }
+            let target = self.parse_assign_target()?;
+            let default = if self.eat(&Token::Eq)? {
+                self.parse_default_bytecode()?
+            } else {
+                None
+            };
+            elements.push(ArrayPatternElement::Element { target, default });
+
+            if !self.eat(&Token::Comma)? {
+                break;
+            }
+        }
+        self.expect(&Token::RBracket)?;
+        Ok(BindingPattern::Array { elements, rest })
     }
 
     /// Parse object pattern for assignment (targets are assignment targets).
     fn parse_object_assign_pattern(&mut self) -> Result<BindingPattern, ParseError> {
-        self.parse_object_pattern()
+        self.expect(&Token::LBrace)?;
+        let mut properties: Vec<ObjectPatternProperty> = Vec::new();
+        let mut rest: Option<String> = None;
+
+        while !self.check(&Token::RBrace) {
+            if self.eat(&Token::DotDotDot)? {
+                let name = self.expect_identifier()?;
+                rest = Some(name);
+                break;
+            }
+            let (key, computed_key_bytecode) = if self.eat(&Token::LBracket)? {
+                let bc_start = self.bytecode.len();
+                self.parse_assignment_expr()?;
+                let computed_bc = self.bytecode[bc_start..].to_vec();
+                self.bytecode.truncate(bc_start);
+                self.expect(&Token::RBracket)?;
+                ("__computed__".to_owned(), Some(computed_bc))
+            } else {
+                let k = self.parse_destructuring_property_key()?;
+                (k, None)
+            };
+
+            let target = if self.eat(&Token::Colon)? {
+                self.parse_assign_target()?
+            } else {
+                BindingTarget::Ident(key.clone())
+            };
+            let default = if self.eat(&Token::Eq)? {
+                self.parse_default_bytecode()?
+            } else {
+                None
+            };
+            properties.push(ObjectPatternProperty {
+                key,
+                target,
+                default,
+                computed_key_bytecode,
+            });
+
+            if !self.eat(&Token::Comma)? {
+                break;
+            }
+        }
+        self.expect(&Token::RBrace)?;
+        Ok(BindingPattern::Object { properties, rest })
+    }
+
+    /// Parse an assignment target for destructuring assignment. Accepts
+    /// identifiers, nested patterns, and member expressions (`x.y`, `x[0]`).
+    fn parse_assign_target(&mut self) -> Result<BindingTarget, ParseError> {
+        if self.check(&Token::LBracket) {
+            // At the start of a target, `[` introduces a nested array
+            // destructuring pattern (not a computed member expression).
+            let pat = self.parse_array_assign_pattern()?;
+            return Ok(BindingTarget::Pattern(Box::new(pat)));
+        }
+        if self.check(&Token::LBrace) {
+            let pat = self.parse_object_assign_pattern()?;
+            return Ok(BindingTarget::Pattern(Box::new(pat)));
+        }
+
+        // Try parsing as an identifier, possibly followed by member access.
+        if let Token::Ident(name) = &self.current {
+            let name = name.clone();
+            self.advance()?;
+
+            if !self.check(&Token::Dot) && !self.check(&Token::LBracket) {
+                return Ok(BindingTarget::Ident(name));
+            }
+
+            // Member expression chain (e.g. `x.y`, `x[0]`, `a.b.c`).
+            // Emit all the bytecode, including the final GetProp/GetElem.
+            // Then strip the last GetProp/GetElem from the captured bytecode
+            // so that compile_assign_target can emit SetProp/SetElem instead.
+            let bc_start = self.bytecode.len();
+            if let Some(idx) = self.resolve_local(&name) {
+                self.emit_op(Op::GetLocal);
+                self.emit_u16(idx);
+            } else {
+                let atom = self.add_string_constant(&name);
+                self.emit_op(Op::GetGlobal);
+                self.emit_u32(atom);
+            }
+
+            let mut last_is_elem = false;
+            let mut last_prop_atom: u32 = 0;
+            let mut bc_before_last_accessor = self.bytecode.len();
+
+            loop {
+                if self.eat(&Token::Dot)? {
+                    bc_before_last_accessor = self.bytecode.len();
+                    let prop = self.expect_identifier_or_keyword()?;
+                    last_prop_atom = self.add_string_constant(&prop);
+                    last_is_elem = false;
+                    self.emit_op(Op::GetProp);
+                    self.emit_u32(last_prop_atom);
+                } else if self.eat(&Token::LBracket)? {
+                    bc_before_last_accessor = self.bytecode.len();
+                    self.parse_assignment_expr()?;
+                    last_is_elem = true;
+                    self.emit_op(Op::GetElem);
+                    self.expect(&Token::RBracket)?;
+                } else {
+                    break;
+                }
+            }
+
+            // Strip the last GetProp/GetElem. For named access, this is
+            // `GetProp <u32>` (5 bytes). For elem access, this is `GetElem`
+            // (1 byte), but the key expression bytecode is already in the
+            // captured range and must remain.
+            let object_bytecode = if last_is_elem {
+                // Remove trailing GetElem (1 byte); keep key expression
+                let end = self.bytecode.len() - 1; // skip GetElem byte
+                self.bytecode[bc_start..end].to_vec()
+            } else {
+                // Remove trailing GetProp + u32 atom (5 bytes)
+                self.bytecode[bc_start..bc_before_last_accessor].to_vec()
+            };
+            self.bytecode.truncate(bc_start);
+
+            return Ok(BindingTarget::MemberExpr {
+                object_bytecode,
+                is_elem: last_is_elem,
+                prop_atom: last_prop_atom,
+            });
+        }
+
+        // Handle keywords-as-identifiers for non-strict mode
+        let name = self.expect_identifier()?;
+        self.check_strict_binding_name(&name)?;
+        Ok(BindingTarget::Ident(name))
     }
 
     /// Emit destructuring assignment code. Unlike `compile_destructuring` which
@@ -6201,9 +6455,14 @@ impl<'src> Parser<'src> {
                 for p in properties {
                     self.emit_op(Op::GetLocal);
                     self.emit_u16(source_slot);
-                    let key_idx = self.add_string_constant(&p.key);
-                    self.emit_op(Op::GetProp);
-                    self.emit_u32(key_idx);
+                    if let Some(ref computed_bc) = p.computed_key_bytecode {
+                        self.bytecode.extend_from_slice(computed_bc);
+                        self.emit_op(Op::GetElem);
+                    } else {
+                        let key_idx = self.add_string_constant(&p.key);
+                        self.emit_op(Op::GetProp);
+                        self.emit_u32(key_idx);
+                    }
                     self.emit_default_if_undefined(p.default.as_ref());
                     self.compile_assign_target(&p.target)?;
                 }
@@ -6238,6 +6497,42 @@ impl<'src> Parser<'src> {
                 self.emit_u16(slot);
                 self.emit_op(Op::Pop);
                 self.compile_assign_destructuring(pat, slot)
+            }
+            BindingTarget::MemberExpr {
+                object_bytecode,
+                is_elem,
+                prop_atom,
+            } => {
+                // Value to assign is on TOS. Save it to a temp local, emit
+                // the object (and key for elem access), push value, then
+                // SetProp/SetElem.
+                let tmp = self.declare_anonymous_local();
+                self.emit_op(Op::SetLocal);
+                self.emit_u16(tmp);
+                self.emit_op(Op::Pop);
+
+                // Emit the object evaluation bytecode. For named access this
+                // leaves `... obj` on the stack. For element access it leaves
+                // `... obj key`.
+                self.bytecode.extend_from_slice(object_bytecode);
+
+                // Push the saved value
+                self.emit_op(Op::GetLocal);
+                self.emit_u16(tmp);
+
+                if *is_elem {
+                    // Stack: ... obj key value
+                    // SetElem pops value, key, obj; pushes value
+                    self.emit_op(Op::SetElem);
+                    self.emit_op(Op::Pop);
+                } else {
+                    // Stack: ... obj value
+                    // SetProp pops value, obj; pushes value
+                    self.emit_op(Op::SetProp);
+                    self.emit_u32(*prop_atom);
+                    self.emit_op(Op::Pop);
+                }
+                Ok(())
             }
         }
     }
@@ -6280,6 +6575,58 @@ impl<'src> Parser<'src> {
 
     /// Parse an object destructuring pattern: `{x, y: alias, z = 1, ...rest}`.
     /// Assumes current token is `{`.
+    /// Parse a property key in a destructuring pattern. Handles identifiers,
+    /// strings, numbers, and contextual keywords (`get`, `set`, `of`, etc.).
+    fn parse_destructuring_property_key(&mut self) -> Result<String, ParseError> {
+        match &self.current {
+            Token::Ident(s) => {
+                let s = s.clone();
+                self.advance()?;
+                Ok(s)
+            }
+            Token::String(s) => {
+                let s = s.clone();
+                self.advance()?;
+                Ok(s)
+            }
+            Token::Number(n) | Token::LegacyOctal(n) => {
+                let s = format!("{n}");
+                self.advance()?;
+                Ok(s)
+            }
+            Token::Get => {
+                self.advance()?;
+                Ok("get".to_owned())
+            }
+            Token::Set => {
+                self.advance()?;
+                Ok("set".to_owned())
+            }
+            Token::Of => {
+                self.advance()?;
+                Ok("of".to_owned())
+            }
+            Token::As => {
+                self.advance()?;
+                Ok("as".to_owned())
+            }
+            Token::From => {
+                self.advance()?;
+                Ok("from".to_owned())
+            }
+            Token::Async => {
+                self.advance()?;
+                Ok("async".to_owned())
+            }
+            tok if tok.is_keyword() => {
+                let s = format!("{tok:?}").to_lowercase();
+                self.advance()?;
+                Ok(s)
+            }
+            _ => Err(self.error_expected("property name in destructuring pattern")),
+        }
+    }
+
     fn parse_object_pattern(&mut self) -> Result<BindingPattern, ParseError> {
         self.expect(&Token::LBrace)?;
         let mut properties: Vec<ObjectPatternProperty> = Vec::new();
@@ -6291,28 +6638,64 @@ impl<'src> Parser<'src> {
                 rest = Some(name);
                 break;
             }
-            let key = match &self.current {
-                Token::Ident(s) => {
-                    let s = s.clone();
-                    self.advance()?;
-                    s
-                }
-                Token::String(s) => {
-                    let s = s.clone();
-                    self.advance()?;
-                    s
-                }
-                Token::Number(n) | Token::LegacyOctal(n) => {
-                    let s = format!("{n}");
-                    self.advance()?;
-                    s
-                }
-                tok if tok.is_keyword() => {
-                    let s = format!("{tok:?}").to_lowercase();
-                    self.advance()?;
-                    s
-                }
-                _ => return Err(self.error_expected("property name in destructuring pattern")),
+            // Handle computed property keys: { [expr]: target }
+            let (key, computed_key_bytecode) = if self.eat(&Token::LBracket)? {
+                let bc_start = self.bytecode.len();
+                self.parse_assignment_expr()?;
+                let computed_bc = self.bytecode[bc_start..].to_vec();
+                self.bytecode.truncate(bc_start);
+                self.expect(&Token::RBracket)?;
+                ("__computed__".to_owned(), Some(computed_bc))
+            } else {
+                let k = match &self.current {
+                    Token::Ident(s) => {
+                        let s = s.clone();
+                        self.advance()?;
+                        s
+                    }
+                    Token::String(s) => {
+                        let s = s.clone();
+                        self.advance()?;
+                        s
+                    }
+                    Token::Number(n) | Token::LegacyOctal(n) => {
+                        let s = format!("{n}");
+                        self.advance()?;
+                        s
+                    }
+                    // Contextual keywords valid as property names
+                    Token::Get => {
+                        self.advance()?;
+                        "get".to_owned()
+                    }
+                    Token::Set => {
+                        self.advance()?;
+                        "set".to_owned()
+                    }
+                    Token::Of => {
+                        self.advance()?;
+                        "of".to_owned()
+                    }
+                    Token::As => {
+                        self.advance()?;
+                        "as".to_owned()
+                    }
+                    Token::From => {
+                        self.advance()?;
+                        "from".to_owned()
+                    }
+                    Token::Async => {
+                        self.advance()?;
+                        "async".to_owned()
+                    }
+                    tok if tok.is_keyword() => {
+                        let s = format!("{tok:?}").to_lowercase();
+                        self.advance()?;
+                        s
+                    }
+                    _ => return Err(self.error_expected("property name in destructuring pattern")),
+                };
+                (k, None)
             };
 
             let target = if self.eat(&Token::Colon)? {
@@ -6330,6 +6713,7 @@ impl<'src> Parser<'src> {
                 key,
                 target,
                 default,
+                computed_key_bytecode,
             });
 
             if !self.eat(&Token::Comma)? {
@@ -6388,15 +6772,19 @@ impl<'src> Parser<'src> {
                 for p in properties {
                     self.emit_op(Op::GetLocal);
                     self.emit_u16(source_slot);
-                    let key_idx = self.add_string_constant(&p.key);
-                    self.emit_op(Op::GetProp);
-                    self.emit_u32(key_idx);
+                    if let Some(ref computed_bc) = p.computed_key_bytecode {
+                        // Computed key: emit the expression, then GetElem
+                        self.bytecode.extend_from_slice(computed_bc);
+                        self.emit_op(Op::GetElem);
+                    } else {
+                        let key_idx = self.add_string_constant(&p.key);
+                        self.emit_op(Op::GetProp);
+                        self.emit_u32(key_idx);
+                    }
                     self.emit_default_if_undefined(p.default.as_ref());
                     self.compile_target_assign(&p.target)?;
                 }
                 if let Some(rest_name) = rest {
-                    // Create a new object with all properties from source except
-                    // the keys already destructured.
                     self.emit_object_rest(source_slot, properties, rest_name)?;
                 }
             }
@@ -6409,76 +6797,25 @@ impl<'src> Parser<'src> {
     /// the captured `DefaultBytecode`.
     fn parse_default_bytecode(&mut self) -> Result<Option<DefaultBytecode>, ParseError> {
         let bc_start = self.bytecode.len();
-        let const_start = self.constants.len();
         let func_start = self.functions.len();
         self.parse_assignment_expr()?;
         let code = self.bytecode[bc_start..].to_vec();
         self.bytecode.truncate(bc_start);
-        let constants = self.constants[const_start..].to_vec();
-        self.constants.truncate(const_start);
+        // Keep constants in the pool — don't truncate them. The bytecodes
+        // use absolute indices into the current constant pool and since
+        // `emit_default_if_undefined` re-emits within the same function
+        // scope in the common case, the indices remain valid. For cross-
+        // scope emission (e.g. class field init), the field_init_bytecode
+        // path already handles constant relocation separately.
+        //
+        // Captured functions DO need to be removed since their indices
+        // may shift when other functions are added between capture and emit.
         let functions = self.functions[func_start..].to_vec();
         self.functions.truncate(func_start);
-        // Normalize the captured bytecodes: adjust constant and function indices
-        // so they start from 0, since `adjust_bytecode` in emit_default_if_undefined
-        // will add the target pool offset.
-        let normalized = if const_start > 0 || func_start > 0 {
-            let mut out = code.clone();
-            let mut pc = 0;
-            while pc < out.len() {
-                let op = out[pc];
-                pc += 1;
-                match op {
-                    // Opcodes with u32 constant pool index
-                    1 | 9 | 10 | 11 | 12 | 124 | 125 | 126 | 127 | 128 | 129 => {
-                        if pc + 4 <= out.len() {
-                            let idx = u32::from_le_bytes([
-                                out[pc],
-                                out[pc + 1],
-                                out[pc + 2],
-                                out[pc + 3],
-                            ]);
-                            #[allow(clippy::cast_possible_truncation)]
-                            let new_idx = idx.wrapping_sub(const_start as u32);
-                            let bytes = new_idx.to_le_bytes();
-                            out[pc..pc + 4].copy_from_slice(&bytes);
-                            pc += 4;
-                        }
-                    }
-                    // MakeClosure (93) and ClassCreate (120) with u32 func index
-                    93 | 120 => {
-                        if pc + 4 <= out.len() {
-                            let idx = u32::from_le_bytes([
-                                out[pc],
-                                out[pc + 1],
-                                out[pc + 2],
-                                out[pc + 3],
-                            ]);
-                            #[allow(clippy::cast_possible_truncation)]
-                            let new_idx = idx.wrapping_sub(func_start as u32);
-                            let bytes = new_idx.to_le_bytes();
-                            out[pc..pc + 4].copy_from_slice(&bytes);
-                            pc += 4;
-                        }
-                    }
-                    // Opcodes with u16 operand
-                    7 | 8 | 70 | 71 | 91 => {
-                        pc += 2;
-                    }
-                    // Opcodes with i32 operand (jumps)
-                    60 | 61 | 62 | 100 | 110 => {
-                        pc += 4;
-                    }
-                    _ => {}
-                }
-            }
-            out
-        } else {
-            code
-        };
         Ok(Some(DefaultBytecode {
-            code: normalized,
-            constants,
+            code,
             functions,
+            func_start,
         }))
     }
 
@@ -6497,14 +6834,18 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::JumpIfFalse);
         self.emit_jump_placeholder(skip_label);
         self.emit_op(Op::Pop);
-        // Re-emit the default bytecodes, adjusting constant and function indices
-        // so they reference the current scope's pools.
-        let const_offset = self.constants.len();
-        self.constants.extend_from_slice(&default.constants);
-        let func_offset = self.functions.len();
+        // Re-emit the default bytecodes. Constants are kept in the enclosing
+        // pool so their indices are already correct — no constant relocation.
+        // Only functions need relocation since their indices may have shifted.
+        let func_new_start = self.functions.len();
         self.functions.extend(default.functions.iter().cloned());
-        let adjusted = adjust_bytecode(&default.code, const_offset, func_offset);
-        self.bytecode.extend_from_slice(&adjusted);
+        let func_delta = func_new_start.wrapping_sub(default.func_start);
+        if func_delta != 0 {
+            let adjusted = adjust_bytecode(&default.code, 0, func_delta);
+            self.bytecode.extend_from_slice(&adjusted);
+        } else {
+            self.bytecode.extend_from_slice(&default.code);
+        }
         self.patch_label(skip_label);
     }
 
@@ -6526,6 +6867,11 @@ impl<'src> Parser<'src> {
                 self.emit_u16(slot);
                 self.emit_op(Op::Pop);
                 self.compile_destructuring(pat, slot)
+            }
+            BindingTarget::MemberExpr { .. } => {
+                // MemberExpr should not appear in declaration patterns;
+                // delegate to compile_assign_target which handles it.
+                self.compile_assign_target(target)
             }
         }
     }
