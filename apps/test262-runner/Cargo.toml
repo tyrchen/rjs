@@ -16,3 +16,4 @@ rjs-core.workspace = true
 rjs-parser.workspace = true
 rjs-vm.workspace = true
 anyhow.workspace = true
+libc = "0.2"

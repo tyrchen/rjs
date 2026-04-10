@@ -7,9 +7,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::mpsc,
-    thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::bail;
@@ -417,40 +415,70 @@ fn run_test(
     run_with_timeout(source, meta, harness)
 }
 
-/// Execute a test on a separate thread with a timeout guard.
+/// Execute a test in a forked child process with a timeout guard.
 ///
-/// Runs tests sequentially (one at a time) to minimize memory usage.
-/// Each test gets its own thread only for stack isolation and timeout.
-/// Stack size is kept small (1 MB) to limit memory from zombie threads
-/// that linger after timeout.
+/// Uses `fork()` + `waitpid()` so that timed-out tests (infinite loops)
+/// are killed with SIGKILL — the OS reclaims all memory and CPU immediately.
+/// No zombie threads, no memory leaks, no CPU accumulation.
 fn run_with_timeout(source: String, meta: TestMetadata, harness: String) -> TestResult {
-    let (tx, rx) = mpsc::channel();
+    // SAFETY: fork() is safe here because we are single-threaded at this point
+    // (no other threads running). The child process runs the test and exits.
+    let pid = unsafe { libc::fork() };
 
-    let handle = thread::Builder::new()
-        .stack_size(4 * 1024 * 1024) // 4 MB stack for deep JS recursion
-        .spawn(move || {
-            let result = run_positive_test(&source, &meta, &harness);
-            let _ = tx.send(result);
-        })
-        .expect("failed to spawn test thread");
+    if pid < 0 {
+        return TestResult::Fail("fork() failed".into());
+    }
 
-    match rx.recv_timeout(TEST_TIMEOUT) {
-        Ok(result) => {
-            // Test finished in time — join the thread to reclaim its memory.
-            let _ = handle.join();
-            result
+    if pid == 0 {
+        // === Child process ===
+        // Run the test and exit with a status code encoding the result.
+        // Exit code 0 = pass, 1 = fail, 2 = skip
+        let result = run_positive_test(&source, &meta, &harness);
+        let code = match result {
+            TestResult::Pass => 0,
+            TestResult::Fail(_) => 1,
+            TestResult::Skip(_) => 2,
+        };
+        unsafe { libc::_exit(code) };
+    }
+
+    // === Parent process ===
+    // Poll waitpid with WNOHANG in a loop, checking timeout.
+    let start = Instant::now();
+    loop {
+        let mut status: libc::c_int = 0;
+        let ret = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+
+        if ret > 0 {
+            // Child exited.
+            if libc::WIFEXITED(status) {
+                let code = libc::WEXITSTATUS(status);
+                return match code {
+                    0 => TestResult::Pass,
+                    2 => TestResult::Skip("child skipped".into()),
+                    _ => TestResult::Fail(
+                        "unexpected exception thrown (test assertion failed)".into(),
+                    ),
+                };
+            }
+            // Child killed by signal.
+            return TestResult::Fail("child killed by signal".into());
         }
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            // Abandon the thread — it will be cleaned up at process exit.
-            // With 1 MB stack and sequential execution, at most a few hundred
-            // MB accumulate from zombie threads across a full 34k test run.
-            drop(handle);
-            TestResult::Fail("timeout (possible infinite loop)".into())
+
+        if start.elapsed() > TEST_TIMEOUT {
+            // Timeout — kill the child process. SIGKILL cannot be caught.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            // Reap the zombie.
+            unsafe {
+                libc::waitpid(pid, std::ptr::null_mut(), 0);
+            }
+            return TestResult::Fail("timeout (possible infinite loop)".into());
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
-            let _ = handle.join();
-            TestResult::Fail("test thread panicked".into())
-        }
+
+        // Sleep briefly before polling again (1ms).
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
