@@ -521,6 +521,13 @@ fn dispatch_op(
             let val = exec_return(state)?;
             return Ok(DispatchResult::Return(val));
         }
+        Some(Op::ReturnAsync) => {
+            let val = exec_return(state)?;
+            return Ok(DispatchResult::Return(val));
+        }
+        Some(Op::Await) => {
+            exec_await(state, ctx, runtime)?;
+        }
         Some(Op::Throw) => {
             let val = stack_pop(&mut state.stack)?;
             ctx.throw_exception(val);
@@ -725,6 +732,8 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         137 => Some(Op::SuperGetComputed),
         138 => Some(Op::SuperSetComputed),
         139 => Some(Op::CallNewSpread),
+        140 => Some(Op::ReturnAsync),
+        141 => Some(Op::Await),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -3066,7 +3075,7 @@ fn call_parsed_function(
     // Generator functions return a suspended generator object without
     // executing the body — the first `.next()` call resumes from
     // `InitialYield`.
-    if func.is_generator {
+    if func.is_generator && !func.is_async {
         let gen_obj =
             crate::generator::make_generator_object(runtime, func, child_locals, this_val);
         return Ok(gen_obj);
@@ -3109,6 +3118,17 @@ fn call_parsed_function(
         globals.remove("arguments");
     }
 
+    // Async functions wrap the return value (or error) in a promise.
+    if func.is_async {
+        return Ok(match result {
+            Ok(val) => promise_create_resolved(runtime, val),
+            Err(_) => {
+                let reason = ctx.clear_exception().unwrap_or(JsValue::UNDEFINED);
+                promise_create_rejected(runtime, reason)
+            }
+        });
+    }
+
     result
 }
 
@@ -3136,7 +3156,7 @@ fn call_user_function(
     // Calling a generator function does not run the body: it constructs
     // a suspended generator object. The first `next()` will execute the
     // `InitialYield` opcode emitted at the start of the body.
-    if child_func.is_generator {
+    if child_func.is_generator && !child_func.is_async {
         let gen_obj = crate::generator::make_generator_object(
             runtime,
             child_func,
@@ -3195,6 +3215,17 @@ fn call_user_function(
     // Clear last_prop_receiver so subsequent non-method calls don't
     // accidentally inherit a stale receiver.
     state.last_prop_receiver = JsValue::UNDEFINED;
+
+    // Async functions wrap the return value (or error) in a promise.
+    if child_func.is_async {
+        return Ok(match result {
+            Ok(val) => promise_create_resolved(runtime, val),
+            Err(_) => {
+                let reason = ctx.clear_exception().unwrap_or(JsValue::UNDEFINED);
+                promise_create_rejected(runtime, reason)
+            }
+        });
+    }
 
     result
 }
@@ -6511,11 +6542,7 @@ fn dispatch_string_replace(receiver: JsValue, args: &[JsValue]) -> Result<JsValu
                     // Simple replacement (no $1/$& substitution for now).
                     result.push_str(&replacement);
                     last_end = *e_idx;
-                    start = if *e_idx == *s_idx {
-                        *e_idx + 1
-                    } else {
-                        *e_idx
-                    };
+                    start = if *e_idx == *s_idx { *e_idx + 1 } else { *e_idx };
                     if !is_global || start > s.len() {
                         break;
                     }
@@ -6795,11 +6822,7 @@ fn dispatch_string_match(
                     }
                     if let Some(Some((s_idx, e_idx))) = result.captures.first() {
                         matches.push(make_string_value(&s[*s_idx..*e_idx]));
-                        start = if *e_idx == *s_idx {
-                            *e_idx + 1
-                        } else {
-                            *e_idx
-                        };
+                        start = if *e_idx == *s_idx { *e_idx + 1 } else { *e_idx };
                         if start > s.len() {
                             break;
                         }
@@ -11932,6 +11955,117 @@ fn dispatch_promise_any(
     }
     all_helper(runtime, &items, result, AllKind::Any);
     Ok(result)
+}
+
+/// Execute `await expr` in an async function.
+///
+/// In a synchronous VM, `await` resolves the operand:
+/// - If it is a fulfilled promise, extract its fulfillment value.
+/// - If it is a rejected promise, re-throw the rejection reason.
+/// - If it is a pending promise, drain the microtask queue to try to settle it.
+/// - If it is not a thenable, pass through unchanged.
+fn exec_await(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let val = stack_pop(&mut state.stack)?;
+    let resolved = resolve_await_value(val, state, ctx, runtime)?;
+    state.stack.push(resolved);
+    Ok(())
+}
+
+/// Resolve a value for `await`: unwrap promises, drain microtasks as needed.
+fn resolve_await_value(
+    val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Non-object values pass through directly.
+    if !val.is_object() {
+        return Ok(val);
+    }
+
+    // Check if it's a promise.
+    if let Some(kind) = promise_state_kind(val) {
+        match kind {
+            PromiseStateKind::Fulfilled => {
+                let sp = promise_state_ptr(val).ok_or_else(|| {
+                    JsError::Internal("await: promise state pointer lost".into())
+                })?;
+                return Ok(unsafe { (*sp).value });
+            }
+            PromiseStateKind::Rejected => {
+                let sp = promise_state_ptr(val).ok_or_else(|| {
+                    JsError::Internal("await: promise state pointer lost".into())
+                })?;
+                let reason = unsafe { (*sp).value };
+                ctx.throw_exception(reason);
+                return Err(JsError::Exception);
+            }
+            PromiseStateKind::Pending => {
+                // Drain microtasks to try to settle the promise.
+                run_pending_jobs(state, ctx, runtime);
+                // Re-check after draining.
+                if let Some(kind2) = promise_state_kind(val) {
+                    match kind2 {
+                        PromiseStateKind::Fulfilled => {
+                            let sp = promise_state_ptr(val).ok_or_else(|| {
+                                JsError::Internal("await: promise state pointer lost".into())
+                            })?;
+                            return Ok(unsafe { (*sp).value });
+                        }
+                        PromiseStateKind::Rejected => {
+                            let sp = promise_state_ptr(val).ok_or_else(|| {
+                                JsError::Internal("await: promise state pointer lost".into())
+                            })?;
+                            let reason = unsafe { (*sp).value };
+                            ctx.throw_exception(reason);
+                            return Err(JsError::Exception);
+                        }
+                        PromiseStateKind::Pending => {
+                            // Promise never settled; return undefined.
+                            return Ok(JsValue::UNDEFINED);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Check for thenable (object with a `.then` method).
+    if let Some(ptr) = val.as_ptr() {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if obj.get_own_property_by_name("then").is_some() {
+            // Wrap in a promise via Promise.resolve semantics, then resolve.
+            let promise = new_pending_promise(runtime);
+            promise_resolve(runtime, promise, val);
+            run_pending_jobs(state, ctx, runtime);
+            if let Some(kind) = promise_state_kind(promise) {
+                match kind {
+                    PromiseStateKind::Fulfilled => {
+                        let sp = promise_state_ptr(promise).ok_or_else(|| {
+                            JsError::Internal("await: thenable promise lost".into())
+                        })?;
+                        return Ok(unsafe { (*sp).value });
+                    }
+                    PromiseStateKind::Rejected => {
+                        let sp = promise_state_ptr(promise).ok_or_else(|| {
+                            JsError::Internal("await: thenable promise lost".into())
+                        })?;
+                        let reason = unsafe { (*sp).value };
+                        ctx.throw_exception(reason);
+                        return Err(JsError::Exception);
+                    }
+                    PromiseStateKind::Pending => return Ok(JsValue::UNDEFINED),
+                }
+            }
+        }
+    }
+
+    // Not a thenable — pass through.
+    Ok(val)
 }
 
 /// Drain the runtime's microtask queue.

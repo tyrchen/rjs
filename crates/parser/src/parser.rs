@@ -393,6 +393,14 @@ pub enum Op {
     /// No operands.
     CallNewSpread = 139,
 
+    /// Return from an async function. Resolves the async function's promise
+    /// with the return value. Stack: ... value -> (returns).
+    ReturnAsync = 140,
+    /// Await a promise value. If the value is a thenable, suspends execution
+    /// and resumes when the thenable settles. For non-thenable values, acts as
+    /// a pass-through. Stack: ... value -> ... resolved_value.
+    Await = 141,
+
     /// Jump if top of stack is null or undefined (pops). `JumpIfNullish <i32 offset>`.
     /// Used by optional chaining `?.` to short-circuit to `undefined`.
     JumpIfNullish = 63,
@@ -443,6 +451,8 @@ pub struct ParsedFunction {
     pub functions: Vec<ParsedFunction>,
     /// Whether this function was declared as a generator (`function*`).
     pub is_generator: bool,
+    /// Whether this function was declared as async (`async function`).
+    pub is_async: bool,
     /// Whether this is a class constructor (affects `new` semantics).
     pub is_class_ctor: bool,
     /// Whether this is a derived class constructor (must call `super()` before `this`).
@@ -741,6 +751,7 @@ impl<'src> Parser<'src> {
             is_module: self.is_module,
             functions: std::mem::take(&mut self.functions),
             is_generator: false,
+            is_async: false,
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
@@ -1059,14 +1070,13 @@ impl<'src> Parser<'src> {
             // Escaped keywords like \u0061wait ("await") and \u0079ield ("yield")
             // are still restricted in async/generator contexts.
             if self.in_async && name == "await" {
-                return Err(self.error(
-                    "'await' is not allowed as an identifier inside async functions",
-                ));
+                return Err(
+                    self.error("'await' is not allowed as an identifier inside async functions")
+                );
             }
             if self.in_generator && name == "yield" {
-                return Err(self.error(
-                    "'yield' is not allowed as an identifier inside generator functions",
-                ));
+                return Err(self
+                    .error("'yield' is not allowed as an identifier inside generator functions"));
             }
             self.check_strict_reserved_word(&name)?;
             self.advance()?;
@@ -1119,19 +1129,15 @@ impl<'src> Parser<'src> {
                     self.advance()?;
                     Ok("yield".to_owned())
                 }
-                Token::Yield => {
-                    Err(self.error(
-                        "'yield' is not allowed as an identifier inside generator functions",
-                    ))
-                }
+                Token::Yield => Err(self
+                    .error("'yield' is not allowed as an identifier inside generator functions")),
                 Token::Await if !self.in_async => {
                     self.advance()?;
                     Ok("await".to_owned())
                 }
                 Token::Await => {
-                    Err(self.error(
-                        "'await' is not allowed as an identifier inside async functions",
-                    ))
+                    Err(self
+                        .error("'await' is not allowed as an identifier inside async functions"))
                 }
                 Token::Let => {
                     self.advance()?;
@@ -2078,7 +2084,11 @@ impl<'src> Parser<'src> {
         } else {
             self.parse_expression()?;
         }
-        self.emit_op(Op::Return);
+        if self.in_async {
+            self.emit_op(Op::ReturnAsync);
+        } else {
+            self.emit_op(Op::Return);
+        }
         self.expect_semicolon()?;
         Ok(())
     }
@@ -2811,6 +2821,7 @@ impl<'src> Parser<'src> {
             is_module: false,
             functions: std::mem::take(&mut self.functions),
             is_generator: false,
+            is_async: false,
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
@@ -3009,7 +3020,11 @@ impl<'src> Parser<'src> {
 
         // Implicit undefined return
         self.emit_op(Op::LoadUndefined);
-        self.emit_op(Op::Return);
+        if is_async {
+            self.emit_op(Op::ReturnAsync);
+        } else {
+            self.emit_op(Op::Return);
+        }
 
         #[allow(clippy::cast_possible_truncation)]
         let func = ParsedFunction {
@@ -3024,6 +3039,7 @@ impl<'src> Parser<'src> {
             is_module: false,
             functions: std::mem::take(&mut self.functions),
             is_generator: self.in_generator,
+            is_async: self.in_async,
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
@@ -3408,7 +3424,9 @@ impl<'src> Parser<'src> {
                 );
                 let is_other = !is_getter && !is_setter;
 
-                if let Some(entry) = private_names.iter_mut().find(|(n, _, _, _)| *n == elem.name)
+                if let Some(entry) = private_names
+                    .iter_mut()
+                    .find(|(n, _, _, _)| *n == elem.name)
                 {
                     // Duplicate is allowed only for a getter+setter pair.
                     let conflict = if is_getter {
@@ -3597,9 +3615,7 @@ impl<'src> Parser<'src> {
         }
         // Static non-computed field named "constructor" is forbidden.
         if is_static && !is_computed && name == "constructor" && !self.check(&Token::LParen) {
-            return Err(
-                self.error("classes may not have a static field named 'constructor'"),
-            );
+            return Err(self.error("classes may not have a static field named 'constructor'"));
         }
 
         // Determine if this is a method or a field
@@ -3610,9 +3626,8 @@ impl<'src> Parser<'src> {
 
             // Constructor cannot be a generator, async, getter, or setter.
             if is_ctor && (_is_generator || _is_async || is_getter || is_setter) {
-                return Err(self.error(
-                    "class constructor may not be a generator, async, getter, or setter",
-                ));
+                return Err(self
+                    .error("class constructor may not be a generator, async, getter, or setter"));
             }
 
             // Save outer class state
@@ -3894,6 +3909,7 @@ impl<'src> Parser<'src> {
             is_module: false,
             functions: std::mem::take(&mut self.functions),
             is_generator: false,
+            is_async: false,
             is_class_ctor: true,
             is_derived_ctor: is_derived,
             has_super_access: false,
@@ -3964,6 +3980,7 @@ impl<'src> Parser<'src> {
             is_module: false,
             functions: std::mem::take(&mut self.functions),
             is_generator: false,
+            is_async: false,
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
@@ -4061,6 +4078,7 @@ impl<'src> Parser<'src> {
             is_module: false,
             functions: std::mem::take(&mut self.functions),
             is_generator: false,
+            is_async: false,
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
@@ -4162,6 +4180,7 @@ impl<'src> Parser<'src> {
             is_module: false,
             functions: std::mem::take(&mut self.functions),
             is_generator: false,
+            is_async: false,
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
@@ -5002,15 +5021,10 @@ impl<'src> Parser<'src> {
                 Ok(())
             }
             Token::Await if self.in_async => {
-                // `await expr` is currently compiled as a pass-through:
-                // the operand is evaluated and its value left on the stack.
-                // If the operand is a Promise, the simple Promise builtin
-                // resolves synchronously, so reading `$$promise_value` from
-                // the resulting object would be more correct, but most
-                // tests pass non-promise values through unchanged.
                 self.advance()?;
                 self.parse_unary_expr()?;
                 self.check_no_exponentiation()?;
+                self.emit_op(Op::Await);
                 Ok(())
             }
             Token::PlusPlus => {
@@ -5522,9 +5536,8 @@ impl<'src> Parser<'src> {
                 // Escaped keywords like \u0061wait ("await") / \u0079ield ("yield")
                 // are restricted as identifier references in async/generator contexts.
                 if self.in_async && name == "await" {
-                    return Err(self.error(
-                        "'await' is not allowed as an identifier inside async functions",
-                    ));
+                    return Err(self
+                        .error("'await' is not allowed as an identifier inside async functions"));
                 }
                 if self.in_generator && name == "yield" {
                     return Err(self.error(
@@ -5854,6 +5867,7 @@ impl<'src> Parser<'src> {
             is_module: false,
             functions: std::mem::take(&mut self.functions),
             is_generator: false,
+            is_async: false,
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
@@ -6240,7 +6254,7 @@ impl<'src> Parser<'src> {
             }
             if !self.in_derived_ctor {
                 return Err(
-                    self.error("'super()' is only valid in a constructor of a derived class"),
+                    self.error("'super()' is only valid in a constructor of a derived class")
                 );
             }
             // super(...args) - constructor call
