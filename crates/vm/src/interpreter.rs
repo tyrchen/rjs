@@ -6413,7 +6413,8 @@ fn dispatch_object_keys(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsV
     // ES2015+: Object.keys auto-wraps primitives. Strings produce index keys.
     if obj_val.is_string() {
         let s = methods::js_value_to_rust_string(obj_val);
-        let key_vals: Vec<JsValue> = (0..s.len())
+        let char_count = s.chars().count();
+        let key_vals: Vec<JsValue> = (0..char_count)
             .map(|i| methods::make_string_value(&i.to_string()))
             .collect();
         return Ok(build_array_from_vec(runtime, &key_vals));
@@ -6431,22 +6432,47 @@ fn dispatch_object_keys(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsV
         .as_ptr()
         .ok_or_else(|| JsError::Type("not an object".into()))?;
     let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-    let mut keys: Vec<String> = obj
-        .simple_props()
-        .keys()
-        .filter(|k| {
-            !k.starts_with("$$")
-                && obj
-                    .get_property_flags(k)
-                    .contains(PropertyFlags::ENUMERABLE)
-        })
-        .cloned()
+    let mut numeric_keys: Vec<usize> = Vec::new();
+    let mut string_keys: Vec<String> = Vec::new();
+    for k in obj.simple_props().keys() {
+        if k.starts_with("$$") {
+            continue;
+        }
+        if !obj
+            .get_property_flags(k)
+            .contains(PropertyFlags::ENUMERABLE)
+        {
+            continue;
+        }
+        if let Ok(n) = k.parse::<usize>() {
+            numeric_keys.push(n);
+        } else {
+            string_keys.push(k.clone());
+        }
+    }
+    // Numeric indices first in ascending order, then string keys in insertion order.
+    numeric_keys.sort_unstable();
+    let mut key_vals: Vec<JsValue> = numeric_keys
+        .iter()
+        .map(|n| methods::make_string_value(&n.to_string()))
         .collect();
-    // Sort for deterministic output (JS Object.keys returns insertion order,
-    // but HashMap doesn't preserve order, so sort for test compatibility)
-    keys.sort();
-    let key_vals: Vec<JsValue> = keys.iter().map(|k| methods::make_string_value(k)).collect();
+    key_vals.extend(string_keys.iter().map(|k| methods::make_string_value(k)));
     Ok(build_array_from_vec(runtime, &key_vals))
+}
+
+/// Sort object keys in spec order: numeric indices first (ascending), then
+/// string keys in insertion order.
+fn sort_obj_keys_spec_order(pairs: &mut [(String, JsValue)]) {
+    pairs.sort_by(|a, b| {
+        let a_num = a.0.parse::<usize>().ok();
+        let b_num = b.0.parse::<usize>().ok();
+        match (a_num, b_num) {
+            (Some(an), Some(bn)) => an.cmp(&bn),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal, // preserve insertion order
+        }
+    });
 }
 
 fn dispatch_object_values(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
@@ -6482,7 +6508,7 @@ fn dispatch_object_values(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<J
         })
         .map(|(k, v)| (k.clone(), *v))
         .collect();
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    sort_obj_keys_spec_order(&mut pairs);
     let values: Vec<JsValue> = pairs.into_iter().map(|(_, v)| v).collect();
     Ok(build_array_from_vec(runtime, &values))
 }
@@ -6528,7 +6554,7 @@ fn dispatch_object_entries(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<
         })
         .map(|(k, v)| (k.clone(), *v))
         .collect();
-    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    sort_obj_keys_spec_order(&mut pairs);
 
     let entries: Vec<JsValue> = pairs
         .into_iter()
