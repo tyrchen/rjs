@@ -7105,8 +7105,8 @@ fn build_property_descriptor(runtime: &mut JsRuntime, obj: &JsObject, prop_name:
     let shape = rjs_core::Shape::new(None);
     let mut desc = JsObject::new(shape, rjs_core::CLASS_OBJECT);
 
-    // Check for accessor properties in the accessor storage
-    if let Some((getter, setter)) = obj.get_accessor(prop_name) {
+    // Check for accessor properties in the accessor storage (own only)
+    if let Some((getter, setter)) = obj.get_own_accessor(prop_name) {
         desc.set_property_by_name("get".to_owned(), getter);
         desc.set_property_by_name("set".to_owned(), setter);
     } else if flags.contains(PropertyFlags::GETSET) {

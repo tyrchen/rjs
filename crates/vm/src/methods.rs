@@ -851,6 +851,7 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
     // Common methods on all objects
     match name {
         "toString" => Some(make_method_value(MethodId::ToString)),
+        "toLocaleString" => Some(make_method_value(MethodId::ToString)),
         "valueOf" => Some(make_method_value(MethodId::ValueOf)),
         "hasOwnProperty" => Some(make_method_value(MethodId::HasOwnProperty)),
         "propertyIsEnumerable" => Some(make_method_value(MethodId::PropertyIsEnumerable)),
