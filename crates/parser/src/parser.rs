@@ -3365,6 +3365,9 @@ impl<'src> Parser<'src> {
     fn parse_class_elements(&mut self) -> Result<Vec<ClassElement>, ParseError> {
         let mut elements = Vec::new();
         let mut has_constructor = false;
+        // Track private names for duplicate detection.
+        // Each entry: (name, has_getter, has_setter, has_other).
+        let mut private_names: Vec<(String, bool, bool, bool)> = Vec::new();
 
         while !self.check(&Token::RBrace) && !self.check(&Token::Eof) {
             // Skip semicolons between class elements
@@ -3380,6 +3383,53 @@ impl<'src> Parser<'src> {
                     return Err(self.error("a class may only have one constructor"));
                 }
                 has_constructor = true;
+            }
+
+            // Check for duplicate private names.
+            let is_priv = matches!(
+                elem.kind,
+                ClassElementKind::PrivateMethod
+                    | ClassElementKind::PrivateGetter
+                    | ClassElementKind::PrivateSetter
+                    | ClassElementKind::PrivateField
+                    | ClassElementKind::StaticPrivateMethod
+                    | ClassElementKind::StaticPrivateGetter
+                    | ClassElementKind::StaticPrivateSetter
+                    | ClassElementKind::StaticPrivateField
+            );
+            if is_priv {
+                let is_getter = matches!(
+                    elem.kind,
+                    ClassElementKind::PrivateGetter | ClassElementKind::StaticPrivateGetter
+                );
+                let is_setter = matches!(
+                    elem.kind,
+                    ClassElementKind::PrivateSetter | ClassElementKind::StaticPrivateSetter
+                );
+                let is_other = !is_getter && !is_setter;
+
+                if let Some(entry) = private_names.iter_mut().find(|(n, _, _, _)| *n == elem.name)
+                {
+                    // Duplicate is allowed only for a getter+setter pair.
+                    let conflict = if is_getter {
+                        entry.1 || entry.3 // already has getter or other
+                    } else if is_setter {
+                        entry.2 || entry.3 // already has setter or other
+                    } else {
+                        true // method/field always conflicts
+                    };
+                    if conflict {
+                        return Err(self.error(&format!(
+                            "duplicate private name '#{}' in class body",
+                            elem.name
+                        )));
+                    }
+                    entry.1 |= is_getter;
+                    entry.2 |= is_setter;
+                    entry.3 |= is_other;
+                } else {
+                    private_names.push((elem.name.clone(), is_getter, is_setter, is_other));
+                }
             }
 
             elements.push(elem);
