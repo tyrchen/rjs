@@ -2748,10 +2748,7 @@ impl<'src> Parser<'src> {
         self.parse_function_expression_with_async(true)
     }
 
-    fn parse_function_expression_with_async(
-        &mut self,
-        is_async: bool,
-    ) -> Result<(), ParseError> {
+    fn parse_function_expression_with_async(&mut self, is_async: bool) -> Result<(), ParseError> {
         self.advance()?; // skip 'function'
 
         // Optional generator '*'
