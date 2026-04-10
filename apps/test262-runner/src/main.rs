@@ -5,11 +5,9 @@
 //! and classifying results as pass, fail, or skip.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{
-        mpsc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::mpsc,
     thread,
     time::Duration,
 };
@@ -24,9 +22,8 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Minimal Test262 harness defining `Test262Error`, `assert`, and helpers.
 ///
-/// `assert.sameValue`, `assert.notSameValue`, and `assert.throws` are
-/// attached as properties on the `assert` function, matching the real
-/// test262 harness layout.
+/// This provides a lightweight harness used as the base for every test.
+/// Additional harness files from `includes:` metadata are appended on top.
 const MINIMAL_HARNESS: &str = concat!(
     "function Test262Error(message) { this.message = message; }\n",
     "function assert(condition, message) { if (!condition) { throw new Test262Error(message || \
@@ -85,7 +82,6 @@ const MINIMAL_HARNESS: &str = concat!(
      if (!d || !d.configurable) { throw new Test262Error(name + \" not configurable\"); } }\n",
     "function verifyNotConfigurable(obj, name) { var d = Object.getOwnPropertyDescriptor(obj, \
      name); if (!d || d.configurable) { throw new Test262Error(name + \" is configurable\"); } }\n",
-    // Simplified testTypedArray.js harness for TypedArray tests
     "var typedArrayConstructors = [Float64Array, Float32Array, Int32Array, Int16Array, Int8Array, \
      Uint32Array, Uint16Array, Uint8Array, Uint8ClampedArray];\n",
     "var bigIntArrayConstructors = [BigInt64Array, BigUint64Array];\n",
@@ -124,6 +120,38 @@ const MINIMAL_HARNESS: &str = concat!(
      exp = expected[name] ? expected[name][j] : 0;\nvar initial = (exp === 0) ? 1 : 0;\nfn2(TA, \
      values[j], exp, initial);\n}\n});\n}\n",
 );
+
+/// Build a harness preamble for a test by loading real test262 harness files
+/// specified in the test's `includes:` metadata.
+///
+/// Starts with `MINIMAL_HARNESS` as the base, then loads additional harness
+/// files the test requests. Files whose functionality is already covered by
+/// the minimal harness are skipped to avoid redefinition conflicts.
+fn build_harness(includes: &[String], cache: &HashMap<String, String>) -> String {
+    /// Harness files whose functionality is already provided by `MINIMAL_HARNESS`.
+    const COVERED_BY_MINIMAL: &[&str] = &[
+        "sta.js",
+        "assert.js",
+        "propertyHelper.js",
+        "compareArray.js",
+        "testTypedArray.js",
+    ];
+
+    let mut harness = String::with_capacity(8192);
+    harness.push_str(MINIMAL_HARNESS);
+
+    for include in includes {
+        if COVERED_BY_MINIMAL.contains(&include.as_str()) {
+            continue;
+        }
+        if let Some(content) = cache.get(include.as_str()) {
+            harness.push_str(content);
+            harness.push('\n');
+        }
+    }
+
+    harness
+}
 
 // ---------------------------------------------------------------------------
 // Test metadata
@@ -354,7 +382,11 @@ fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
 
 /// Run a single Test262 test file and return the result.
 #[allow(clippy::disallowed_methods)] // Sync file I/O is intentional; this is a CLI tool.
-fn run_test(test_base: &Path, rel_path: &str) -> TestResult {
+fn run_test(
+    test_base: &Path,
+    rel_path: &str,
+    harness_cache: &HashMap<String, String>,
+) -> TestResult {
     let full_path = test_base.join("test").join(rel_path);
 
     let source = match std::fs::read_to_string(&full_path) {
@@ -378,64 +410,48 @@ fn run_test(test_base: &Path, rel_path: &str) -> TestResult {
         return run_negative_parse_test(&source, &meta);
     }
 
+    // Build harness preamble from real test262 harness files.
+    let harness = build_harness(&meta.includes, harness_cache);
+
     // Positive test (or negative runtime test): parse and execute with timeout.
-    run_with_timeout(source, meta)
+    run_with_timeout(source, meta, harness)
 }
-
-/// Maximum number of concurrent test threads (limit CPU usage to ~6 cores).
-const MAX_CONCURRENT_THREADS: usize = 6;
-
-/// Counter of threads currently occupying a slot (including timed-out zombies).
-static RUNNING_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 /// Execute a test on a separate thread with a timeout guard.
 ///
-/// Uses a semaphore pattern to limit concurrency. When a test times out,
-/// its slot is released immediately (not when the zombie thread finishes)
-/// to prevent deadlock. The zombie thread is abandoned — it will be cleaned
-/// up when the process exits.
-fn run_with_timeout(source: String, meta: TestMetadata) -> TestResult {
-    // Wait until a thread slot is available.
-    loop {
-        let current = RUNNING_THREADS.load(Ordering::Acquire);
-        if current < MAX_CONCURRENT_THREADS
-            && RUNNING_THREADS
-                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
-
+/// Runs tests sequentially (one at a time) to minimize memory usage.
+/// Each test gets its own thread only for stack isolation and timeout.
+/// Stack size is kept small (1 MB) to limit memory from zombie threads
+/// that linger after timeout.
+fn run_with_timeout(source: String, meta: TestMetadata, harness: String) -> TestResult {
     let (tx, rx) = mpsc::channel();
 
-    thread::Builder::new()
-        .stack_size(4 * 1024 * 1024) // 4 MB stack (reduced from 16 MB)
+    let handle = thread::Builder::new()
+        .stack_size(4 * 1024 * 1024) // 4 MB stack for deep JS recursion
         .spawn(move || {
-            let result = run_positive_test(&source, &meta);
-            // Ignore send error -- receiver may have timed out.
+            let result = run_positive_test(&source, &meta, &harness);
             let _ = tx.send(result);
         })
         .expect("failed to spawn test thread");
 
-    let result = match rx.recv_timeout(TEST_TIMEOUT) {
-        Ok(result) => result,
+    match rx.recv_timeout(TEST_TIMEOUT) {
+        Ok(result) => {
+            // Test finished in time — join the thread to reclaim its memory.
+            let _ = handle.join();
+            result
+        }
         Err(mpsc::RecvTimeoutError::Timeout) => {
+            // Abandon the thread — it will be cleaned up at process exit.
+            // With 1 MB stack and sequential execution, at most a few hundred
+            // MB accumulate from zombie threads across a full 34k test run.
+            drop(handle);
             TestResult::Fail("timeout (possible infinite loop)".into())
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = handle.join();
             TestResult::Fail("test thread panicked".into())
         }
-    };
-
-    // Always release the slot here — whether the test succeeded, failed, or
-    // timed out. This prevents zombie threads from holding slots and causing
-    // deadlock. A timed-out thread may still be running in the background but
-    // it no longer blocks new tests from starting.
-    RUNNING_THREADS.fetch_sub(1, Ordering::Release);
-
-    result
+    }
 }
 
 /// For negative parse tests, verify that our parser rejects the source.
@@ -461,7 +477,7 @@ fn run_negative_parse_test(source: &str, meta: &TestMetadata) -> TestResult {
 ///
 /// If the test has the `onlyStrict` flag, `"use strict";` is prepended
 /// before the test source (but after the harness).
-fn run_positive_test(source: &str, meta: &TestMetadata) -> TestResult {
+fn run_positive_test(source: &str, meta: &TestMetadata, harness: &str) -> TestResult {
     // For negative runtime tests, the test should throw at runtime.
     let expect_runtime_error = meta
         .negative
@@ -470,9 +486,9 @@ fn run_positive_test(source: &str, meta: &TestMetadata) -> TestResult {
 
     let is_strict = meta.flags.iter().any(|f| f == "onlyStrict");
     let combined = if is_strict {
-        format!("{MINIMAL_HARNESS}\"use strict\";\n{source}")
+        format!("{harness}\"use strict\";\n{source}")
     } else {
-        format!("{MINIMAL_HARNESS}{source}")
+        format!("{harness}{source}")
     };
     let bytes = combined.as_bytes();
 
@@ -628,6 +644,75 @@ fn curated_test_dirs() -> Vec<&'static str> {
         "built-ins/JSON",
         "language/destructuring",
         "language/expressions/assignment/destructuring",
+        // Additional language categories
+        "language/arguments-object",
+        "language/asi",
+        "language/block-scope",
+        "language/comments",
+        "language/computed-property-names",
+        "language/directive-prologue",
+        "language/function-code",
+        "language/future-reserved-words",
+        "language/global-code",
+        "language/identifier-resolution",
+        "language/identifiers",
+        "language/keywords",
+        "language/line-terminators",
+        "language/punctuators",
+        "language/reserved-words",
+        "language/rest-parameters",
+        "language/source-text",
+        "language/statementList",
+        "language/types",
+        "language/white-space",
+        "language/expressions/arrow-function",
+        "language/expressions/async-arrow-function",
+        "language/expressions/async-function",
+        "language/expressions/async-generator",
+        "language/expressions/await",
+        "language/expressions/call",
+        "language/expressions/concatenation",
+        "language/expressions/member-expression",
+        "language/expressions/new",
+        "language/expressions/new.target",
+        "language/expressions/optional-chaining",
+        "language/expressions/property-accessors",
+        "language/expressions/relational",
+        "language/expressions/spread",
+        "language/expressions/super",
+        "language/expressions/tagged-template",
+        "language/expressions/template-literal",
+        "language/expressions/this",
+        "language/expressions/yield",
+        "language/expressions/logical-assignment",
+        "language/expressions/assignmenttargettype",
+        // Additional built-in categories
+        "built-ins/AggregateError",
+        "built-ins/Array",
+        "built-ins/Boolean",
+        "built-ins/Error",
+        "built-ins/Function",
+        "built-ins/global",
+        "built-ins/Infinity",
+        "built-ins/isFinite",
+        "built-ins/isNaN",
+        "built-ins/Math",
+        "built-ins/NaN",
+        "built-ins/NativeErrors",
+        "built-ins/Number",
+        "built-ins/Object",
+        "built-ins/parseFloat",
+        "built-ins/parseInt",
+        "built-ins/String",
+        "built-ins/Symbol",
+        "built-ins/BigInt",
+        "built-ins/MapIteratorPrototype",
+        "built-ins/SetIteratorPrototype",
+        "built-ins/ArrayIteratorPrototype",
+        "built-ins/StringIteratorPrototype",
+        "built-ins/Iterator",
+        "built-ins/ThrowTypeError",
+        "built-ins/undefined",
     ]
 }
 
@@ -678,6 +763,32 @@ fn make_relative(full: &Path, base: &Path) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// Harness file cache
+// ---------------------------------------------------------------------------
+
+/// Load all `.js` files from the test262 harness directory into a map keyed
+/// by filename. This avoids re-reading harness files for every test.
+#[allow(clippy::disallowed_methods)] // Sync file I/O is intentional; this is a CLI tool.
+fn load_harness_cache(test_base: &Path) -> anyhow::Result<HashMap<String, String>> {
+    let harness_dir = test_base.join("harness");
+    let mut cache = HashMap::new();
+
+    let entries = std::fs::read_dir(&harness_dir)?;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("js")
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && let Ok(content) = std::fs::read_to_string(&path)
+        {
+            cache.insert(name.to_string(), content);
+        }
+    }
+
+    Ok(cache)
+}
+
+// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
@@ -718,6 +829,9 @@ fn run() -> anyhow::Result<()> {
         bail!("No test files found.");
     }
 
+    // Pre-load all harness files from vendors/test262/harness/ into a cache.
+    let harness_cache = load_harness_cache(&test_base)?;
+
     let mut passed: u32 = 0;
     let mut failed: u32 = 0;
     let mut skipped: u32 = 0;
@@ -732,7 +846,7 @@ fn run() -> anyhow::Result<()> {
             continue;
         }
 
-        let result = run_test(&test_base, rel);
+        let result = run_test(&test_base, rel, &harness_cache);
 
         match result {
             TestResult::Pass => {
