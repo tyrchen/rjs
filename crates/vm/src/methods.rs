@@ -1173,23 +1173,7 @@ pub fn value_to_string(val: JsValue) -> String {
             .map_or_else(|| "0".to_owned(), |i| i.to_string()),
         t if t == JsTag::Float64 as i32 => {
             let f = val.as_float64().unwrap_or(0.0);
-            if f.is_nan() {
-                "NaN".to_owned()
-            } else if f.is_infinite() {
-                if f > 0.0 {
-                    "Infinity".to_owned()
-                } else {
-                    "-Infinity".to_owned()
-                }
-            } else if f == 0.0 {
-                "0".to_owned()
-            } else if f.fract() == 0.0 && f.abs() < 1e20 {
-                #[allow(clippy::cast_possible_truncation)]
-                let i = f as i64;
-                i.to_string()
-            } else {
-                format!("{f}")
-            }
+            js_format_float64(f)
         }
         t if t == JsTag::Bool as i32 => {
             if val.as_bool().unwrap_or(false) {
@@ -1206,6 +1190,31 @@ pub fn value_to_string(val: JsValue) -> String {
 }
 
 /// Convert an object value to string using toString() semantics.
+/// Format a float64 as a JS string (ECMAScript `Number::toString()`).
+pub fn js_format_float64(f: f64) -> String {
+    if f.is_nan() {
+        return "NaN".to_owned();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 {
+            "Infinity".to_owned()
+        } else {
+            "-Infinity".to_owned()
+        };
+    }
+    if f == 0.0 {
+        return "0".to_owned();
+    }
+    // Integer-valued floats in safe integer range: no decimal
+    if f.fract() == 0.0 && f.abs() < 1e20 && f.abs() < (1_u64 << 53) as f64 {
+        #[allow(clippy::cast_possible_truncation)]
+        let i = f as i64;
+        return i.to_string();
+    }
+    let mut buf = ryu_js::Buffer::new();
+    buf.format(f).to_owned()
+}
+
 fn object_to_string(val: JsValue) -> String {
     if let Some(ptr) = val.as_ptr() {
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };

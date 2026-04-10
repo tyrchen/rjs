@@ -891,25 +891,9 @@ fn to_string(val: JsValue) -> String {
 }
 
 /// Format a number as JavaScript would.
+/// Format a number to a string following ECMAScript `Number::toString()`.
 fn js_format_number(f: f64) -> String {
-    if f.is_nan() {
-        "NaN".to_owned()
-    } else if f.is_infinite() {
-        if f > 0.0 {
-            "Infinity".to_owned()
-        } else {
-            "-Infinity".to_owned()
-        }
-    } else if f == 0.0 {
-        "0".to_owned()
-    } else if f.fract() == 0.0 && f.abs() < 1e20 {
-        // Integer-valued float: display without decimal point
-        #[allow(clippy::cast_possible_truncation)]
-        let i = f as i64;
-        i.to_string()
-    } else {
-        format!("{f}")
-    }
+    methods::js_format_float64(f)
 }
 
 /// Convert a JsValue to an i32, following JavaScript ToInt32 semantics.
