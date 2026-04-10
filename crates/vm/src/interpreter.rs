@@ -4959,6 +4959,16 @@ fn dispatch_has_own_property(receiver: JsValue, args: &[JsValue]) -> Result<JsVa
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
         return Ok(JsValue::new_bool(obj.has_own_property_by_name(&name)));
     }
+    // String primitive: has own numeric indices and "length"
+    if receiver.is_string() {
+        let s = methods::js_value_to_rust_string(receiver);
+        if name == "length" {
+            return Ok(JsValue::TRUE);
+        }
+        if let Ok(idx) = name.parse::<usize>() {
+            return Ok(JsValue::new_bool(idx < s.chars().count()));
+        }
+    }
     Ok(JsValue::FALSE)
 }
 
