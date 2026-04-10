@@ -340,7 +340,7 @@ fn parse_yaml_list(raw: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 /// Determine whether a test should be skipped based on metadata.
-fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
+fn should_skip(meta: &TestMetadata, _source: &str) -> Option<String> {
     // Skip module tests.
     for flag in &meta.flags {
         if UNSUPPORTED_FLAGS.contains(&flag.as_str()) {
@@ -355,10 +355,6 @@ fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
         }
     }
 
-    // Skip tests that use the Function constructor (not yet implemented).
-    if source.contains("new Function(") {
-        return Some("uses new Function()".into());
-    }
     // $DONOTEVALUATE is used in negative/parse tests; handled separately.
     // But skip resolution-phase negative tests.
     if meta
