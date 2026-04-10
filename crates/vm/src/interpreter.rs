@@ -2721,7 +2721,23 @@ fn exec_typeof(state: &mut VmState<'_>) -> Result<(), JsError> {
         t if t == JsTag::String as i32 || t == JsTag::StringRope as i32 => "string",
         t if t == JsTag::Symbol as i32 => "symbol",
         t if t == JsTag::BigInt as i32 || t == JsTag::ShortBigInt as i32 => "bigint",
-        t if t == JsTag::Object as i32 => "object",
+        t if t == JsTag::Object as i32 => {
+            // Callable objects (class constructors, bound functions, closures)
+            // should return "function"
+            if let Some(ptr) = a.as_ptr() {
+                let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+                if obj.has_own_property_by_name("$$class_func_ptr")
+                    || obj.has_own_property_by_name("$$bound_target")
+                    || obj.has_own_property_by_name("$$closure_func_ptr")
+                {
+                    "function"
+                } else {
+                    "object"
+                }
+            } else {
+                "object"
+            }
+        }
         _ => "undefined",
     };
 
