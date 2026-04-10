@@ -2598,7 +2598,10 @@ fn exec_in(state: &mut VmState<'_>) -> Result<(), JsError> {
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
-        let result = obj.has_property_by_name(&name);
+        // Check own + prototype chain properties
+        let result = obj.has_property_by_name(&name)
+            // Also check built-in methods that would be on Object.prototype
+            || methods::resolve_object_method(obj, &name).is_some();
         state.stack.push(JsValue::new_bool(result));
     } else if obj_val.tag() == JsTag::FunctionBytecode as i32 {
         // Functions are objects in JavaScript - check builtin static properties.
