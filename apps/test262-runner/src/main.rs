@@ -741,6 +741,7 @@ fn curated_test_dirs() -> Vec<&'static str> {
         "built-ins/Iterator",
         "built-ins/ThrowTypeError",
         "built-ins/undefined",
+        "built-ins/RegExp",
     ]
 }
 
