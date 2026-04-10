@@ -257,6 +257,9 @@ pub enum MethodId {
     FunctionApply = 601,
     FunctionBind = 602,
     FunctionToString = 603,
+    // JSON static methods
+    JsonParse = 700,
+    JsonStringify = 701,
 }
 
 /// Create a `JsValue` representing a bound built-in method.
@@ -496,6 +499,8 @@ fn method_id_from_u16(id: u16) -> Option<MethodId> {
         601 => Some(MethodId::FunctionApply),
         602 => Some(MethodId::FunctionBind),
         603 => Some(MethodId::FunctionToString),
+        700 => Some(MethodId::JsonParse),
+        701 => Some(MethodId::JsonStringify),
         _ => None,
     }
 }
@@ -829,6 +834,15 @@ pub fn resolve_typed_array_static(name: &str) -> Option<JsValue> {
     match name {
         "from" => Some(make_method_value(MethodId::TypedArrayFrom)),
         "of" => Some(make_method_value(MethodId::TypedArrayOf)),
+        _ => None,
+    }
+}
+
+/// Resolve a property access on the `JSON` builtin namespace (e.g., `JSON.parse`).
+pub fn resolve_json_static(name: &str) -> Option<JsValue> {
+    match name {
+        "parse" => Some(make_method_value(MethodId::JsonParse)),
+        "stringify" => Some(make_method_value(MethodId::JsonStringify)),
         _ => None,
     }
 }

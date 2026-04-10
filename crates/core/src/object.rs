@@ -804,6 +804,15 @@ impl JsObject {
         self.simple_props.insert(name, value);
     }
 
+    /// Delete an own property by string name, returning whether it existed.
+    ///
+    /// This only removes properties from the simple property map and does
+    /// not affect the prototype chain.
+    #[inline]
+    pub fn delete_property_by_name(&mut self, name: &str) -> bool {
+        self.simple_props.remove(name).is_some()
+    }
+
     /// Check if a property exists by string name (walks prototype chain).
     #[inline]
     pub fn has_property_by_name(&self, name: &str) -> bool {
