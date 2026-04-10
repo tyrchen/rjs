@@ -909,6 +909,12 @@ impl JsObject {
         self.proto = Some(proto);
     }
 
+    /// Clear the prototype link, making this object's prototype `null`.
+    #[inline]
+    pub fn clear_proto(&mut self) {
+        self.proto = None;
+    }
+
     /// Get the prototype pointer of this object, if any.
     #[inline]
     pub fn get_proto(&self) -> Option<*mut JsObject> {

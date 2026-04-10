@@ -242,7 +242,6 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "regexp-unicode-property-escapes",
     "tail-call-optimization",
     "Proxy",
-    "Reflect",
     "SharedArrayBuffer",
     "Atomics",
     "String.prototype.matchAll",
@@ -751,6 +750,7 @@ fn curated_test_dirs() -> Vec<&'static str> {
         "built-ins/WeakSet",
         "built-ins/WeakRef",
         "built-ins/FinalizationRegistry",
+        "built-ins/Reflect",
     ]
 }
 

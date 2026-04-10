@@ -341,6 +341,20 @@ pub enum MethodId {
     RegExpTest = 800,
     RegExpExec = 801,
     RegExpToString = 802,
+    // Reflect static methods
+    ReflectApply = 810,
+    ReflectConstruct = 811,
+    ReflectDefineProperty = 812,
+    ReflectDeleteProperty = 813,
+    ReflectGet = 814,
+    ReflectGetOwnPropertyDescriptor = 815,
+    ReflectGetPrototypeOf = 816,
+    ReflectHas = 817,
+    ReflectIsExtensible = 818,
+    ReflectOwnKeys = 819,
+    ReflectPreventExtensions = 820,
+    ReflectSet = 821,
+    ReflectSetPrototypeOf = 822,
 }
 
 /// Create a `JsValue` representing a bound built-in method.
@@ -645,6 +659,19 @@ fn method_id_from_u16(id: u16) -> Option<MethodId> {
         800 => Some(MethodId::RegExpTest),
         801 => Some(MethodId::RegExpExec),
         802 => Some(MethodId::RegExpToString),
+        810 => Some(MethodId::ReflectApply),
+        811 => Some(MethodId::ReflectConstruct),
+        812 => Some(MethodId::ReflectDefineProperty),
+        813 => Some(MethodId::ReflectDeleteProperty),
+        814 => Some(MethodId::ReflectGet),
+        815 => Some(MethodId::ReflectGetOwnPropertyDescriptor),
+        816 => Some(MethodId::ReflectGetPrototypeOf),
+        817 => Some(MethodId::ReflectHas),
+        818 => Some(MethodId::ReflectIsExtensible),
+        819 => Some(MethodId::ReflectOwnKeys),
+        820 => Some(MethodId::ReflectPreventExtensions),
+        821 => Some(MethodId::ReflectSet),
+        822 => Some(MethodId::ReflectSetPrototypeOf),
         _ => None,
     }
 }
@@ -1149,6 +1176,28 @@ pub fn resolve_json_static(name: &str) -> Option<JsValue> {
     match name {
         "parse" => Some(make_method_value(MethodId::JsonParse)),
         "stringify" => Some(make_method_value(MethodId::JsonStringify)),
+        _ => None,
+    }
+}
+
+/// Resolve a property access on the `Reflect` builtin namespace.
+pub fn resolve_reflect_static(name: &str) -> Option<JsValue> {
+    match name {
+        "apply" => Some(make_method_value(MethodId::ReflectApply)),
+        "construct" => Some(make_method_value(MethodId::ReflectConstruct)),
+        "defineProperty" => Some(make_method_value(MethodId::ReflectDefineProperty)),
+        "deleteProperty" => Some(make_method_value(MethodId::ReflectDeleteProperty)),
+        "get" => Some(make_method_value(MethodId::ReflectGet)),
+        "getOwnPropertyDescriptor" => {
+            Some(make_method_value(MethodId::ReflectGetOwnPropertyDescriptor))
+        }
+        "getPrototypeOf" => Some(make_method_value(MethodId::ReflectGetPrototypeOf)),
+        "has" => Some(make_method_value(MethodId::ReflectHas)),
+        "isExtensible" => Some(make_method_value(MethodId::ReflectIsExtensible)),
+        "ownKeys" => Some(make_method_value(MethodId::ReflectOwnKeys)),
+        "preventExtensions" => Some(make_method_value(MethodId::ReflectPreventExtensions)),
+        "set" => Some(make_method_value(MethodId::ReflectSet)),
+        "setPrototypeOf" => Some(make_method_value(MethodId::ReflectSetPrototypeOf)),
         _ => None,
     }
 }

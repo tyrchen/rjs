@@ -102,6 +102,8 @@ enum BuiltinFn {
     BigUint64Array = 52,
     // RegExp constructor
     RegExp = 55,
+    // Reflect namespace
+    Reflect = 60,
     // Weak collections
     WeakMap = 56,
     WeakSet = 57,
@@ -1096,6 +1098,7 @@ fn resolve_builtin_global(name: &str) -> Option<JsValue> {
         "Date" => Some(make_builtin_fn_value(BuiltinFn::Date)),
         "Map" => Some(make_builtin_fn_value(BuiltinFn::Map)),
         "Set" => Some(make_builtin_fn_value(BuiltinFn::Set)),
+        "Reflect" => Some(make_builtin_fn_value(BuiltinFn::Reflect)),
         "WeakMap" => Some(make_builtin_fn_value(BuiltinFn::WeakMap)),
         "WeakSet" => Some(make_builtin_fn_value(BuiltinFn::WeakSet)),
         "WeakRef" => Some(make_builtin_fn_value(BuiltinFn::WeakRef)),
@@ -1478,6 +1481,9 @@ fn resolve_builtin_object_prop(builtin_id: usize, name: &str) -> Option<JsValue>
     }
     if builtin_id == BuiltinFn::Json as usize {
         return resolve_json_static(name);
+    }
+    if builtin_id == BuiltinFn::Reflect as usize {
+        return methods::resolve_reflect_static(name);
     }
     if builtin_id == BuiltinFn::Number as usize {
         return resolve_number_static(name);
@@ -3700,6 +3706,22 @@ fn dispatch_method(
         MethodId::RegExpTest => dispatch_regexp_test(receiver, args, runtime),
         MethodId::RegExpExec => dispatch_regexp_exec(receiver, args, runtime),
         MethodId::RegExpToString => dispatch_regexp_to_string(receiver),
+        // Reflect static methods
+        MethodId::ReflectApply => dispatch_reflect_apply(args, state, ctx, runtime),
+        MethodId::ReflectConstruct => dispatch_reflect_construct(args, state, ctx, runtime),
+        MethodId::ReflectDefineProperty => dispatch_reflect_define_property(args, runtime),
+        MethodId::ReflectDeleteProperty => Ok(dispatch_reflect_delete_property(args)),
+        MethodId::ReflectGet => Ok(dispatch_reflect_get(args)),
+        MethodId::ReflectGetOwnPropertyDescriptor => {
+            Ok(dispatch_reflect_get_own_property_descriptor(args, runtime))
+        }
+        MethodId::ReflectGetPrototypeOf => Ok(dispatch_reflect_get_prototype_of(args)),
+        MethodId::ReflectHas => Ok(dispatch_reflect_has(args)),
+        MethodId::ReflectIsExtensible => Ok(dispatch_reflect_is_extensible(args)),
+        MethodId::ReflectOwnKeys => Ok(dispatch_reflect_own_keys(args, runtime)),
+        MethodId::ReflectPreventExtensions => Ok(dispatch_reflect_prevent_extensions(args)),
+        MethodId::ReflectSet => Ok(dispatch_reflect_set(args)),
+        MethodId::ReflectSetPrototypeOf => Ok(dispatch_reflect_set_prototype_of(args)),
     }
 }
 
@@ -13001,6 +13023,237 @@ fn dispatch_set_foreach(
         call_js_function(callback, &[v, v, receiver], state, ctx, runtime)?;
     }
     Ok(JsValue::UNDEFINED)
+}
+
+// ---------------------------------------------------------------------------
+// Reflect static methods
+// ---------------------------------------------------------------------------
+
+fn dispatch_reflect_apply(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let args_list = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(target) {
+        return Err(JsError::Type(
+            "Reflect.apply: target is not callable".into(),
+        ));
+    }
+    let call_args = match obj_ref(args_list) {
+        Some(arr) => collect_array_elements(arr),
+        None => Vec::new(),
+    };
+    invoke_callable(target, this_arg, &call_args, state, ctx, runtime)
+}
+
+fn dispatch_reflect_construct(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let args_list = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(target) {
+        return Err(JsError::Type(
+            "Reflect.construct: target is not a constructor".into(),
+        ));
+    }
+    let call_args = match obj_ref(args_list) {
+        Some(arr) => collect_array_elements(arr),
+        None => Vec::new(),
+    };
+    // Create a new object, call the constructor with it as `this`.
+    let shape = rjs_core::Shape::new(None);
+    let obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    let this_val = leak_object(runtime, obj);
+    let result = invoke_callable(target, this_val, &call_args, state, ctx, runtime)?;
+    if result.is_object() {
+        Ok(result)
+    } else {
+        Ok(this_val)
+    }
+}
+
+fn dispatch_reflect_define_property(
+    args: &[JsValue],
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let desc_val = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    if !target.is_object() {
+        return Err(JsError::Type(
+            "Reflect.defineProperty: target is not an object".into(),
+        ));
+    }
+    let prop_name = value_to_string(key);
+    let ptr = target
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+    apply_property_descriptor(obj, &prop_name, desc_val, runtime)?;
+    Ok(JsValue::TRUE)
+}
+
+fn dispatch_reflect_delete_property(args: &[JsValue]) -> JsValue {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let obj = match obj_mut(target) {
+        Some(o) => o,
+        None => return JsValue::FALSE,
+    };
+    let name = to_string(key);
+    let had = obj.get_own_property_by_name(&name).is_some();
+    if had {
+        obj.delete_property_by_name(&name);
+    }
+    JsValue::new_bool(had)
+}
+
+fn dispatch_reflect_get(args: &[JsValue]) -> JsValue {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let obj = match obj_ref(target) {
+        Some(o) => o,
+        None => return JsValue::UNDEFINED,
+    };
+    let name = to_string(key);
+    obj.get_property_by_name(&name).unwrap_or(JsValue::UNDEFINED)
+}
+
+fn dispatch_reflect_get_own_property_descriptor(
+    args: &[JsValue],
+    runtime: &mut JsRuntime,
+) -> JsValue {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let obj = match obj_ref(target) {
+        Some(o) => o,
+        None => return JsValue::UNDEFINED,
+    };
+    let name = to_string(key);
+    let val = match obj.get_own_property_by_name(&name) {
+        Some(v) => v,
+        None => return JsValue::UNDEFINED,
+    };
+    // Build a descriptor object {value, writable, enumerable, configurable}.
+    let shape = rjs_core::Shape::new(None);
+    let mut desc = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    let flags = obj.get_property_flags(&name);
+    desc.set_property_by_name("value".to_owned(), val);
+    desc.set_property_by_name(
+        "writable".to_owned(),
+        JsValue::new_bool(flags.contains(PropertyFlags::WRITABLE)),
+    );
+    desc.set_property_by_name(
+        "enumerable".to_owned(),
+        JsValue::new_bool(flags.contains(PropertyFlags::ENUMERABLE)),
+    );
+    desc.set_property_by_name(
+        "configurable".to_owned(),
+        JsValue::new_bool(flags.contains(PropertyFlags::CONFIGURABLE)),
+    );
+    leak_object(runtime, desc)
+}
+
+fn dispatch_reflect_get_prototype_of(args: &[JsValue]) -> JsValue {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !target.is_object() {
+        return JsValue::NULL;
+    }
+    let ptr = match target.as_ptr() {
+        Some(p) => p,
+        None => return JsValue::NULL,
+    };
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    match obj.get_proto() {
+        Some(proto_ptr) => JsValue::new_ptr(JsTag::Object, proto_ptr.cast::<u8>()),
+        None => JsValue::NULL,
+    }
+}
+
+fn dispatch_reflect_has(args: &[JsValue]) -> JsValue {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let obj = match obj_ref(target) {
+        Some(o) => o,
+        None => return JsValue::FALSE,
+    };
+    let name = to_string(key);
+    JsValue::new_bool(obj.get_property_by_name(&name).is_some())
+}
+
+fn dispatch_reflect_is_extensible(args: &[JsValue]) -> JsValue {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let obj = match obj_ref(target) {
+        Some(o) => o,
+        None => return JsValue::FALSE,
+    };
+    JsValue::new_bool(obj.is_extensible())
+}
+
+fn dispatch_reflect_own_keys(args: &[JsValue], runtime: &mut JsRuntime) -> JsValue {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let obj = match obj_ref(target) {
+        Some(o) => o,
+        None => return create_array_from_values(runtime, &[]),
+    };
+    let keys: Vec<JsValue> = obj
+        .own_property_names()
+        .iter()
+        .map(|name| methods::make_string_value(name))
+        .collect();
+    create_array_from_values(runtime, &keys)
+}
+
+fn dispatch_reflect_prevent_extensions(args: &[JsValue]) -> JsValue {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let obj = match obj_mut(target) {
+        Some(o) => o,
+        None => return JsValue::FALSE,
+    };
+    obj.prevent_extensions();
+    JsValue::TRUE
+}
+
+fn dispatch_reflect_set(args: &[JsValue]) -> JsValue {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let value = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    let obj = match obj_mut(target) {
+        Some(o) => o,
+        None => return JsValue::FALSE,
+    };
+    let name = to_string(key);
+    obj.set_property_by_name(name, value);
+    JsValue::TRUE
+}
+
+fn dispatch_reflect_set_prototype_of(args: &[JsValue]) -> JsValue {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let proto = args.get(1).copied().unwrap_or(JsValue::NULL);
+    let obj = match obj_mut(target) {
+        Some(o) => o,
+        None => return JsValue::FALSE,
+    };
+    if proto.is_null() {
+        obj.clear_proto();
+        JsValue::TRUE
+    } else if proto.is_object() {
+        if let Some(p) = proto.as_ptr() {
+            obj.set_proto(p.cast::<JsObject>());
+            JsValue::TRUE
+        } else {
+            JsValue::FALSE
+        }
+    } else {
+        JsValue::FALSE
+    }
 }
 
 // ---------------------------------------------------------------------------
