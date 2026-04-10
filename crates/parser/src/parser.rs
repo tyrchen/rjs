@@ -3364,6 +3364,7 @@ impl<'src> Parser<'src> {
     /// Parse all class elements inside `{ ... }`.
     fn parse_class_elements(&mut self) -> Result<Vec<ClassElement>, ParseError> {
         let mut elements = Vec::new();
+        let mut has_constructor = false;
 
         while !self.check(&Token::RBrace) && !self.check(&Token::Eof) {
             // Skip semicolons between class elements
@@ -3372,6 +3373,15 @@ impl<'src> Parser<'src> {
             }
 
             let elem = self.parse_one_class_element()?;
+
+            // Reject duplicate constructors.
+            if elem.kind == ClassElementKind::Constructor {
+                if has_constructor {
+                    return Err(self.error("a class may only have one constructor"));
+                }
+                has_constructor = true;
+            }
+
             elements.push(elem);
         }
 
@@ -3522,11 +3532,32 @@ impl<'src> Parser<'src> {
             (n, a)
         };
 
+        // Class body early errors per ES2024 §15.7.
+        // `#constructor` private name is forbidden.
+        if is_private && name == "constructor" {
+            return Err(self.error("classes may not have a private element named '#constructor'"));
+        }
+        // Non-computed field named "constructor" is forbidden.
+        if !is_computed && !is_static && name == "constructor" && !self.check(&Token::LParen) {
+            return Err(self.error("classes may not have a field named 'constructor'"));
+        }
+        // Static non-computed element named "prototype" is forbidden.
+        if is_static && !is_computed && name == "prototype" {
+            return Err(self.error("classes may not have a static element named 'prototype'"));
+        }
+
         // Determine if this is a method or a field
         if self.check(&Token::LParen) {
             // It's a method
             let is_ctor =
                 !is_static && !is_private && name == "constructor" && !is_getter && !is_setter;
+
+            // Constructor cannot be a generator, async, getter, or setter.
+            if is_ctor && (_is_generator || _is_async || is_getter || is_setter) {
+                return Err(self.error(
+                    "class constructor may not be a generator, async, getter, or setter",
+                ));
+            }
 
             // Save outer class state
             let outer_in_class_method = self.in_class_method;
