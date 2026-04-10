@@ -19,18 +19,11 @@ use rjs_vm::Interpreter;
 /// Maximum time to allow a single test to execute before declaring timeout.
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Minimal harness that defines `Test262Error` and `assert` helpers.
-///
-/// `assert` is defined as a callable that checks a condition, and also has
-/// `sameValue` and `notSameValue` properties (defined as functions).
-/// Since rjs does not yet support property access on function objects, we
-/// define them as separate named functions and wire up `assert` as an object
-/// that is callable through a special mechanism.
 /// Minimal Test262 harness defining `Test262Error`, `assert`, and helpers.
 ///
-/// The `$assertSameValue`, `$assertNotSameValue`, and `$assertThrows` functions
-/// are referenced by the interpreter's `resolve_function_property` when tests
-/// call `assert.sameValue(...)` etc.
+/// `assert.sameValue`, `assert.notSameValue`, and `assert.throws` are
+/// attached as properties on the `assert` function, matching the real
+/// test262 harness layout.
 const MINIMAL_HARNESS: &str = concat!(
     "function Test262Error(message) { this.message = message; }\n",
     "function assert(condition, message) { if (!condition) { throw new Test262Error(message || \

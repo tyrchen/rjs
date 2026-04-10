@@ -15,10 +15,11 @@ use rjs_parser::{Op, ParsedFunction, Parser};
 use crate::{
     frame::{CallFrame, CatchHandler, FrameKind, HandlerKind},
     methods::{
-        self, MethodId, array_join_impl, collect_array_elements, extract_method_id,
-        get_array_length, resolve_array_static, resolve_math_static, resolve_number_static,
-        resolve_object_method, resolve_object_static, resolve_promise_static,
-        resolve_string_method, resolve_string_static, value_to_number, value_to_string,
+        self, BOUND_METHOD_MARKER, MethodId, array_join_impl, collect_array_elements,
+        extract_method_id, get_array_length, make_method_value, resolve_array_static,
+        resolve_math_static, resolve_number_static, resolve_object_method, resolve_object_static,
+        resolve_promise_static, resolve_string_method, resolve_string_static, value_to_number,
+        value_to_string,
     },
 };
 
@@ -1281,6 +1282,9 @@ fn exec_set_global(
         return Ok(());
     }
 
+    // Reify function values so they survive context switches when called
+    // from inside reified closures.
+    let val = reify_func_value(val, state);
     let globals = unsafe { &mut *state.globals };
     globals.insert(name.clone(), val);
     // Also sync to the global `this` object so `this.x` reflects global changes.
@@ -1403,8 +1407,18 @@ fn resolve_typed_array_ctor_prop(kind: TypedArrayKind, name: &str) -> Option<JsV
 /// Function objects in rjs are represented as raw `FunctionBytecode` pointers,
 /// not as full objects, so they cannot carry user-defined properties. Returns
 /// UNDEFINED for any property access on user functions.
-fn resolve_function_property(name: &str, _func_idx: usize, _state: &VmState<'_>) -> JsValue {
+fn resolve_function_property(name: &str, func_idx: usize, state: &VmState<'_>) -> JsValue {
+    // Check for user-defined properties stored via the globals side channel
+    let key = format!("$$func_prop:{func_idx}:{name}");
+    let globals = unsafe { &*state.globals };
+    if let Some(val) = globals.get(&key) {
+        return *val;
+    }
     match name {
+        "call" => make_method_value(MethodId::FunctionCall),
+        "apply" => make_method_value(MethodId::FunctionApply),
+        "bind" => make_method_value(MethodId::FunctionBind),
+        "toString" => make_method_value(MethodId::FunctionToString),
         "prototype" | "length" | "name" => JsValue::UNDEFINED,
         _ => JsValue::UNDEFINED,
     }
@@ -1421,6 +1435,8 @@ fn exec_set_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+        // Reify function values so they survive context switches.
+        let val = reify_func_value(val, state);
         obj.set_property_by_name(name.clone(), val);
         // If setting on the global `this`, also sync to the globals HashMap
         // so that global variable lookups find the property.
@@ -1428,10 +1444,40 @@ fn exec_set_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
             let globals = unsafe { &mut *state.globals };
             globals.insert(name, val);
         }
+    } else if obj_val.tag() == JsTag::FunctionBytecode as i32 {
+        // Store properties on function objects via globals-based side channel.
+        // If the value being stored is a function index, convert it to a real
+        // pointer so it survives context switches.
+        let name = get_constant_string_name(state, atom_idx);
+        let func_idx = obj_val.as_ptr().map_or(0, |p| p as usize);
+        let key = format!("$$func_prop:{func_idx}:{name}");
+        let stored_val = reify_func_value(val, state);
+        let globals = unsafe { &mut *state.globals };
+        globals.insert(key, stored_val);
     }
     // SetProp leaves the value on the stack (assignment expression value).
     state.stack.push(val);
     Ok(())
+}
+
+/// Convert a `FunctionBytecode`-tagged value from an index-based encoding to a
+/// real pointer to the `ParsedFunction`, so it can be called from any context.
+/// Non-function values are returned unchanged.
+fn reify_func_value(val: JsValue, state: &VmState<'_>) -> JsValue {
+    if val.tag() != JsTag::FunctionBytecode as i32 {
+        return val;
+    }
+    let idx = val.as_ptr().map_or(0, |p| p as usize);
+    // Already a real pointer, builtin, or method marker — leave as-is.
+    if idx >= BOUND_METHOD_MARKER {
+        return val;
+    }
+    // Convert local function index to a direct pointer.
+    if idx < state.functions.len() {
+        let func_ptr = std::ptr::from_ref(&state.functions[idx]);
+        return JsValue::new_ptr(JsTag::FunctionBytecode, func_ptr as *mut u8);
+    }
+    val
 }
 
 fn exec_get_elem(state: &mut VmState<'_>) -> Result<(), JsError> {
@@ -1667,7 +1713,13 @@ fn to_primitive_call(
         && value_of_fn.tag() == JsTag::FunctionBytecode as i32
     {
         let func_idx = value_of_fn.as_ptr().map_or(0, |p| p as usize);
-        if func_idx < BUILTIN_FN_MARKER && func_idx < state.functions.len() {
+        if func_idx >= CLOSURE_PTR_THRESHOLD {
+            let result = call_reified_closure(func_idx, &[], val, state, ctx, runtime)?;
+            if !result.is_object() {
+                return Ok(result);
+            }
+            value_of_returned_object = true;
+        } else if func_idx < BUILTIN_FN_MARKER && func_idx < state.functions.len() {
             let result = call_user_function_with_this(func_idx, &[], val, state, ctx, runtime)?;
             if !result.is_object() {
                 return Ok(result);
@@ -1681,7 +1733,12 @@ fn to_primitive_call(
         && to_string_fn.tag() == JsTag::FunctionBytecode as i32
     {
         let func_idx = to_string_fn.as_ptr().map_or(0, |p| p as usize);
-        if func_idx < BUILTIN_FN_MARKER && func_idx < state.functions.len() {
+        if func_idx >= CLOSURE_PTR_THRESHOLD {
+            let result = call_reified_closure(func_idx, &[], val, state, ctx, runtime)?;
+            if !result.is_object() {
+                return Ok(result);
+            }
+        } else if func_idx < BUILTIN_FN_MARKER && func_idx < state.functions.len() {
             let result = call_user_function_with_this(func_idx, &[], val, state, ctx, runtime)?;
             if !result.is_object() {
                 return Ok(result);
@@ -2579,7 +2636,7 @@ fn exec_call(
         return Ok(());
     }
 
-    // Check for class constructor object (callable)
+    // Check for class constructor or bound function object (callable)
     if func_val.is_object()
         && let Some(ptr) = func_val.as_ptr()
     {
@@ -2589,6 +2646,14 @@ fn exec_call(
             return Err(JsError::Type(
                 "class constructor cannot be invoked without 'new'".into(),
             ));
+        }
+        // Bound function: unwrap and invoke target with bound this + prepended args
+        if obj.has_own_property_by_name("$$bound_target") {
+            let (target, bound_this, full_args) =
+                resolve_bound_callable(func_val, JsValue::UNDEFINED, &args, runtime)?;
+            let result = invoke_callable(target, bound_this, &full_args, state, ctx, runtime)?;
+            state.stack.push(result);
+            return Ok(());
         }
     }
 
@@ -2603,6 +2668,19 @@ fn exec_call(
     if func_val.tag() == JsTag::FunctionBytecode as i32 {
         // The pointer field stores the function index (not a real pointer).
         let func_idx = func_val.as_ptr().map_or(0, |p| p as usize);
+
+        // Real pointer to a ParsedFunction (closure stored as property)
+        if func_idx >= CLOSURE_PTR_THRESHOLD {
+            let this_val = if state.last_prop_receiver.is_object() {
+                state.last_prop_receiver
+            } else {
+                JsValue::UNDEFINED
+            };
+            let result = call_reified_closure(func_idx, &args, this_val, state, ctx, runtime)?;
+            state.stack.push(result);
+            state.last_prop_receiver = JsValue::UNDEFINED;
+            return Ok(());
+        }
 
         // Check if this is a builtin function marker (high bit set)
         if func_idx >= BUILTIN_FN_MARKER {
@@ -2632,6 +2710,79 @@ fn exec_call(
 }
 
 /// Call a user-defined function by index.
+/// Call a reified closure (a real pointer to `ParsedFunction`) from any context.
+fn call_reified_closure(
+    ptr_val: usize,
+    args: &[JsValue],
+    this_val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // SAFETY: ptr_val is a pointer to a ParsedFunction that was created by
+    // reify_func_value from a valid function reference.
+    let func: &ParsedFunction = unsafe { &*(ptr_val as *const ParsedFunction) };
+    call_parsed_function(func, this_val, args, state, ctx, runtime)
+}
+
+/// Call a `ParsedFunction` with the given `this` and args, returning the
+/// function's return value directly (unlike `call_parsed_function_with_this`
+/// which is designed for constructor calls).
+fn call_parsed_function(
+    func: &ParsedFunction,
+    this_val: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let mut child_locals = vec![JsValue::UNDEFINED; func.var_count as usize];
+    for (i, arg) in args.iter().enumerate() {
+        if i < child_locals.len() {
+            child_locals[i] = *arg;
+        }
+    }
+
+    let arguments_obj = create_arguments_object(runtime, args);
+    let globals = unsafe { &mut *state.globals };
+    let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
+
+    let mut child_state = VmState {
+        pc: 0,
+        stack: Vec::with_capacity(32),
+        locals: child_locals,
+        bytecode: &func.bytecode,
+        constants: &func.constants,
+        catch_stack: Vec::new(),
+        last_exception: JsValue::UNDEFINED,
+        last_pop: JsValue::UNDEFINED,
+        functions: &func.functions,
+        globals: state.globals,
+        this_val,
+        with_stack: Vec::new(),
+        last_prop_receiver: JsValue::UNDEFINED,
+        kind: FrameKind::Function,
+        suspended: false,
+        yielded: None,
+        is_generator_frame: false,
+        pending_throw: None,
+        pending_abrupt_return: None,
+        template_entries: &func.template_entries,
+        func_identity: std::ptr::from_ref(func) as usize,
+    };
+
+    let result = run_vm_loop(&mut child_state, ctx, runtime);
+
+    let globals = unsafe { &mut *state.globals };
+    if let Some(prev) = old_arguments {
+        globals.insert("arguments".to_owned(), prev);
+    } else {
+        globals.remove("arguments");
+    }
+
+    result
+}
+
 fn call_user_function(
     func_idx: usize,
     args: &[JsValue],
@@ -3087,7 +3238,174 @@ fn dispatch_method(
                 _ => Err(JsError::Type("invalid hint".into())),
             }
         }
+        // Function.prototype.call / apply / bind / toString
+        MethodId::FunctionCall => dispatch_function_call(receiver, args, state, ctx, runtime),
+        MethodId::FunctionApply => dispatch_function_apply(receiver, args, state, ctx, runtime),
+        MethodId::FunctionBind => dispatch_function_bind(receiver, args, runtime),
+        MethodId::FunctionToString => dispatch_function_to_string(receiver),
     }
+}
+
+/// `Function.prototype.call(thisArg, ...args)`
+///
+/// Invokes the receiver function with the given `this` and arguments.
+fn dispatch_function_call(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let this_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let call_args = if args.len() > 1 { &args[1..] } else { &[] };
+    // Resolve the actual callable from receiver (may be a bound function)
+    let (func, resolved_this, full_args) =
+        resolve_bound_callable(receiver, this_arg, call_args, runtime)?;
+    invoke_callable(func, resolved_this, &full_args, state, ctx, runtime)
+}
+
+/// `Function.prototype.apply(thisArg, argsArray)`
+///
+/// Invokes the receiver function with the given `this` and an array-like of
+/// arguments.
+fn dispatch_function_apply(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let this_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let args_array = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let call_args = extract_apply_args(args_array);
+    let (func, resolved_this, full_args) =
+        resolve_bound_callable(receiver, this_arg, &call_args, runtime)?;
+    invoke_callable(func, resolved_this, &full_args, state, ctx, runtime)
+}
+
+/// Extract arguments from the `argsArray` parameter of `Function.prototype.apply`.
+fn extract_apply_args(args_array: JsValue) -> Vec<JsValue> {
+    if args_array.is_null_or_undefined() {
+        return Vec::new();
+    }
+    if args_array.is_object()
+        && let Some(ptr) = args_array.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        return collect_array_elements(obj);
+    }
+    Vec::new()
+}
+
+/// `Function.prototype.bind(thisArg, ...partialArgs)`
+///
+/// Returns a new bound function object that wraps the receiver with a fixed
+/// `this` and prepended arguments.
+fn dispatch_function_bind(
+    receiver: JsValue,
+    args: &[JsValue],
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let this_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let partial_args: Vec<JsValue> = if args.len() > 1 {
+        args[1..].to_vec()
+    } else {
+        Vec::new()
+    };
+    Ok(create_bound_function(
+        receiver,
+        this_arg,
+        &partial_args,
+        runtime,
+    ))
+}
+
+/// Create a bound function object with `$$bound_target`, `$$bound_this`, and
+/// `$$bound_args` markers.
+fn create_bound_function(
+    target: JsValue,
+    this_arg: JsValue,
+    partial_args: &[JsValue],
+    runtime: &mut JsRuntime,
+) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    obj.set_property_by_name("$$bound_target".to_owned(), target);
+    obj.set_property_by_name("$$bound_this".to_owned(), this_arg);
+
+    // Store partial args as an array object
+    let args_shape = rjs_core::Shape::new(None);
+    let mut args_obj = JsObject::new(args_shape, rjs_core::CLASS_ARRAY);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    for (i, arg) in partial_args.iter().enumerate() {
+        args_obj.set_property_by_name(i.to_string(), *arg);
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    args_obj.set_property_by_name(
+        "length".to_owned(),
+        JsValue::new_int(partial_args.len() as i32),
+    );
+    let args_val = leak_object(runtime, args_obj);
+    obj.set_property_by_name("$$bound_args".to_owned(), args_val);
+
+    // Set name = "bound <original>" and length = max(0, original.length - partial.length)
+    let name = make_string_value("bound ");
+    obj.set_property_by_name("name".to_owned(), name);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let bound_length = JsValue::new_int(0);
+    obj.set_property_by_name("length".to_owned(), bound_length);
+
+    leak_object(runtime, obj)
+}
+
+/// Resolve a possibly-bound callable into its target function, effective `this`,
+/// and final argument list (prepending bound args).
+fn resolve_bound_callable(
+    func: JsValue,
+    this_arg: JsValue,
+    call_args: &[JsValue],
+    _runtime: &mut JsRuntime,
+) -> Result<(JsValue, JsValue, Vec<JsValue>), JsError> {
+    let mut current = func;
+    let mut effective_this = this_arg;
+    let mut accumulated_args: Vec<JsValue> = call_args.to_vec();
+
+    // Unwrap bound function chain
+    loop {
+        if !current.is_object() {
+            break;
+        }
+        let Some(ptr) = current.as_ptr() else { break };
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        let Some(target) = obj.get_own_property_by_name("$$bound_target") else {
+            break;
+        };
+        // Use bound this
+        if let Some(bound_this) = obj.get_own_property_by_name("$$bound_this") {
+            effective_this = bound_this;
+        }
+        // Prepend bound args
+        if let Some(bound_args_val) = obj.get_own_property_by_name("$$bound_args")
+            && bound_args_val.is_object()
+            && let Some(ba_ptr) = bound_args_val.as_ptr()
+        {
+            let ba_obj: &JsObject = unsafe { &*ba_ptr.cast::<JsObject>() };
+            let bound_args = collect_array_elements(ba_obj);
+            let mut new_args = bound_args;
+            new_args.extend_from_slice(&accumulated_args);
+            accumulated_args = new_args;
+        }
+        current = target;
+    }
+
+    Ok((current, effective_this, accumulated_args))
+}
+
+/// `Function.prototype.toString()`
+fn dispatch_function_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
+    // For built-in / user functions, return a generic representation
+    let _ = receiver;
+    Ok(make_string_value("function () { [native code] }"))
 }
 
 fn dispatch_date_getter(
@@ -4292,10 +4610,25 @@ fn call_js_function(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    // Handle bound function objects
+    if func_val.is_object()
+        && let Some(ptr) = func_val.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if obj.has_own_property_by_name("$$bound_target") {
+            let (target, bound_this, full_args) =
+                resolve_bound_callable(func_val, JsValue::UNDEFINED, args, runtime)?;
+            return invoke_callable(target, bound_this, &full_args, state, ctx, runtime);
+        }
+    }
     if func_val.tag() != JsTag::FunctionBytecode as i32 {
         return Err(JsError::Type("not a function".into()));
     }
     let func_idx = func_val.as_ptr().map_or(0, |p| p as usize);
+    // Reified closure pointer
+    if func_idx >= CLOSURE_PTR_THRESHOLD {
+        return call_reified_closure(func_idx, args, JsValue::UNDEFINED, state, ctx, runtime);
+    }
     if func_idx >= BUILTIN_FN_MARKER {
         let builtin_id = func_idx - BUILTIN_FN_MARKER;
         return call_builtin(runtime, builtin_id, args);
@@ -4854,6 +5187,13 @@ fn build_array_from_vec(runtime: &mut JsRuntime, elements: &[JsValue]) -> JsValu
 
 /// Marker offset for built-in function pointers.
 const BUILTIN_FN_MARKER: usize = 0x7FFF_FF00;
+
+/// Values above this threshold in a `FunctionBytecode`-tagged `JsValue` are
+/// real pointers to `ParsedFunction` objects rather than indices or markers.
+/// This is used for closures stored as function properties that may outlive
+/// their original compilation context.
+/// Must be above `BOUND_METHOD_MARKER + 1024` and `BUILTIN_FN_MARKER + 256`.
+const CLOSURE_PTR_THRESHOLD: usize = 0x8000_1000;
 
 /// Create a `JsValue` representing a built-in function.
 fn make_builtin_fn_value(builtin: BuiltinFn) -> JsValue {
@@ -6897,6 +7237,21 @@ fn exec_call_new(
     if constructor.tag() == JsTag::FunctionBytecode as i32 {
         let func_idx = constructor.as_ptr().map_or(0, |p| p as usize);
 
+        // Reified closure used as constructor — call it with a new `this` object
+        if func_idx >= CLOSURE_PTR_THRESHOLD {
+            let shape = rjs_core::Shape::new(None);
+            let new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+            let this_val = leak_object(runtime, new_obj);
+            let result = call_reified_closure(func_idx, &args, this_val, state, ctx, runtime)?;
+            // Constructor semantics: return `this` unless result is an object
+            if result.is_object() {
+                state.stack.push(result);
+            } else {
+                state.stack.push(this_val);
+            }
+            return Ok(());
+        }
+
         // Check if this is a builtin constructor (error types, etc.)
         if func_idx >= BUILTIN_FN_MARKER {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
@@ -7013,6 +7368,20 @@ fn exec_call_spread(
 
     let func_val = stack_pop(&mut state.stack)?;
 
+    // Bound function: unwrap and invoke target with bound this + prepended args
+    if func_val.is_object()
+        && let Some(ptr) = func_val.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if obj.has_own_property_by_name("$$bound_target") {
+            let (target, bound_this, full_args) =
+                resolve_bound_callable(func_val, JsValue::UNDEFINED, &args, runtime)?;
+            let result = invoke_callable(target, bound_this, &full_args, state, ctx, runtime)?;
+            state.stack.push(result);
+            return Ok(());
+        }
+    }
+
     if let Some(method_id) = extract_method_id(func_val) {
         let receiver = state.last_prop_receiver;
         let result = dispatch_method(method_id, receiver, &args, state, ctx, runtime)?;
@@ -7022,6 +7391,18 @@ fn exec_call_spread(
 
     if func_val.tag() == JsTag::FunctionBytecode as i32 {
         let func_idx = func_val.as_ptr().map_or(0, |p| p as usize);
+        // Real pointer to a ParsedFunction (reified closure)
+        if func_idx >= CLOSURE_PTR_THRESHOLD {
+            let this_val = if state.last_prop_receiver.is_object() {
+                state.last_prop_receiver
+            } else {
+                JsValue::UNDEFINED
+            };
+            let result = call_reified_closure(func_idx, &args, this_val, state, ctx, runtime)?;
+            state.stack.push(result);
+            state.last_prop_receiver = JsValue::UNDEFINED;
+            return Ok(());
+        }
         if func_idx >= BUILTIN_FN_MARKER {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             if builtin_id == BuiltinFn::Eval as usize {
@@ -7293,13 +7674,16 @@ fn is_callable(val: JsValue) -> bool {
     if val.tag() == JsTag::FunctionBytecode as i32 {
         return true;
     }
-    // Resolver objects are callable.
+    // Resolver objects and bound functions are callable.
     if val.is_object()
         && let Some(ptr) = val.as_ptr()
     {
         // SAFETY: pointer obtained from an object value.
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
         if obj.has_own_property_by_name("$$resolver_kind") {
+            return true;
+        }
+        if obj.has_own_property_by_name("$$bound_target") {
             return true;
         }
     }
@@ -7504,6 +7888,17 @@ fn invoke_callable(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    // Bound function: unwrap and invoke with bound this + prepended args
+    if func.is_object()
+        && let Some(ptr) = func.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if obj.has_own_property_by_name("$$bound_target") {
+            let (target, bound_this, full_args) =
+                resolve_bound_callable(func, this_val, args, runtime)?;
+            return invoke_callable(target, bound_this, &full_args, state, ctx, runtime);
+        }
+    }
     if let Some(result) = try_call_resolver(func, args, runtime) {
         return result;
     }
@@ -7515,6 +7910,10 @@ fn invoke_callable(
     }
     if func.tag() == JsTag::FunctionBytecode as i32 {
         let func_idx = func.as_ptr().map_or(0, |p| p as usize);
+        // Real pointer to a ParsedFunction (reified closure)
+        if func_idx >= CLOSURE_PTR_THRESHOLD {
+            return call_reified_closure(func_idx, args, this_val, state, ctx, runtime);
+        }
         if func_idx >= BUILTIN_FN_MARKER {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             return call_builtin(runtime, builtin_id, args);

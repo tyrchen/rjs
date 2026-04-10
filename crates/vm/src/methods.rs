@@ -252,6 +252,11 @@ pub enum MethodId {
     DateToLocaleTimeString = 368,
     // Date [Symbol.toPrimitive]
     DateToPrimitive = 369,
+    // Function.prototype methods
+    FunctionCall = 600,
+    FunctionApply = 601,
+    FunctionBind = 602,
+    FunctionToString = 603,
 }
 
 /// Create a `JsValue` representing a bound built-in method.
@@ -267,7 +272,7 @@ pub fn extract_method_id(val: JsValue) -> Option<MethodId> {
         return None;
     }
     let idx = val.as_ptr().map_or(0, |p| p as usize);
-    if !(BOUND_METHOD_MARKER..BOUND_METHOD_MARKER + 512).contains(&idx) {
+    if !(BOUND_METHOD_MARKER..BOUND_METHOD_MARKER + 1024).contains(&idx) {
         return None;
     }
     let id = idx - BOUND_METHOD_MARKER;
@@ -487,6 +492,10 @@ fn method_id_from_u16(id: u16) -> Option<MethodId> {
         367 => Some(MethodId::DateToLocaleString),
         368 => Some(MethodId::DateToLocaleTimeString),
         369 => Some(MethodId::DateToPrimitive),
+        600 => Some(MethodId::FunctionCall),
+        601 => Some(MethodId::FunctionApply),
+        602 => Some(MethodId::FunctionBind),
+        603 => Some(MethodId::FunctionToString),
         _ => None,
     }
 }
@@ -638,6 +647,18 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
         && let Some(v) = resolve_date_method(name)
     {
         return Some(v);
+    }
+
+    // Function.prototype methods on callable objects (bound functions, class constructors)
+    if obj.has_own_property_by_name("$$bound_target")
+        || obj.has_own_property_by_name("$$class_ctor")
+    {
+        match name {
+            "call" => return Some(make_method_value(MethodId::FunctionCall)),
+            "apply" => return Some(make_method_value(MethodId::FunctionApply)),
+            "bind" => return Some(make_method_value(MethodId::FunctionBind)),
+            _ => {}
+        }
     }
 
     // Common methods on all objects
