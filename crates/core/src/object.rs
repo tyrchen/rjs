@@ -810,6 +810,8 @@ impl JsObject {
         self.simple_props.insert(name, value);
     }
 
+    /// Delete an own property by string name, returning whether it existed.
+    ///
     /// Check if a property exists by string name (walks prototype chain).
     #[inline]
     pub fn has_property_by_name(&self, name: &str) -> bool {

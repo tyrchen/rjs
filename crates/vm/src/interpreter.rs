@@ -17,9 +17,9 @@ use crate::{
     methods::{
         self, BOUND_METHOD_MARKER, MethodId, array_join_impl, collect_array_elements,
         extract_method_id, get_array_length, make_method_value, resolve_array_static,
-        resolve_math_static, resolve_number_static, resolve_object_method, resolve_object_static,
-        resolve_promise_static, resolve_string_method, resolve_string_static, value_to_number,
-        value_to_string,
+        resolve_json_static, resolve_math_static, resolve_number_static, resolve_object_method,
+        resolve_object_static, resolve_promise_static, resolve_string_method,
+        resolve_string_static, value_to_number, value_to_string,
     },
 };
 
@@ -69,6 +69,7 @@ enum BuiltinFn {
     Eval = 20,
     // Built-in namespaces
     Math = 25,
+    Json = 26,
     // Function constructor
     Function = 28,
     // Test262 support
@@ -1064,6 +1065,7 @@ fn resolve_builtin_global(name: &str) -> Option<JsValue> {
         "EvalError" => Some(make_builtin_fn_value(BuiltinFn::EvalError)),
         "eval" => Some(make_builtin_fn_value(BuiltinFn::Eval)),
         "Math" => Some(make_builtin_fn_value(BuiltinFn::Math)),
+        "JSON" => Some(make_builtin_fn_value(BuiltinFn::Json)),
         "Function" => Some(make_builtin_fn_value(BuiltinFn::Function)),
         "Test262Error" => Some(make_builtin_fn_value(BuiltinFn::Test262Error)),
         "Symbol" => Some(make_builtin_fn_value(BuiltinFn::Symbol)),
@@ -1365,6 +1367,9 @@ fn resolve_builtin_object_prop(builtin_id: usize, name: &str) -> Option<JsValue>
     }
     if builtin_id == BuiltinFn::Math as usize {
         return resolve_math_static(name);
+    }
+    if builtin_id == BuiltinFn::Json as usize {
+        return resolve_json_static(name);
     }
     if builtin_id == BuiltinFn::Number as usize {
         return resolve_number_static(name);
@@ -2270,7 +2275,7 @@ fn exec_instanceof(state: &mut VmState<'_>) -> Result<(), JsError> {
     // Built-in namespaces like `Math` are stored as FunctionBytecode but are
     // not callable as constructors. Reject them with a TypeError.
     if let Some(builtin_id) = extract_builtin_id(rhs)
-        && builtin_id == BuiltinFn::Math as usize
+        && (builtin_id == BuiltinFn::Math as usize || builtin_id == BuiltinFn::Json as usize)
     {
         return Err(JsError::Type(
             "right-hand side of 'instanceof' is not callable".into(),
@@ -3291,6 +3296,9 @@ fn dispatch_method(
         MethodId::FunctionApply => dispatch_function_apply(receiver, args, state, ctx, runtime),
         MethodId::FunctionBind => dispatch_function_bind(receiver, args, runtime),
         MethodId::FunctionToString => dispatch_function_to_string(receiver),
+        // JSON static methods
+        MethodId::JsonParse => dispatch_json_parse(runtime, args, state, ctx),
+        MethodId::JsonStringify => dispatch_json_stringify(runtime, args, state, ctx),
     }
 }
 
@@ -3454,6 +3462,827 @@ fn dispatch_function_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
     // For built-in / user functions, return a generic representation
     let _ = receiver;
     Ok(make_string_value("function () { [native code] }"))
+}
+
+// ---------------------------------------------------------------------------
+// JSON.parse / JSON.stringify
+// ---------------------------------------------------------------------------
+
+/// `JSON.parse(text [, reviver])`
+fn dispatch_json_parse(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+) -> Result<JsValue, JsError> {
+    let text_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let text = to_string(text_val);
+    let reviver = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+
+    let parsed = json_parse_to_js(&text, runtime)?;
+
+    // If reviver is a function, apply it
+    if is_callable(reviver) {
+        // Wrap in a holder object: {"": parsed}
+        let shape = rjs_core::Shape::new(None);
+        let mut holder = rjs_core::JsObject::new(shape, rjs_core::CLASS_OBJECT);
+        holder.set_property_by_name(String::new(), parsed);
+        let holder_val = leak_object(runtime, holder);
+        json_reviver_walk(holder_val, "", reviver, state, ctx, runtime)
+    } else {
+        Ok(parsed)
+    }
+}
+
+/// Recursive walk for JSON.parse reviver.
+fn json_reviver_walk(
+    holder: JsValue,
+    key: &str,
+    reviver: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let val = if holder.is_object()
+        && let Some(ptr) = holder.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        obj.get_property_by_name(key).unwrap_or(JsValue::UNDEFINED)
+    } else {
+        JsValue::UNDEFINED
+    };
+
+    if val.is_object()
+        && let Some(ptr) = val.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        let is_array = obj.class_id() == rjs_core::CLASS_ARRAY;
+
+        if is_array {
+            let len = get_array_length(obj) as usize;
+            for i in 0..len {
+                let idx_str = i.to_string();
+                let new_elem = json_reviver_walk(val, &idx_str, reviver, state, ctx, runtime)?;
+                if new_elem.is_undefined() {
+                    // Delete the property
+                    if let Some(obj_mut) = val.as_ptr() {
+                        let obj_m: &mut JsObject = unsafe { &mut *obj_mut.cast::<JsObject>() };
+                        obj_m.delete_property_by_name(&idx_str);
+                    }
+                } else if let Some(obj_mut) = val.as_ptr() {
+                    let obj_m: &mut JsObject = unsafe { &mut *obj_mut.cast::<JsObject>() };
+                    obj_m.set_property_by_name(idx_str, new_elem);
+                }
+            }
+        } else {
+            // Collect keys first to avoid borrow issues
+            let keys: Vec<String> = obj
+                .simple_props()
+                .keys()
+                .filter(|k| !k.starts_with("$$"))
+                .cloned()
+                .collect();
+            for k in &keys {
+                let new_val = json_reviver_walk(val, k, reviver, state, ctx, runtime)?;
+                if new_val.is_undefined() {
+                    if let Some(obj_mut) = val.as_ptr() {
+                        let obj_m: &mut JsObject = unsafe { &mut *obj_mut.cast::<JsObject>() };
+                        obj_m.delete_property_by_name(k);
+                    }
+                } else if let Some(obj_mut) = val.as_ptr() {
+                    let obj_m: &mut JsObject = unsafe { &mut *obj_mut.cast::<JsObject>() };
+                    obj_m.set_property_by_name(k.clone(), new_val);
+                }
+            }
+        }
+    }
+
+    // Call reviver(key, val)
+    let key_val = methods::make_string_value(key);
+    let current_val = if holder.is_object()
+        && let Some(ptr) = holder.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        obj.get_property_by_name(key).unwrap_or(JsValue::UNDEFINED)
+    } else {
+        JsValue::UNDEFINED
+    };
+
+    invoke_callable(
+        reviver,
+        holder,
+        &[key_val, current_val],
+        state,
+        ctx,
+        runtime,
+    )
+}
+
+/// `JSON.stringify(value [, replacer [, space]])`
+fn dispatch_json_stringify(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+) -> Result<JsValue, JsError> {
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let replacer_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let space_val = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+
+    // Parse space parameter
+    let gap = parse_json_gap(space_val);
+
+    // Parse replacer parameter
+    let replacer = parse_json_replacer(replacer_val);
+
+    // Build circular reference detection stack
+    let mut stack: Vec<*const u8> = Vec::new();
+
+    let result = json_stringify_value(value, &replacer, &gap, "", &mut stack, runtime, state, ctx)?;
+
+    match result {
+        Some(s) => Ok(methods::make_string_value(&s)),
+        None => Ok(JsValue::UNDEFINED),
+    }
+}
+
+/// Parsed replacer for JSON.stringify.
+enum JsonReplacer {
+    /// No replacer.
+    None,
+    /// Replacer function.
+    Function(JsValue),
+    /// Whitelist of allowed property names.
+    AllowList(Vec<String>),
+}
+
+/// Parse the space parameter into a gap string.
+fn parse_json_gap(space_val: JsValue) -> String {
+    if let Some(i) = space_val.as_int() {
+        let n = i.clamp(0, 10) as usize;
+        " ".repeat(n)
+    } else if let Some(f) = space_val.as_float64() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let n = f.clamp(0.0, 10.0) as usize;
+        " ".repeat(n)
+    } else if space_val.is_string()
+        && let Some(ptr) = space_val.as_ptr()
+    {
+        let js_str: &JsString = unsafe { &*ptr.cast::<JsString>() };
+        let s = js_str.to_rust_string();
+        if s.len() > 10 { s[..10].to_owned() } else { s }
+    } else {
+        String::new()
+    }
+}
+
+/// Parse the replacer parameter.
+fn parse_json_replacer(replacer_val: JsValue) -> JsonReplacer {
+    if is_callable(replacer_val) {
+        return JsonReplacer::Function(replacer_val);
+    }
+    if replacer_val.is_object()
+        && let Some(ptr) = replacer_val.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if obj.class_id() == rjs_core::CLASS_ARRAY {
+            let elements = collect_array_elements(obj);
+            let mut allow_list = Vec::new();
+            for elem in &elements {
+                if elem.is_string()
+                    && let Some(p) = elem.as_ptr()
+                {
+                    let s: &JsString = unsafe { &*p.cast::<JsString>() };
+                    allow_list.push(s.to_rust_string());
+                } else if elem.is_number() {
+                    allow_list.push(to_string(*elem));
+                }
+            }
+            return JsonReplacer::AllowList(allow_list);
+        }
+    }
+    JsonReplacer::None
+}
+
+/// Core recursive JSON.stringify implementation.
+#[allow(clippy::too_many_arguments)]
+fn json_stringify_value(
+    value: JsValue,
+    replacer: &JsonReplacer,
+    gap: &str,
+    indent: &str,
+    stack: &mut Vec<*const u8>,
+    runtime: &mut JsRuntime,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+) -> Result<Option<String>, JsError> {
+    // Check for toJSON method on objects
+    let value = if value.is_object()
+        && let Some(ptr) = value.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(to_json_fn) = obj.get_property_by_name("toJSON") {
+            if is_callable(to_json_fn) {
+                invoke_callable(to_json_fn, value, &[], state, ctx, runtime)?
+            } else {
+                value
+            }
+        } else {
+            value
+        }
+    } else {
+        value
+    };
+
+    // Handle Number/String/Boolean wrapper objects
+    let value = unwrap_primitive_wrapper(value);
+
+    // Primitives
+    if value.is_null() {
+        return Ok(Some("null".to_owned()));
+    }
+    if let Some(b) = value.as_bool() {
+        return Ok(Some(if b { "true" } else { "false" }.to_owned()));
+    }
+    if let Some(i) = value.as_int() {
+        return Ok(Some(i.to_string()));
+    }
+    if let Some(f) = value.as_float64() {
+        if f.is_nan() || f.is_infinite() {
+            return Ok(Some("null".to_owned()));
+        }
+        return Ok(Some(js_format_number(f)));
+    }
+    if value.is_string()
+        && let Some(ptr) = value.as_ptr()
+    {
+        let js_str: &JsString = unsafe { &*ptr.cast::<JsString>() };
+        let s = js_str.to_rust_string();
+        return Ok(Some(format!("\"{}\"", escape_json_string(&s))));
+    }
+    // BigInt: throw TypeError
+    if value.tag() == JsTag::BigInt as i32 || value.tag() == JsTag::ShortBigInt as i32 {
+        return Err(JsError::Type(
+            "Do not know how to serialize a BigInt".into(),
+        ));
+    }
+    // Symbol or function: return None (omit)
+    if value.tag() == JsTag::Symbol as i32 {
+        return Ok(None);
+    }
+    if value.tag() == JsTag::FunctionBytecode as i32 {
+        return Ok(None);
+    }
+    if value.is_undefined() {
+        return Ok(None);
+    }
+
+    // Object or array
+    if value.is_object()
+        && let Some(ptr) = value.as_ptr()
+    {
+        // Circular reference check
+        let raw = ptr.cast::<u8>() as *const u8;
+        if stack.contains(&raw) {
+            return Err(JsError::Type(
+                "Converting circular structure to JSON".into(),
+            ));
+        }
+        stack.push(raw);
+
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        let result = if obj.class_id() == rjs_core::CLASS_ARRAY {
+            json_stringify_array(
+                value, obj, replacer, gap, indent, stack, runtime, state, ctx,
+            )
+        } else {
+            json_stringify_object(
+                value, obj, replacer, gap, indent, stack, runtime, state, ctx,
+            )
+        };
+
+        stack.pop();
+        result.map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Stringify a JS array.
+#[allow(clippy::too_many_arguments)]
+fn json_stringify_array(
+    _arr_val: JsValue,
+    obj: &JsObject,
+    replacer: &JsonReplacer,
+    gap: &str,
+    indent: &str,
+    stack: &mut Vec<*const u8>,
+    runtime: &mut JsRuntime,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+) -> Result<String, JsError> {
+    let len = get_array_length(obj) as usize;
+
+    if len == 0 {
+        return Ok("[]".to_owned());
+    }
+
+    let new_indent = if gap.is_empty() {
+        String::new()
+    } else {
+        format!("{indent}{gap}")
+    };
+
+    let mut parts = Vec::with_capacity(len);
+    for i in 0..len {
+        let elem = obj
+            .get_property_by_name(&i.to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        let serialized =
+            json_stringify_value(elem, replacer, gap, &new_indent, stack, runtime, state, ctx)?;
+        parts.push(serialized.unwrap_or_else(|| "null".to_owned()));
+    }
+
+    if gap.is_empty() {
+        Ok(format!("[{}]", parts.join(",")))
+    } else {
+        let sep = format!(",\n{new_indent}");
+        Ok(format!("[\n{new_indent}{}\n{indent}]", parts.join(&sep)))
+    }
+}
+
+/// Stringify a JS object.
+#[allow(clippy::too_many_arguments)]
+fn json_stringify_object(
+    holder: JsValue,
+    obj: &JsObject,
+    replacer: &JsonReplacer,
+    gap: &str,
+    indent: &str,
+    stack: &mut Vec<*const u8>,
+    runtime: &mut JsRuntime,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+) -> Result<String, JsError> {
+    let new_indent = if gap.is_empty() {
+        String::new()
+    } else {
+        format!("{indent}{gap}")
+    };
+
+    // Determine which keys to use
+    let keys: Vec<String> = match replacer {
+        JsonReplacer::AllowList(list) => list.clone(),
+        _ => {
+            // Collect own enumerable string keys, sorted for determinism
+            let mut k: Vec<String> = obj
+                .simple_props()
+                .keys()
+                .filter(|k| !k.starts_with("$$"))
+                .cloned()
+                .collect();
+            k.sort();
+            k
+        }
+    };
+
+    let mut parts = Vec::new();
+    for key in &keys {
+        let mut prop_val = obj.get_property_by_name(key).unwrap_or(JsValue::UNDEFINED);
+
+        // If replacer is a function, call it
+        if let JsonReplacer::Function(func) = replacer {
+            let key_val = methods::make_string_value(key);
+            prop_val = invoke_callable(*func, holder, &[key_val, prop_val], state, ctx, runtime)?;
+        }
+
+        let serialized = json_stringify_value(
+            prop_val,
+            replacer,
+            gap,
+            &new_indent,
+            stack,
+            runtime,
+            state,
+            ctx,
+        )?;
+        if let Some(val_str) = serialized {
+            let key_str = format!("\"{}\"", escape_json_string(key));
+            if gap.is_empty() {
+                parts.push(format!("{key_str}:{val_str}"));
+            } else {
+                parts.push(format!("{key_str}: {val_str}"));
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        return Ok("{}".to_owned());
+    }
+
+    if gap.is_empty() {
+        Ok(format!("{{{}}}", parts.join(",")))
+    } else {
+        let sep = format!(",\n{new_indent}");
+        Ok(format!("{{\n{new_indent}{}\n{indent}}}", parts.join(&sep)))
+    }
+}
+
+/// Unwrap Number/String/Boolean wrapper objects to their primitive value.
+fn unwrap_primitive_wrapper(value: JsValue) -> JsValue {
+    if !value.is_object() {
+        return value;
+    }
+    if let Some(ptr) = value.as_ptr() {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        let class = obj.class_id();
+        if (class == rjs_core::CLASS_NUMBER
+            || class == rjs_core::CLASS_STRING
+            || class == rjs_core::CLASS_BOOLEAN)
+            && let Some(prim) = obj.get_property_by_name("$$primitiveValue")
+        {
+            return prim;
+        }
+    }
+    value
+}
+
+/// Escape a string for JSON output.
+fn escape_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            c if c < '\u{0020}' => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Parse JSON text into a JS value, creating real arrays and objects.
+fn json_parse_to_js(text: &str, runtime: &mut JsRuntime) -> Result<JsValue, JsError> {
+    let mut parser = JsonParserRuntime::new(text.as_bytes());
+    let value = parser.parse_value(runtime)?;
+    parser.skip_whitespace();
+    if parser.pos < parser.input.len() {
+        return Err(JsError::Syntax(
+            "unexpected characters after JSON value".into(),
+        ));
+    }
+    Ok(value)
+}
+
+/// JSON parser that produces real JS objects/arrays via runtime allocation.
+#[derive(Debug)]
+struct JsonParserRuntime<'a> {
+    input: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParserRuntime<'a> {
+    fn new(input: &'a [u8]) -> Self {
+        Self { input, pos: 0 }
+    }
+
+    fn skip_whitespace(&mut self) {
+        while self.pos < self.input.len() {
+            match self.input[self.pos] {
+                b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.input.get(self.pos).copied()
+    }
+
+    fn advance(&mut self) -> Option<u8> {
+        if self.pos < self.input.len() {
+            let b = self.input[self.pos];
+            self.pos += 1;
+            Some(b)
+        } else {
+            None
+        }
+    }
+
+    fn expect(&mut self, expected: u8) -> Result<(), JsError> {
+        match self.advance() {
+            Some(b) if b == expected => Ok(()),
+            Some(b) => Err(JsError::Syntax(format!(
+                "expected '{}', found '{}'",
+                expected as char, b as char
+            ))),
+            None => Err(JsError::Syntax(format!(
+                "expected '{}', found end of input",
+                expected as char
+            ))),
+        }
+    }
+
+    fn parse_value(&mut self, runtime: &mut JsRuntime) -> Result<JsValue, JsError> {
+        self.skip_whitespace();
+        match self.peek() {
+            Some(b'"') => self.parse_string(),
+            Some(b't') => self.parse_true(),
+            Some(b'f') => self.parse_false(),
+            Some(b'n') => self.parse_null(),
+            Some(b'[') => self.parse_array(runtime),
+            Some(b'{') => self.parse_object(runtime),
+            Some(b'-') | Some(b'0'..=b'9') => self.parse_number(),
+            Some(b) => Err(JsError::Syntax(format!(
+                "unexpected character '{}'",
+                b as char
+            ))),
+            None => Err(JsError::Syntax("unexpected end of input".into())),
+        }
+    }
+
+    fn parse_true(&mut self) -> Result<JsValue, JsError> {
+        self.expect_literal(b"true")?;
+        Ok(JsValue::TRUE)
+    }
+
+    fn parse_false(&mut self) -> Result<JsValue, JsError> {
+        self.expect_literal(b"false")?;
+        Ok(JsValue::FALSE)
+    }
+
+    fn parse_null(&mut self) -> Result<JsValue, JsError> {
+        self.expect_literal(b"null")?;
+        Ok(JsValue::NULL)
+    }
+
+    fn expect_literal(&mut self, literal: &[u8]) -> Result<(), JsError> {
+        for &expected in literal {
+            match self.advance() {
+                Some(b) if b == expected => {}
+                _ => {
+                    return Err(JsError::Syntax(format!(
+                        "expected '{}'",
+                        std::str::from_utf8(literal).unwrap_or("?")
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_number(&mut self) -> Result<JsValue, JsError> {
+        let start = self.pos;
+
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(JsError::Syntax("invalid number".into())),
+        }
+
+        let mut is_float = false;
+
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            if self.pos >= self.input.len() || !self.input[self.pos].is_ascii_digit() {
+                return Err(JsError::Syntax(
+                    "invalid number: expected digit after '.'".into(),
+                ));
+            }
+            while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+
+        if self.peek() == Some(b'e') || self.peek() == Some(b'E') {
+            is_float = true;
+            self.pos += 1;
+            if self.peek() == Some(b'+') || self.peek() == Some(b'-') {
+                self.pos += 1;
+            }
+            if self.pos >= self.input.len() || !self.input[self.pos].is_ascii_digit() {
+                return Err(JsError::Syntax(
+                    "invalid number: expected digit in exponent".into(),
+                ));
+            }
+            while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+
+        let num_str = std::str::from_utf8(&self.input[start..self.pos])
+            .map_err(|_| JsError::Syntax("invalid UTF-8 in number".into()))?;
+
+        if !is_float && let Ok(i) = num_str.parse::<i32>() {
+            return Ok(JsValue::new_int(i));
+        }
+
+        let f: f64 = num_str
+            .parse()
+            .map_err(|_| JsError::Syntax(format!("invalid number: {num_str}")))?;
+        Ok(JsValue::new_float64(f))
+    }
+
+    fn parse_string(&mut self) -> Result<JsValue, JsError> {
+        let s = self.parse_string_raw()?;
+        Ok(methods::make_string_value(&s))
+    }
+
+    fn parse_string_raw(&mut self) -> Result<String, JsError> {
+        self.expect(b'"')?;
+        let mut buf = String::new();
+
+        loop {
+            match self.advance() {
+                Some(b'"') => break,
+                Some(b'\\') => {
+                    self.parse_escape(&mut buf)?;
+                }
+                Some(b) if b >= 0x80 => {
+                    // Multi-byte UTF-8: rewind and decode properly
+                    self.pos -= 1;
+                    let ch = self.decode_utf8_char()?;
+                    buf.push(ch);
+                }
+                Some(b) if b >= 0x20 => buf.push(b as char),
+                Some(_) => return Err(JsError::Syntax("invalid character in string".into())),
+                None => return Err(JsError::Syntax("unterminated string".into())),
+            }
+        }
+
+        Ok(buf)
+    }
+
+    fn decode_utf8_char(&mut self) -> Result<char, JsError> {
+        let remaining = &self.input[self.pos..];
+        let s = std::str::from_utf8(remaining)
+            .map_err(|_| JsError::Syntax("invalid UTF-8 in string".into()))?;
+        let ch = s
+            .chars()
+            .next()
+            .ok_or_else(|| JsError::Syntax("unexpected end of string".into()))?;
+        self.pos += ch.len_utf8();
+        Ok(ch)
+    }
+
+    fn parse_escape(&mut self, buf: &mut String) -> Result<(), JsError> {
+        match self.advance() {
+            Some(b'"') => buf.push('"'),
+            Some(b'\\') => buf.push('\\'),
+            Some(b'/') => buf.push('/'),
+            Some(b'b') => buf.push('\u{0008}'),
+            Some(b'f') => buf.push('\u{000C}'),
+            Some(b'n') => buf.push('\n'),
+            Some(b'r') => buf.push('\r'),
+            Some(b't') => buf.push('\t'),
+            Some(b'u') => {
+                let code = self.parse_hex4()?;
+                // Handle surrogate pairs
+                if (0xD800..=0xDBFF).contains(&code) {
+                    // High surrogate — expect \uXXXX low surrogate
+                    if self.peek() == Some(b'\\') {
+                        self.pos += 1;
+                        if self.peek() == Some(b'u') {
+                            self.pos += 1;
+                            let low = self.parse_hex4()?;
+                            if (0xDC00..=0xDFFF).contains(&low) {
+                                let cp = 0x10000
+                                    + ((code as u32 - 0xD800) << 10)
+                                    + (low as u32 - 0xDC00);
+                                if let Some(ch) = char::from_u32(cp) {
+                                    buf.push(ch);
+                                } else {
+                                    return Err(JsError::Syntax("invalid surrogate pair".into()));
+                                }
+                            } else {
+                                // Not a low surrogate — emit replacement
+                                buf.push('\u{FFFD}');
+                                if let Some(ch) = char::from_u32(low as u32) {
+                                    buf.push(ch);
+                                }
+                            }
+                        } else {
+                            self.pos -= 1; // put back the non-u char
+                            buf.push('\u{FFFD}');
+                        }
+                    } else {
+                        buf.push('\u{FFFD}');
+                    }
+                } else if let Some(ch) = char::from_u32(code as u32) {
+                    buf.push(ch);
+                } else {
+                    return Err(JsError::Syntax("invalid unicode code point".into()));
+                }
+            }
+            _ => return Err(JsError::Syntax("invalid escape sequence".into())),
+        }
+        Ok(())
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, JsError> {
+        let mut code: u16 = 0;
+        for _ in 0..4 {
+            let b = self
+                .advance()
+                .ok_or_else(|| JsError::Syntax("unterminated unicode escape".into()))?;
+            let digit = match b {
+                b'0'..=b'9' => u16::from(b - b'0'),
+                b'a'..=b'f' => u16::from(b - b'a') + 10,
+                b'A'..=b'F' => u16::from(b - b'A') + 10,
+                _ => return Err(JsError::Syntax("invalid unicode escape digit".into())),
+            };
+            code = (code << 4) | digit;
+        }
+        Ok(code)
+    }
+
+    fn parse_array(&mut self, runtime: &mut JsRuntime) -> Result<JsValue, JsError> {
+        self.expect(b'[')?;
+        self.skip_whitespace();
+
+        let mut elements: Vec<JsValue> = Vec::new();
+
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(build_array_from_vec(runtime, &elements));
+        }
+
+        loop {
+            let val = self.parse_value(runtime)?;
+            elements.push(val);
+            self.skip_whitespace();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(JsError::Syntax("expected ',' or ']' in array".into())),
+            }
+        }
+
+        Ok(build_array_from_vec(runtime, &elements))
+    }
+
+    fn parse_object(&mut self, runtime: &mut JsRuntime) -> Result<JsValue, JsError> {
+        self.expect(b'{')?;
+        self.skip_whitespace();
+
+        let shape = rjs_core::Shape::new(None);
+        let mut obj = rjs_core::JsObject::new(shape, rjs_core::CLASS_OBJECT);
+
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(leak_object(runtime, obj));
+        }
+
+        loop {
+            self.skip_whitespace();
+            if self.peek() != Some(b'"') {
+                return Err(JsError::Syntax("expected string key in object".into()));
+            }
+            let key = self.parse_string_raw()?;
+            self.skip_whitespace();
+            self.expect(b':')?;
+            let val = self.parse_value(runtime)?;
+            obj.set_property_by_name(key, val);
+            self.skip_whitespace();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(JsError::Syntax("expected ',' or '}' in object".into())),
+            }
+        }
+
+        Ok(leak_object(runtime, obj))
+    }
 }
 
 fn dispatch_date_getter(

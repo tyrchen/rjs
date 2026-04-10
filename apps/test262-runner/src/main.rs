@@ -338,10 +338,6 @@ fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
     if source.contains("new RegExp(") || source.contains("new Function(") {
         return Some("uses new Constructor()".into());
     }
-    // JSON is not yet implemented.
-    if source.contains("JSON.") {
-        return Some("uses JSON built-in".into());
-    }
     // __proto__ direct access is not yet supported (prototype chain is via Object methods).
     if source.contains("__proto__") {
         return Some("uses __proto__".into());
@@ -600,6 +596,7 @@ fn curated_test_dirs() -> Vec<&'static str> {
         "language/statements/class",
         "language/expressions/class",
         "built-ins/Date",
+        "built-ins/JSON",
     ]
 }
 

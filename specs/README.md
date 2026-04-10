@@ -10,3 +10,4 @@ All specs for AI to generate code.
 - [test262-compliance.md](test262-compliance.md) - Test262 Compliance: root cause analysis of all 2851 tests, 9-phase fix plan with task breakdown
 - [missing-features-impl-plan.md](missing-features-impl-plan.md) - Phased plan for the seven remaining gaps (generators, classes, real Promise queue, TypedArray methods, Date, tagged templates, GC integration)
 - [gap-analysis.md](gap-analysis.md) - Gap Analysis: line-by-line comparison of QuickJS-ng (77K LoC) vs rjs (22K LoC), all missing subsystems documented
+- [remaining-gaps-impl-plan.md](remaining-gaps-impl-plan.md) - Comprehensive remaining gaps analysis: feature-by-feature comparison across language features, built-ins, object model, error handling, scoping, and test262 compliance with priority-ordered roadmap
