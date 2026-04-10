@@ -508,6 +508,8 @@ fn dispatch_op(
         Some(Op::Jump) => exec_jump(state)?,
         Some(Op::JumpIfFalse) => exec_jump_if(state, false)?,
         Some(Op::JumpIfTrue) => exec_jump_if(state, true)?,
+        Some(Op::JumpIfNullish) => exec_jump_if_nullish(state, true)?,
+        Some(Op::JumpIfNotNullish) => exec_jump_if_nullish(state, false)?,
         Some(Op::Call) => exec_call(state, ctx, runtime)?,
         Some(Op::CallNew) => exec_call_new(state, ctx, runtime)?,
         Some(Op::CallSpread) => exec_call_spread(state, ctx, runtime)?,
@@ -659,6 +661,8 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         60 => Some(Op::Jump),
         61 => Some(Op::JumpIfFalse),
         62 => Some(Op::JumpIfTrue),
+        63 => Some(Op::JumpIfNullish),
+        64 => Some(Op::JumpIfNotNullish),
         70 => Some(Op::Call),
         71 => Some(Op::CallNew),
         72 => Some(Op::Return),
@@ -2604,6 +2608,28 @@ fn exec_jump_if(state: &mut VmState<'_>, jump_if_true: bool) -> Result<(), JsErr
         if target < 0 || target as usize > state.bytecode.len() {
             return Err(JsError::Internal(format!(
                 "conditional jump target {target} out of bounds"
+            )));
+        }
+        #[allow(clippy::cast_sign_loss)]
+        {
+            state.pc = target as usize;
+        }
+    }
+    Ok(())
+}
+
+/// Jump if the popped value is null/undefined (`jump_if_nullish == true`)
+/// or if it is NOT null/undefined (`jump_if_nullish == false`).
+fn exec_jump_if_nullish(state: &mut VmState<'_>, jump_if_nullish: bool) -> Result<(), JsError> {
+    let offset = read_i32(state)?;
+    let val = stack_pop(&mut state.stack)?;
+    let is_nullish = val.is_null_or_undefined();
+
+    if is_nullish == jump_if_nullish {
+        let target = (state.pc as i64) + i64::from(offset);
+        if target < 0 || target as usize > state.bytecode.len() {
+            return Err(JsError::Internal(format!(
+                "nullish jump target {target} out of bounds"
             )));
         }
         #[allow(clippy::cast_sign_loss)]

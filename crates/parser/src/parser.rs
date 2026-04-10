@@ -335,6 +335,13 @@ pub enum Op {
     /// Operand: `[u32 template_idx]`
     TemplateObject = 132,
 
+    /// Jump if top of stack is null or undefined (pops). `JumpIfNullish <i32 offset>`.
+    /// Used by optional chaining `?.` to short-circuit to `undefined`.
+    JumpIfNullish = 63,
+    /// Jump if top of stack is NOT null/undefined (pops). `JumpIfNotNullish <i32 offset>`.
+    /// Used by nullish coalescing `??` to skip the right operand.
+    JumpIfNotNullish = 64,
+
     /// Halt execution (end of script).
     Halt = 255,
 }
@@ -3731,12 +3738,33 @@ impl<'src> Parser<'src> {
                 }
             }
 
+            // Logical assignment operators (??=, ||=, &&=) are short-circuiting:
+            // the RHS is not evaluated and no assignment occurs if the condition
+            // is already satisfied.
+            let is_logical_assign = matches!(
+                op,
+                Token::QuestionQuestionEq | Token::PipePipeEq | Token::AmpAmpEq
+            );
+
             match lhs {
                 LhsTarget::Local(idx) => {
                     if op == Token::Eq {
                         // Simple assignment: discard the GetLocal, emit RHS, then SetLocal.
                         self.bytecode.truncate(bc_start);
                         self.parse_assignment_expr()?;
+                    } else if is_logical_assign {
+                        // Short-circuit: read current value, dup, check, maybe skip RHS+store.
+                        // Stack after GetLocal: [old_val]
+                        let end_label = self.emit_label();
+                        self.emit_op(Op::Dup);
+                        self.emit_logical_assign_jump(&op, end_label);
+                        // Condition not met: pop old value, evaluate RHS, store it.
+                        self.emit_op(Op::Pop);
+                        self.parse_assignment_expr()?;
+                        self.emit_op(Op::SetLocal);
+                        self.emit_u16(idx);
+                        self.patch_label(end_label);
+                        return Ok(());
                     } else {
                         // Compound: keep the GetLocal (reads current value), emit RHS, apply op.
                         self.parse_assignment_expr()?;
@@ -3749,6 +3777,16 @@ impl<'src> Parser<'src> {
                     if op == Token::Eq {
                         self.bytecode.truncate(bc_start);
                         self.parse_assignment_expr()?;
+                    } else if is_logical_assign {
+                        let end_label = self.emit_label();
+                        self.emit_op(Op::Dup);
+                        self.emit_logical_assign_jump(&op, end_label);
+                        self.emit_op(Op::Pop);
+                        self.parse_assignment_expr()?;
+                        self.emit_op(Op::SetGlobal);
+                        self.emit_u32(const_idx);
+                        self.patch_label(end_label);
+                        return Ok(());
                     } else {
                         self.parse_assignment_expr()?;
                         self.emit_compound_op(&op);
@@ -3759,15 +3797,42 @@ impl<'src> Parser<'src> {
                 LhsTarget::Property { obj_end, atom_idx } => {
                     // Truncate the trailing GetProp, leaving the object on the stack.
                     self.bytecode.truncate(obj_end);
-                    if op != Token::Eq {
+                    if op == Token::Eq {
+                        self.parse_assignment_expr()?;
+                    } else if is_logical_assign {
+                        // Stack: [obj]
+                        self.emit_op(Op::Dup);
+                        self.emit_op(Op::GetProp);
+                        self.emit_u32(atom_idx);
+                        // Stack: [obj, old_val]
+                        let end_label = self.emit_label();
+                        self.emit_op(Op::Dup);
+                        self.emit_logical_assign_jump(&op, end_label);
+                        // Condition not met: pop old value, evaluate RHS, store.
+                        // Stack: [obj, old_val]
+                        self.emit_op(Op::Pop);
+                        self.parse_assignment_expr()?;
+                        // Stack: [obj, new_val]
+                        // We need to SetProp but also leave the value on stack.
+                        // Swap so obj is on top, then use Swap+SetProp pattern.
+                        self.emit_op(Op::SetProp);
+                        self.emit_u32(atom_idx);
+                        let done_label = self.emit_label();
+                        self.emit_op(Op::Jump);
+                        self.emit_jump_placeholder(done_label);
+                        // Short-circuit path: stack has [obj, old_val], remove obj from under.
+                        self.patch_label(end_label);
+                        self.emit_op(Op::Swap);
+                        self.emit_op(Op::Pop);
+                        self.patch_label(done_label);
+                        return Ok(());
+                    } else {
                         // Compound: duplicate the object, get old value, emit RHS, apply op.
                         self.emit_op(Op::Dup);
                         self.emit_op(Op::GetProp);
                         self.emit_u32(atom_idx);
                         self.parse_assignment_expr()?;
                         self.emit_compound_op(&op);
-                    } else {
-                        self.parse_assignment_expr()?;
                     }
                     self.emit_op(Op::SetProp);
                     self.emit_u32(atom_idx);
@@ -3775,8 +3840,6 @@ impl<'src> Parser<'src> {
                 LhsTarget::Element { elem_start } => {
                     // Truncate the trailing GetElem, leaving object and key on the stack.
                     self.bytecode.truncate(elem_start);
-                    // Compound element assignment is not yet supported; emit simple
-                    // assignment for all element assignment operators.
                     self.parse_assignment_expr()?;
                     if op != Token::Eq {
                         self.emit_compound_op(&op);
@@ -3790,6 +3853,23 @@ impl<'src> Parser<'src> {
                         self.emit_op(Op::Dup);
                         self.emit_op(Op::PrivateGet);
                         self.emit_u32(atom_idx);
+                        if is_logical_assign {
+                            let end_label = self.emit_label();
+                            self.emit_op(Op::Dup);
+                            self.emit_logical_assign_jump(&op, end_label);
+                            self.emit_op(Op::Pop);
+                            self.parse_assignment_expr()?;
+                            self.emit_op(Op::PrivateSet);
+                            self.emit_u32(atom_idx);
+                            let done_label = self.emit_label();
+                            self.emit_op(Op::Jump);
+                            self.emit_jump_placeholder(done_label);
+                            self.patch_label(end_label);
+                            self.emit_op(Op::Swap);
+                            self.emit_op(Op::Pop);
+                            self.patch_label(done_label);
+                            return Ok(());
+                        }
                         self.parse_assignment_expr()?;
                         self.emit_compound_op(&op);
                     } else {
@@ -3989,6 +4069,26 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// Emit the short-circuit jump for logical assignment operators.
+    /// For `??=`: jump if NOT nullish (keep current value).
+    /// For `||=`: jump if truthy (keep current value).
+    /// For `&&=`: jump if falsy (keep current value).
+    fn emit_logical_assign_jump(&mut self, op: &Token, label: u32) {
+        match op {
+            Token::QuestionQuestionEq => {
+                self.emit_op(Op::JumpIfNotNullish);
+            }
+            Token::PipePipeEq => {
+                self.emit_op(Op::JumpIfTrue);
+            }
+            Token::AmpAmpEq => {
+                self.emit_op(Op::JumpIfFalse);
+            }
+            _ => {}
+        }
+        self.emit_jump_placeholder(label);
+    }
+
     fn emit_compound_op(&mut self, op: &Token) {
         match op {
             Token::PlusEq => self.emit_op(Op::Add),
@@ -4066,8 +4166,8 @@ impl<'src> Parser<'src> {
                 Token::QuestionQuestion => {
                     let end_label = self.emit_label();
                     self.emit_op(Op::Dup);
-                    // Nullish: jump if NOT null/undefined
-                    self.emit_op(Op::JumpIfTrue);
+                    // Nullish coalescing: jump if NOT null/undefined (keep left value)
+                    self.emit_op(Op::JumpIfNotNullish);
                     self.emit_jump_placeholder(end_label);
                     self.emit_op(Op::Pop);
                     self.parse_binary_expr(prec + 1)?;
@@ -4487,6 +4587,15 @@ impl<'src> Parser<'src> {
                     self.emit_op(Op::GetElem);
                 }
                 Token::QuestionDot => {
+                    // Optional chaining: if LHS is null/undefined, short-circuit to undefined.
+                    // Emit: Dup, JumpIfNullish -> end_label, <access>, Jump -> done_label
+                    // end_label: Pop (remove the non-null value), LoadUndefined
+                    // done_label:
+                    let nullish_label = self.emit_label();
+                    self.emit_op(Op::Dup);
+                    self.emit_op(Op::JumpIfNullish);
+                    self.emit_jump_placeholder(nullish_label);
+                    // LHS is not null/undefined — perform the access normally.
                     self.advance()?;
                     if self.check(&Token::LParen) {
                         // optional call: ?.()
@@ -4515,6 +4624,14 @@ impl<'src> Parser<'src> {
                         self.emit_op(Op::GetProp);
                         self.emit_u32(atom_idx);
                     }
+                    let done_label = self.emit_label();
+                    self.emit_op(Op::Jump);
+                    self.emit_jump_placeholder(done_label);
+                    // nullish path: pop the null/undefined LHS, push undefined
+                    self.patch_label(nullish_label);
+                    self.emit_op(Op::Pop);
+                    self.emit_op(Op::LoadUndefined);
+                    self.patch_label(done_label);
                 }
                 // Tagged template: expr`...` or expr`...${...}...`
                 Token::TemplateNoSub { .. } | Token::TemplateHead { .. } => {

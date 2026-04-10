@@ -723,3 +723,131 @@ fn test_should_comply_string_match_not_found() {
 fn test_should_comply_string_pad_start_repeat_fill() {
     assert_str("'abc'.padStart(8, 'xy');", "xyxyxabc");
 }
+
+// ============================================================================
+// 12.3.9 Optional Chaining (?.)
+// Mirrors: test262/test/language/expressions/optional-chaining/
+// ============================================================================
+
+#[test]
+fn test_should_comply_optional_chaining_null_prop() {
+    assert_eq!(eval("var a = null; a?.x;"), JsValue::UNDEFINED);
+}
+
+#[test]
+fn test_should_comply_optional_chaining_undefined_prop() {
+    assert_eq!(eval("var a = undefined; a?.x;"), JsValue::UNDEFINED);
+}
+
+#[test]
+fn test_should_comply_optional_chaining_valid_prop() {
+    assert_eq!(eval("var a = { x: 42 }; a?.x;").as_int(), Some(42));
+}
+
+#[test]
+fn test_should_comply_optional_chaining_computed() {
+    assert_eq!(eval("var a = { x: 10 }; a?.['x'];").as_int(), Some(10));
+}
+
+#[test]
+fn test_should_comply_optional_chaining_computed_null() {
+    assert_eq!(eval("var a = null; a?.['x'];"), JsValue::UNDEFINED);
+}
+
+#[test]
+fn test_should_comply_optional_chaining_call_null() {
+    assert_eq!(eval("var a = null; a?.();"), JsValue::UNDEFINED);
+}
+
+#[test]
+fn test_should_comply_optional_chaining_call_valid() {
+    assert_eq!(
+        eval("var a = function() { return 99; }; a?.();").as_int(),
+        Some(99)
+    );
+}
+
+#[test]
+fn test_should_comply_optional_chaining_nested() {
+    assert_eq!(eval("var a = { b: { c: 7 } }; a?.b?.c;").as_int(), Some(7));
+}
+
+#[test]
+fn test_should_comply_optional_chaining_nested_null() {
+    assert_eq!(eval("var a = { b: null }; a?.b?.c;"), JsValue::UNDEFINED);
+}
+
+// ============================================================================
+// 13.15.3 Nullish Coalescing Operator (??)
+// Mirrors: test262/test/language/expressions/coalesce/
+// ============================================================================
+
+#[test]
+fn test_should_comply_nullish_coalescing_null() {
+    assert_eq!(eval("null ?? 42;").as_int(), Some(42));
+}
+
+#[test]
+fn test_should_comply_nullish_coalescing_undefined() {
+    assert_eq!(eval("undefined ?? 42;").as_int(), Some(42));
+}
+
+#[test]
+fn test_should_comply_nullish_coalescing_zero() {
+    assert_eq!(eval("0 ?? 42;").as_int(), Some(0));
+}
+
+#[test]
+fn test_should_comply_nullish_coalescing_empty_string() {
+    assert_str("'' ?? 'default';", "");
+}
+
+#[test]
+fn test_should_comply_nullish_coalescing_false() {
+    assert_eq!(eval("false ?? 42;"), JsValue::FALSE);
+}
+
+#[test]
+fn test_should_comply_nullish_coalescing_chain() {
+    assert_eq!(eval("null ?? undefined ?? 5;").as_int(), Some(5));
+}
+
+// ============================================================================
+// 13.15.5 Logical Assignment Operators (??=, ||=, &&=)
+// Mirrors: test262/test/language/expressions/logical-assignment/
+// ============================================================================
+
+#[test]
+fn test_should_comply_nullish_assign_null() {
+    assert_eq!(eval("var a = null; a ??= 42; a;").as_int(), Some(42));
+}
+
+#[test]
+fn test_should_comply_nullish_assign_nonnull() {
+    assert_eq!(eval("var a = 5; a ??= 42; a;").as_int(), Some(5));
+}
+
+#[test]
+fn test_should_comply_nullish_assign_zero() {
+    assert_eq!(eval("var a = 0; a ??= 42; a;").as_int(), Some(0));
+}
+
+#[test]
+fn test_should_comply_or_assign_falsy() {
+    assert_eq!(eval("var a = 0; a ||= 42; a;").as_int(), Some(42));
+}
+
+#[test]
+fn test_should_comply_or_assign_truthy() {
+    assert_eq!(eval("var a = 5; a ||= 42; a;").as_int(), Some(5));
+}
+
+#[test]
+fn test_should_comply_and_assign_truthy() {
+    assert_eq!(eval("var a = 5; a &&= 42; a;").as_int(), Some(42));
+}
+
+#[test]
+fn test_should_comply_and_assign_falsy() {
+    assert_eq!(eval("var a = 0; a &&= 42; a;").as_int(), Some(0));
+}
