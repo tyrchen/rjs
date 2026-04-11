@@ -11170,7 +11170,11 @@ fn exec_define_property(state: &mut VmState<'_>) -> Result<(), JsError> {
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
-        obj.set_property_by_name(name, value);
+        // Reify function-index values into direct pointers so the stored
+        // closure can be invoked from any frame (e.g. a generator body with
+        // its own `functions` slice).
+        let stored = reify_func_value(value, state);
+        obj.set_property_by_name(name, stored);
     }
     // The object remains on the stack.
     Ok(())
