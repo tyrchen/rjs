@@ -2914,19 +2914,18 @@ fn js_value_to_property_key(key: JsValue) -> String {
         return i.to_string();
     }
     if let Some(f) = key.as_float64() {
-        if f.is_nan() {
-            return "NaN".to_owned();
-        }
-        if f.is_infinite() {
-            return if f > 0.0 { "Infinity" } else { "-Infinity" }.to_owned();
-        }
-        return format!("{f}");
+        return methods::js_format_float64(f);
     }
     if let Some(b) = key.as_bool() {
         return if b { "true" } else { "false" }.to_owned();
     }
     if key.is_null() {
         return "null".to_owned();
+    }
+    // Object (non-Symbol): call ToString coercion which invokes
+    // valueOf/toString on the object.
+    if key.is_object() {
+        return value_to_string(key);
     }
     "undefined".to_owned()
 }
@@ -7334,10 +7333,12 @@ fn dispatch_object_define_property(
     args: &[JsValue],
 ) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    // Use property-key coercion: for objects calls toString(), for Symbols
+    // returns the internal `@@symbol_N` key.
     let prop_name = args
         .get(1)
         .copied()
-        .map_or_else(|| "undefined".to_owned(), value_to_string);
+        .map_or_else(|| "undefined".to_owned(), js_value_to_property_key);
     let desc_val = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
 
     if !obj_val.is_object() {
