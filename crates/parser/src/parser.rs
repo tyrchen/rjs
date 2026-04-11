@@ -243,6 +243,14 @@ pub enum Op {
     JumpIfTrue = 62,
     /// Call a function: `Call <u16 argc>`.
     Call = 70,
+    /// Call a method after a `GetProp`: pops `argc` args, then the method
+    /// value, then the receiver (the value the method was fetched from).
+    /// Emitted for the `obj.method(args)` pattern so argument evaluation
+    /// that clobbers `last_prop_receiver` cannot corrupt the `this` binding.
+    CallMethod = 142,
+    /// `CallMethod` variant for spread-argument calls. The stack layout is
+    /// `... receiver method argsArr`; pops argsArr, method, and receiver.
+    CallMethodSpread = 143,
     /// Call with `new`: `New <u16 argc>`.
     CallNew = 71,
     /// Return from function.
@@ -5326,6 +5334,35 @@ impl<'src> Parser<'src> {
                     } else {
                         let name = self.expect_identifier_or_keyword()?;
                         let atom_idx = self.add_string_constant(&name);
+                        // If this property access is followed by `(`, emit
+                        // a dedicated method-call sequence: Dup the
+                        // receiver so it stays on the stack under the
+                        // fetched method, then emit CallMethod, which pops
+                        // args + method + receiver (bypassing
+                        // last_prop_receiver, which is clobbered by nested
+                        // GetProps in the argument list).
+                        if self.check(&Token::LParen) {
+                            self.emit_op(Op::Dup);
+                            self.emit_op(Op::GetProp);
+                            self.emit_u32(atom_idx);
+                            self.advance()?; // consume `(`
+                            let argc = self.parse_arguments_maybe_spread()?;
+                            self.expect(&Token::RParen)?;
+                            match argc {
+                                Some(n) => {
+                                    self.emit_op(Op::CallMethod);
+                                    self.emit_u16(n);
+                                }
+                                None => {
+                                    // Spread method-call: stack layout is
+                                    // [recv, method, argsArr]. Use a
+                                    // dedicated `CallMethodSpread` op that
+                                    // pops argsArr, method, and receiver.
+                                    self.emit_op(Op::CallMethodSpread);
+                                }
+                            }
+                            continue;
+                        }
                         self.emit_op(Op::GetProp);
                         self.emit_u32(atom_idx);
                     }

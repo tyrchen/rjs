@@ -522,6 +522,8 @@ fn dispatch_op(
         Some(Op::JumpIfNullish) => exec_jump_if_nullish(state, true)?,
         Some(Op::JumpIfNotNullish) => exec_jump_if_nullish(state, false)?,
         Some(Op::Call) => exec_call(state, ctx, runtime)?,
+        Some(Op::CallMethod) => exec_call_method(state, ctx, runtime)?,
+        Some(Op::CallMethodSpread) => exec_call_method_spread(state, ctx, runtime)?,
         Some(Op::CallNew) => exec_call_new(state, ctx, runtime)?,
         Some(Op::CallSpread) => exec_call_spread(state, ctx, runtime)?,
         Some(Op::Return) => {
@@ -741,6 +743,8 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         139 => Some(Op::CallNewSpread),
         140 => Some(Op::ReturnAsync),
         141 => Some(Op::Await),
+        142 => Some(Op::CallMethod),
+        143 => Some(Op::CallMethodSpread),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -2998,6 +3002,134 @@ fn exec_make_closure(state: &mut VmState<'_>) -> Result<(), JsError> {
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let val = JsValue::new_ptr(JsTag::FunctionBytecode, func_idx as usize as *mut u8);
     state.stack.push(val);
+    Ok(())
+}
+
+/// Method-call variant of `Op::Call`. The stack layout produced by the
+/// parser's `obj.method(args)` pattern is:
+///
+/// ```text
+/// ... receiver method arg0 arg1 ... argN-1
+/// ```
+///
+/// Unlike `Op::Call`, we recover the `this` binding directly from the
+/// stack instead of from `last_prop_receiver`, which nested GetProps in
+/// the argument list would otherwise clobber. Args are popped, then the
+/// method value, then the receiver; `last_prop_receiver` is restored to
+/// the popped receiver so the nested call path sees the right `this`.
+fn exec_call_method(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let argc = read_u16(state)? as usize;
+    let mut args = Vec::with_capacity(argc);
+    for _ in 0..argc {
+        args.push(stack_pop(&mut state.stack)?);
+    }
+    args.reverse();
+    let func_val = stack_pop(&mut state.stack)?;
+    let receiver = stack_pop(&mut state.stack)?;
+    state.last_prop_receiver = receiver;
+    dispatch_any_callable(state, ctx, runtime, func_val, args)
+}
+
+/// Spread method-call: `... receiver method argsArr`. Pops argsArr, method,
+/// and receiver, then invokes the method with `this = receiver`.
+fn exec_call_method_spread(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let args_arr_val = stack_pop(&mut state.stack)?;
+    let func_val = stack_pop(&mut state.stack)?;
+    let receiver = stack_pop(&mut state.stack)?;
+    let args = extract_apply_args(args_arr_val);
+    state.last_prop_receiver = receiver;
+    dispatch_any_callable(state, ctx, runtime, func_val, args)
+}
+
+/// Core dispatch shared by `Op::Call`, `Op::CallMethod`, and
+/// `Op::CallMethodSpread`. `state.last_prop_receiver` must be set to the
+/// intended `this` before entry.
+fn dispatch_any_callable(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+    func_val: JsValue,
+    args: Vec<JsValue>,
+) -> Result<(), JsError> {
+    // Promise resolver / aggregate-handler objects are callable.
+    if let Some(r) = try_call_resolver(func_val, &args, runtime) {
+        state.stack.push(r?);
+        return Ok(());
+    }
+    if let Some(r) = try_call_all_handler(func_val, &args, runtime) {
+        state.stack.push(r?);
+        return Ok(());
+    }
+
+    // Check for class constructor or bound function object.
+    if func_val.is_object()
+        && let Some(ptr) = func_val.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if obj.has_own_property_by_name("$$class_ctor") {
+            return Err(JsError::Type(
+                "class constructor cannot be invoked without 'new'".into(),
+            ));
+        }
+        if obj.has_own_property_by_name("$$bound_target") {
+            let (target, bound_this, full_args) =
+                resolve_bound_callable(func_val, JsValue::UNDEFINED, &args, runtime)?;
+            let result = invoke_callable(target, bound_this, &full_args, state, ctx, runtime)?;
+            state.stack.push(result);
+            return Ok(());
+        }
+    }
+
+    // Check for bound method dispatch.
+    if let Some(method_id) = extract_method_id(func_val) {
+        let receiver = state.last_prop_receiver;
+        let result = dispatch_method(method_id, receiver, &args, state, ctx, runtime)?;
+        state.stack.push(result);
+        return Ok(());
+    }
+
+    if func_val.tag() == JsTag::FunctionBytecode as i32 {
+        let func_idx = func_val.as_ptr().map_or(0, |p| p as usize);
+        if func_idx >= CLOSURE_PTR_THRESHOLD {
+            let this_val = if state.last_prop_receiver.is_object() {
+                state.last_prop_receiver
+            } else {
+                JsValue::UNDEFINED
+            };
+            let result = call_reified_closure(func_idx, &args, this_val, state, ctx, runtime)?;
+            state.stack.push(result);
+            state.last_prop_receiver = JsValue::UNDEFINED;
+            return Ok(());
+        }
+        if func_idx >= BUILTIN_FN_MARKER {
+            let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            if builtin_id == BuiltinFn::Eval as usize {
+                let result = call_eval(&args, state.globals, ctx, runtime)?;
+                state.stack.push(result);
+                return Ok(());
+            }
+            if builtin_id == BuiltinFn::Promise as usize {
+                let result = construct_promise(&args, state, ctx, runtime)?;
+                state.stack.push(result);
+                return Ok(());
+            }
+            let result = call_builtin(runtime, builtin_id, &args)?;
+            state.stack.push(result);
+            return Ok(());
+        }
+        let result = call_user_function(func_idx, &args, state, ctx, runtime)?;
+        state.stack.push(result);
+    } else {
+        state.stack.push(JsValue::UNDEFINED);
+    }
     Ok(())
 }
 
