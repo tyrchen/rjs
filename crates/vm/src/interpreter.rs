@@ -1482,6 +1482,24 @@ fn exec_get_prop(
     Ok(())
 }
 
+/// Safely coerce a receiver `JsValue` into a `&JsObject`, rejecting any
+/// non-object tag with a TypeError. This avoids segfaults when a builtin
+/// (e.g. `Math`, which is tagged `FunctionBytecode`) is passed as `this`
+/// to an array prototype method via `.call`/`.apply`.
+fn receiver_as_object(receiver: JsValue) -> Result<&'static JsObject, JsError> {
+    if !receiver.is_object() {
+        return Err(JsError::Type(
+            "method called on non-object receiver".into(),
+        ));
+    }
+    let ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    // SAFETY: receiver.is_object() ensures the pointer is a valid JsObject
+    // managed by the GC; the returned borrow outlives the current call only.
+    Ok(unsafe { &*ptr.cast::<JsObject>() })
+}
+
 /// Build an object that acts as the `prototype` of a builtin constructor
 /// (`Array.prototype`, `Object.prototype`, etc.).
 ///
@@ -6005,10 +6023,7 @@ fn dispatch_array_reduce_right(
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let ptr = receiver
-        .as_ptr()
-        .ok_or_else(|| JsError::Type("not an object".into()))?;
-    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let obj = receiver_as_object(receiver)?;
     let elements = collect_array_elements(obj);
 
     if elements.is_empty() && args.len() < 2 {
