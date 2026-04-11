@@ -1020,12 +1020,12 @@ impl<'src> Parser<'src> {
             } else {
                 self.check_switch_lexical_name(&name)?;
             }
-            // At script level (function_depth == 0), `var` declarations bind
-            // to the global object so that nested functions can read and
-            // mutate them via global lookups.
-            // Only `var` declarations at script level become global bindings.
-            // `let` and `const` always allocate a fresh local slot.
-            let use_global = is_var && self.function_depth == 0;
+            // At script level (function_depth == 0), all declarations
+            // (var, let, const) bind globally so that nested functions can
+            // read them via global lookups. Technically top-level let/const
+            // live in the script's lexical environment — distinct from the
+            // global object — but we approximate by using global bindings.
+            let use_global = self.function_depth == 0;
             let local_idx = if use_global {
                 0
             } else {
