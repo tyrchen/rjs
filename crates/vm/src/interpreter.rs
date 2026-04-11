@@ -593,7 +593,10 @@ fn dispatch_op(
         Some(Op::GetIterator) => exec_get_iterator(state, ctx, runtime)?,
         Some(Op::IteratorNext) => exec_iterator_next(state, ctx, runtime)?,
         Some(Op::InitialYield) => {
-            state.yielded = Some(JsValue::UNDEFINED);
+            // No-op: generator suspension already happens at generator-object
+            // creation time (the body does not run until the first `next()`).
+            // On that first resume, execution should proceed straight into
+            // the function body, not suspend again with an undefined value.
         }
         Some(Op::Yield) => {
             let v = stack_pop(&mut state.stack)?;
