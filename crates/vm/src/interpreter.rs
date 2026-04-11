@@ -14364,6 +14364,11 @@ fn exec_define_private_field(state: &mut VmState<'_>) -> Result<(), JsError> {
     let obj_val = stack_peek(&state.stack)?;
     let name = get_constant_string_name(state, atom_idx);
 
+    // Reify function-bytecode values to absolute `ParsedFunction` pointers
+    // so that later lookups from arbitrary call contexts (e.g. a different
+    // method's function index table) resolve to the correct closure.
+    let val = reify_func_value(val, state);
+
     if obj_val.is_object()
         && let Some(ptr) = obj_val.as_ptr()
     {
