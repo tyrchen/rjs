@@ -1728,17 +1728,21 @@ fn build_number_string(bytes: &[u8]) -> String {
 
 /// Check if the byte at `pos` is a Unicode `ID_Start` character.
 ///
-/// This is a simplified check covering the most common non-ASCII identifier
-/// start characters. A full implementation would use Unicode tables.
+/// Delegates to `rjs_unicode::is_id_start` which implements the full
+/// Unicode `ID_Start` property (including `Other_ID_Start` grandfathered
+/// symbols like `℘` and `℮`).
 fn is_utf8_id_start(bytes: &[u8], pos: usize) -> bool {
     let (c, _) = decode_utf8_char(bytes, pos);
-    c.is_alphabetic()
+    rjs_unicode::is_id_start(c)
 }
 
 /// Check if the byte at `pos` is a Unicode `ID_Continue` character.
+///
+/// Delegates to `rjs_unicode::is_id_continue` which implements the full
+/// `ID_Continue` property plus ZWNJ/ZWJ as required by ES2024.
 fn is_utf8_id_continue(bytes: &[u8], pos: usize) -> bool {
     let (c, _) = decode_utf8_char(bytes, pos);
-    c.is_alphanumeric() || c == '\u{200C}' || c == '\u{200D}'
+    rjs_unicode::is_id_continue(c)
 }
 
 #[cfg(test)]
