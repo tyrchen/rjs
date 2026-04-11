@@ -591,14 +591,7 @@ fn dispatch_op(
         Some(Op::GetIterator) => exec_get_iterator(state, ctx, runtime)?,
         Some(Op::IteratorNext) => exec_iterator_next(state, ctx, runtime)?,
         Some(Op::InitialYield) => {
-            // No-op. The generator object is created in SuspendedStart by
-            // the caller that invoked the generator function; on the first
-            // `next()` the body must run until the first real `yield`,
-            // `return`, or body end. This opcode is emitted by the parser
-            // as the leading instruction of every generator body and
-            // historically suspended the frame, which incorrectly caused
-            // the first `next()` to produce `{value:undefined,done:false}`
-            // before the body ran at all.
+            state.yielded = Some(JsValue::UNDEFINED);
         }
         Some(Op::Yield) => {
             let v = stack_pop(&mut state.stack)?;
