@@ -12602,6 +12602,12 @@ fn get_iterator(
         if obj.has_own_property_by_name("__is_generator__") {
             return Ok(val);
         }
+        // Built-in iterator instances (e.g. `array.entries()`, `map.keys()`,
+        // `set.values()`) already are iterators — `[Symbol.iterator]()` on
+        // `%IteratorPrototype%` returns `this`.
+        if obj.has_own_property_by_name("$$iter_kind") {
+            return Ok(val);
+        }
         // User Symbol.iterator method
         let key = format!("@@symbol_{SYM_ITERATOR}");
         if let Some(method) = obj.get_property_by_name(&key) {
