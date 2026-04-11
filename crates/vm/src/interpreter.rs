@@ -1491,6 +1491,19 @@ fn exec_get_prop(
 fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> Option<JsValue> {
     let marker = if builtin_id == BuiltinFn::Array as usize {
         "$$array_proto_proxy"
+    } else if builtin_id == BuiltinFn::Object as usize {
+        // Plain object -- the generic method resolver already serves
+        // `toString`, `hasOwnProperty`, `isPrototypeOf`, etc. for any
+        // object, so an empty object is enough to act as `Object.prototype`.
+        "$$object_proto_proxy"
+    } else if builtin_id == BuiltinFn::StringFn as usize {
+        "$$string_proto_proxy"
+    } else if builtin_id == BuiltinFn::Number as usize {
+        "$$number_proto_proxy"
+    } else if builtin_id == BuiltinFn::Boolean as usize {
+        "$$boolean_proto_proxy"
+    } else if builtin_id == BuiltinFn::Function as usize {
+        "$$function_proto_proxy"
     } else {
         return None;
     };

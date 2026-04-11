@@ -824,6 +824,40 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
         return Some(v);
     }
 
+    // Function.prototype proxy (returned from `Function.prototype` access)
+    if obj.has_own_property_by_name("$$function_proto_proxy") {
+        match name {
+            "call" => return Some(make_method_value(MethodId::FunctionCall)),
+            "apply" => return Some(make_method_value(MethodId::FunctionApply)),
+            "bind" => return Some(make_method_value(MethodId::FunctionBind)),
+            "toString" => return Some(make_method_value(MethodId::FunctionToString)),
+            _ => {}
+        }
+    }
+
+    // String.prototype proxy
+    if obj.has_own_property_by_name("$$string_proto_proxy")
+        && let Some(v) = resolve_string_method_name(name)
+    {
+        return Some(v);
+    }
+
+    // Number.prototype proxy
+    if obj.has_own_property_by_name("$$number_proto_proxy")
+        && let Some(v) = resolve_number_method(name)
+    {
+        return Some(v);
+    }
+
+    // Boolean.prototype proxy: only toString / valueOf are relevant.
+    if obj.has_own_property_by_name("$$boolean_proto_proxy") {
+        match name {
+            "toString" => return Some(make_method_value(MethodId::ToString)),
+            "valueOf" => return Some(make_method_value(MethodId::ValueOf)),
+            _ => {}
+        }
+    }
+
     // Promise instance methods (detected via the `$$promise_state` marker)
     if obj.has_own_property_by_name("$$promise_state")
         && let Some(v) = resolve_promise_instance_method(name)
