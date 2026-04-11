@@ -8,7 +8,7 @@ use std::io::{self, BufRead, Write};
 
 use anyhow::Context;
 use rjs_builtins::number::number_to_string;
-use rjs_core::{JsContext, JsRuntime, JsValue};
+use rjs_core::{JsContext, JsObject, JsRuntime, JsString, JsValue};
 use rjs_parser::Parser;
 use rjs_vm::Interpreter;
 
@@ -43,7 +43,12 @@ fn run_file(path: &str) -> anyhow::Result<()> {
             }
         }
         Err(e) => {
-            eprintln!("Error: {e}");
+            let exc = ctx.clear_exception().unwrap_or(JsValue::UNDEFINED);
+            if exc.is_undefined() {
+                eprintln!("Error: {e}");
+            } else {
+                eprintln!("Error: {e}: {}", format_value(&exc));
+            }
             std::process::exit(1);
         }
     }
@@ -126,9 +131,27 @@ fn format_value(val: &JsValue) -> String {
         return "undefined".to_string();
     }
     if val.is_string() {
+        if let Some(ptr) = val.as_ptr() {
+            let s = unsafe { &*ptr.cast::<JsString>() };
+            return s.to_string();
+        }
         return "[string]".to_string();
     }
     if val.is_object() {
+        if let Some(ptr) = val.as_ptr() {
+            let obj = unsafe { &*ptr.cast::<JsObject>() };
+            // Try Error-like objects: show "Name: message".
+            if let Some(msg) = obj
+                .get_property_by_name("message")
+                .and_then(|v| v.as_ptr().map(|p| unsafe { &*p.cast::<JsString>() }))
+            {
+                let name = obj
+                    .get_property_by_name("name")
+                    .and_then(|v| v.as_ptr().map(|p| unsafe { &*p.cast::<JsString>() }))
+                    .map_or_else(|| "Error".to_string(), ToString::to_string);
+                return format!("{name}: {msg}");
+            }
+        }
         return "[object Object]".to_string();
     }
     format!("{val:?}")
