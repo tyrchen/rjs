@@ -1409,27 +1409,28 @@ impl<'src> Lexer<'src> {
                 message: "expected identifier after #".into(),
             });
         }
-        let start = self.pos;
+        // Accumulate characters including `\u` escapes so names like
+        // `#ZW_\u200C_NJ_` are decoded as a single private identifier.
+        let mut decoded = String::new();
         while self.pos < self.source.len() {
             let c = self.source[self.pos];
-            if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' {
+            if c == b'\\' && self.pos + 1 < self.source.len() && self.source[self.pos + 1] == b'u' {
+                let escaped = self.scan_unicode_escape_in_ident()?;
+                decoded.push(escaped);
+            } else if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' {
+                decoded.push(c as char);
                 self.pos += 1;
                 self.col += 1;
             } else if c >= 0x80 && is_utf8_id_continue(self.source, self.pos) {
-                let (_, len) = decode_utf8_char(self.source, self.pos);
+                let (ch, len) = decode_utf8_char(self.source, self.pos);
+                decoded.push(ch);
                 self.pos += len;
                 self.col += 1;
             } else {
                 break;
             }
         }
-        let name =
-            std::str::from_utf8(&self.source[start..self.pos]).map_err(|_| LexError::Syntax {
-                line: self.line,
-                col: self.col,
-                message: "invalid UTF-8 in private name".into(),
-            })?;
-        Ok(Token::PrivateName(name.to_owned()))
+        Ok(Token::PrivateName(decoded))
     }
 
     // -- Punctuation and operator scanning --
