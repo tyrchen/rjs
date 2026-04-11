@@ -10686,6 +10686,8 @@ pub(crate) fn create_arguments_object(runtime: &mut JsRuntime, args: &[JsValue])
     }
     #[allow(clippy::cast_possible_truncation)]
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(args.len() as i32));
+    // Tag so `GetIterator` can iterate it with the array iterator kind.
+    obj.set_property_by_name("$$is_arguments".to_owned(), JsValue::TRUE);
     leak_object(runtime, obj)
 }
 
@@ -12587,6 +12589,11 @@ fn get_iterator(
         && let Some(obj) = obj_ref(val)
     {
         if obj.class_id() == rjs_core::CLASS_ARRAY {
+            return Ok(make_iterator_object(runtime, ITER_KIND_ARRAY, val));
+        }
+        // Arguments objects are array-like: iterate by numeric index up to
+        // `length` using the same iterator implementation as arrays.
+        if obj.has_own_property_by_name("$$is_arguments") {
             return Ok(make_iterator_object(runtime, ITER_KIND_ARRAY, val));
         }
         // Map / Set default iteration
