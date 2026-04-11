@@ -7194,6 +7194,11 @@ fn dispatch_object_entries(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<
 
 fn dispatch_object_create(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
     let proto_val = args.first().copied().unwrap_or(JsValue::NULL);
+    if !proto_val.is_object() && !proto_val.is_null() {
+        return Err(JsError::Type(
+            "Object.create: prototype must be an Object or null".into(),
+        ));
+    }
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
     if proto_val.is_object()
@@ -7201,7 +7206,47 @@ fn dispatch_object_create(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<J
     {
         obj.set_proto(ptr.cast::<JsObject>());
     }
-    Ok(leak_object(runtime, obj))
+    let created = leak_object(runtime, obj);
+
+    // Second argument: Properties descriptor object. Each own property's
+    // value is a property descriptor to define on the new object.
+    if let Some(props_val) = args.get(1).copied()
+        && !props_val.is_undefined()
+    {
+        if !props_val.is_object() {
+            return Err(JsError::Type(
+                "Object.create: Properties argument must be an object".into(),
+            ));
+        }
+        define_properties_from(created, props_val, runtime)?;
+    }
+    Ok(created)
+}
+
+/// Apply `Object.defineProperties`-style bulk property definition. For each
+/// own enumerable property of `props_val`, treat the value as a property
+/// descriptor and apply it to `target`.
+fn define_properties_from(
+    target: JsValue,
+    props_val: JsValue,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let target_ptr = target
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let target_obj: &mut JsObject = unsafe { &mut *target_ptr.cast::<JsObject>() };
+    let props_ptr = props_val
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
+    let props_obj: &JsObject = unsafe { &*props_ptr.cast::<JsObject>() };
+    // Collect keys first so the mutable target borrow is disjoint.
+    let keys: Vec<String> = props_obj.own_enumerable_keys();
+    for key in keys {
+        if let Some(desc) = props_obj.get_own_property_by_name(&key) {
+            apply_property_descriptor(target_obj, &key, desc, runtime)?;
+        }
+    }
+    Ok(())
 }
 
 fn dispatch_object_define_property(
