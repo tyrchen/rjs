@@ -532,6 +532,14 @@ struct ClassElement {
     func_idx: usize,
     /// Whether this uses a computed property name.
     is_computed: bool,
+    /// Bytecode for the computed key expression (empty when not computed).
+    /// Captured at parse time against an isolated constant/function pool so
+    /// it can be re-emitted inside the field initializer function body.
+    computed_key_bytecode: Vec<u8>,
+    /// Constants referenced by the computed key bytecode.
+    computed_key_constants: Vec<JsValue>,
+    /// Nested functions referenced by the computed key bytecode.
+    computed_key_functions: Vec<ParsedFunction>,
     /// Bytecode for the field initializer expression.
     field_init_bytecode: Vec<u8>,
     /// Constants for the field initializer expression.
@@ -3387,12 +3395,17 @@ impl<'src> Parser<'src> {
     /// Emit the key for a class element (either a string constant or computed expression).
     fn emit_class_element_key(&mut self, elem: &ClassElement) -> Result<(), ParseError> {
         if elem.is_computed {
-            // Re-parse the computed key expression. For simplicity, we store
-            // the key as a string constant in the `name` field even for computed
-            // properties. The actual computed value was stored as a constant.
-            let idx = self.add_string_constant(&elem.name);
-            self.emit_op(Op::LoadConst);
-            self.emit_u32(idx);
+            // Re-emit the captured computed key bytecode, adjusting its
+            // constant/function indices to the current enclosing function.
+            let const_offset = self.constants.len();
+            self.constants
+                .extend(elem.computed_key_constants.iter().copied());
+            let func_offset = self.functions.len();
+            self.functions
+                .extend(elem.computed_key_functions.iter().cloned());
+            let adjusted =
+                adjust_bytecode(&elem.computed_key_bytecode, const_offset, func_offset);
+            self.bytecode.extend_from_slice(&adjusted);
         } else {
             let idx = self.add_string_constant(&elem.name);
             self.emit_op(Op::LoadConst);
@@ -3509,6 +3522,9 @@ impl<'src> Parser<'src> {
                     name_atom: 0,
                     func_idx,
                     is_computed: false,
+                    computed_key_bytecode: Vec::new(),
+                    computed_key_constants: Vec::new(),
+                    computed_key_functions: Vec::new(),
                     field_init_bytecode: Vec::new(),
                     field_init_constants: Vec::new(),
                     field_init_functions: Vec::new(),
@@ -3592,6 +3608,9 @@ impl<'src> Parser<'src> {
         let _is_generator = self.eat(&Token::Star)?;
 
         // Parse the property name
+        let mut computed_key_bytecode: Vec<u8> = Vec::new();
+        let mut computed_key_constants: Vec<JsValue> = Vec::new();
+        let mut computed_key_functions: Vec<ParsedFunction> = Vec::new();
         let (name, name_atom) = if let Token::PrivateName(ref pn) = self.current {
             is_private = true;
             let pn = pn.clone();
@@ -3599,24 +3618,22 @@ impl<'src> Parser<'src> {
             self.advance()?;
             (pn, atom)
         } else if self.eat(&Token::LBracket)? {
-            // Computed property name
+            // Computed property name. Compile the key expression into an
+            // isolated constant/function pool so it can be re-emitted later
+            // (when the class field initializer function is synthesized).
             is_computed = true;
-            // Save the bytecode position; we'll need to capture the computed
-            // expression for later emission. For now, evaluate it.
-            // We need to store the computed key somehow. For simplicity, save
-            // the expression source by compiling it into a temp constant.
             let before_len = self.bytecode.len();
+            let outer_constants = std::mem::take(&mut self.constants);
+            let outer_functions = std::mem::take(&mut self.functions);
             self.parse_assignment_expr()?;
-            let after_len = self.bytecode.len();
-            // Capture the bytecode for the computed key expression
-            let key_bytecode: Vec<u8> = self.bytecode[before_len..after_len].to_vec();
-            self.bytecode.truncate(before_len);
-            // We'll re-emit this bytecode when needed
-            // For now, use a placeholder name
             self.expect(&Token::RBracket)?;
+            let after_len = self.bytecode.len();
+            computed_key_bytecode = self.bytecode[before_len..after_len].to_vec();
+            self.bytecode.truncate(before_len);
+            computed_key_constants = std::mem::replace(&mut self.constants, outer_constants);
+            computed_key_functions = std::mem::replace(&mut self.functions, outer_functions);
+            // Placeholder name only used for debugging / uniqueness.
             let placeholder = format!("__computed_{before_len}__");
-            // Store the key bytecode in the element
-            let _ = key_bytecode; // will be re-emitted
             (placeholder, 0)
         } else {
             let n = self.parse_class_property_name()?;
@@ -3714,6 +3731,9 @@ impl<'src> Parser<'src> {
                 name_atom,
                 func_idx,
                 is_computed,
+                computed_key_bytecode,
+                computed_key_constants,
+                computed_key_functions,
                 field_init_bytecode: Vec::new(),
                 field_init_constants: Vec::new(),
                 field_init_functions: Vec::new(),
@@ -3766,6 +3786,9 @@ impl<'src> Parser<'src> {
                 name_atom,
                 func_idx: 0,
                 is_computed,
+                computed_key_bytecode,
+                computed_key_constants,
+                computed_key_functions,
                 field_init_bytecode: init_bytecode,
                 field_init_constants: init_constants,
                 field_init_functions: init_functions,
@@ -4051,6 +4074,51 @@ impl<'src> Parser<'src> {
         self.functions = Vec::new();
 
         for field in fields {
+            if field.is_computed {
+                // Computed key: emit `this`, emit key expression, emit
+                // init expression, then `SetElem`.
+                // Stack progression:
+                //   LoadThis                    -> [this]
+                //   <key bytecode>              -> [this, key]
+                //   <init bytecode or undef>    -> [this, key, value]
+                //   SetElem                     -> [value]
+                //   Pop                         -> []
+                self.emit_op(Op::LoadThis);
+
+                // Re-emit computed key bytecode with adjusted indices.
+                let key_const_offset = self.constants.len();
+                self.constants
+                    .extend(field.computed_key_constants.iter().copied());
+                let key_func_offset = self.functions.len();
+                self.functions
+                    .extend(field.computed_key_functions.iter().cloned());
+                let adjusted_key = adjust_bytecode(
+                    &field.computed_key_bytecode,
+                    key_const_offset,
+                    key_func_offset,
+                );
+                self.bytecode.extend_from_slice(&adjusted_key);
+
+                // Initializer value (or undefined).
+                if field.field_init_bytecode.is_empty() {
+                    self.emit_op(Op::LoadUndefined);
+                } else {
+                    let const_offset = self.constants.len();
+                    self.constants
+                        .extend(field.field_init_constants.iter().copied());
+                    let func_offset = self.functions.len();
+                    self.functions
+                        .extend(field.field_init_functions.iter().cloned());
+                    let adjusted =
+                        adjust_bytecode(&field.field_init_bytecode, const_offset, func_offset);
+                    self.bytecode.extend_from_slice(&adjusted);
+                }
+
+                self.emit_op(Op::SetElem);
+                self.emit_op(Op::Pop);
+                continue;
+            }
+
             // this.name = init_expr (or undefined)
             self.emit_op(Op::LoadThis);
             if field.field_init_bytecode.is_empty() {
@@ -4147,6 +4215,45 @@ impl<'src> Parser<'src> {
         for elem in elements {
             match elem.kind {
                 ClassElementKind::StaticField | ClassElementKind::StaticPrivateField => {
+                    if elem.is_computed {
+                        // Computed static field: this[key] = value.
+                        self.emit_op(Op::LoadThis);
+
+                        let key_const_offset = self.constants.len();
+                        self.constants
+                            .extend(elem.computed_key_constants.iter().copied());
+                        let key_func_offset = self.functions.len();
+                        self.functions
+                            .extend(elem.computed_key_functions.iter().cloned());
+                        let adjusted_key = adjust_bytecode(
+                            &elem.computed_key_bytecode,
+                            key_const_offset,
+                            key_func_offset,
+                        );
+                        self.bytecode.extend_from_slice(&adjusted_key);
+
+                        if elem.field_init_bytecode.is_empty() {
+                            self.emit_op(Op::LoadUndefined);
+                        } else {
+                            let const_offset = self.constants.len();
+                            self.constants
+                                .extend(elem.field_init_constants.iter().copied());
+                            let func_offset = self.functions.len();
+                            self.functions
+                                .extend(elem.field_init_functions.iter().cloned());
+                            let adjusted = adjust_bytecode(
+                                &elem.field_init_bytecode,
+                                const_offset,
+                                func_offset,
+                            );
+                            self.bytecode.extend_from_slice(&adjusted);
+                        }
+
+                        self.emit_op(Op::SetElem);
+                        self.emit_op(Op::Pop);
+                        continue;
+                    }
+
                     self.emit_op(Op::LoadThis);
                     if elem.field_init_bytecode.is_empty() {
                         self.emit_op(Op::LoadUndefined);
