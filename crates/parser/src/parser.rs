@@ -3354,21 +3354,10 @@ impl<'src> Parser<'src> {
             })
             .collect();
 
-        if !instance_fields.is_empty() {
-            // Synthesize a field initializer function
-            let init_idx = self.synthesize_field_init(&instance_fields, has_extends)?;
-            // Emit ClassFieldInit on the constructor
-            // Stack: constructor prototype -> constructor prototype
-            self.emit_op(Op::Swap); // prototype constructor
-            self.emit_op(Op::Dup); // prototype constructor constructor
-            self.emit_op(Op::ClassFieldInit);
-            #[allow(clippy::cast_possible_truncation)]
-            self.emit_u32(init_idx as u32);
-            self.emit_op(Op::Pop); // prototype constructor
-            self.emit_op(Op::Swap); // constructor prototype
-        }
-
-        // Handle static fields and static blocks
+        // Collect static elements first so we know whether to always emit
+        // the instance-init slot even when it is empty. The runtime
+        // `ClassFieldInit` handler distinguishes the two calls by whether
+        // a `$$field_init_ptr` has already been stored on the constructor.
         let static_elements: Vec<&ClassElement> = elements
             .iter()
             .filter(|e| {
@@ -3380,6 +3369,24 @@ impl<'src> Parser<'src> {
                 )
             })
             .collect();
+        let need_instance_slot = !instance_fields.is_empty() || !static_elements.is_empty();
+
+        if need_instance_slot {
+            // Synthesize a field initializer function (empty body is fine if
+            // there are no instance fields — it just needs to occupy the
+            // "instance init" slot so the subsequent emit for static init is
+            // treated as the static pass by the runtime).
+            let init_idx = self.synthesize_field_init(&instance_fields, has_extends)?;
+            // Emit ClassFieldInit on the constructor
+            // Stack: constructor prototype -> constructor prototype
+            self.emit_op(Op::Swap); // prototype constructor
+            self.emit_op(Op::Dup); // prototype constructor constructor
+            self.emit_op(Op::ClassFieldInit);
+            #[allow(clippy::cast_possible_truncation)]
+            self.emit_u32(init_idx as u32);
+            self.emit_op(Op::Pop); // prototype constructor
+            self.emit_op(Op::Swap); // constructor prototype
+        }
 
         if !static_elements.is_empty() {
             let static_init_idx = self.synthesize_static_init(&static_elements)?;
