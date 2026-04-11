@@ -1291,17 +1291,52 @@ pub fn js_value_to_rust_string(val: JsValue) -> String {
     String::new()
 }
 
-/// Get the array length from an object, returning 0 if not an array.
+/// Maximum "safe" length for array materialization. Any call that would
+/// require collecting more elements than this is clamped to avoid huge
+/// allocations in adversarial tests that set `length` to absurd values
+/// (e.g. `2**53 - 1`). Tests that genuinely need larger sparse lengths must
+/// not go through `collect_array_elements`.
+const MAX_COLLECT_LEN: i32 = 1 << 24;
+
+/// Get the array length from an object, implementing a clamped ECMAScript
+/// `ToLength` semantics that fits in `i32`. Negative values and NaN become
+/// 0; values exceeding `i32::MAX` are saturated. This guarantees callers can
+/// always safely cast to `usize` without overflow.
 pub fn get_array_length(obj: &JsObject) -> i32 {
-    obj.get_own_property_by_name("length")
-        .and_then(|v| v.as_int())
-        .unwrap_or(0)
+    let Some(v) = obj.get_own_property_by_name("length") else {
+        return 0;
+    };
+    if let Some(i) = v.as_int() {
+        if i <= 0 { 0 } else { i }
+    } else if let Some(f) = v.as_float64() {
+        to_length_i32(f)
+    } else {
+        0
+    }
+}
+
+/// ECMAScript `ToLength` clamped into an `i32`. NaN and negatives become 0;
+/// values above `i32::MAX` saturate to `i32::MAX`.
+#[inline]
+pub fn to_length_i32(f: f64) -> i32 {
+    if f.is_nan() || f <= 0.0 {
+        return 0;
+    }
+    if f >= f64::from(i32::MAX) {
+        return i32::MAX;
+    }
+    f.trunc() as i32
 }
 
 /// Collect array elements from an object into a Vec.
+///
+/// Safety: clamps allocation to `MAX_COLLECT_LEN` to avoid OOM / capacity
+/// overflow panics when `length` is set to adversarial values. Callers that
+/// need to handle huge sparse lengths must iterate lazily instead.
 pub fn collect_array_elements(obj: &JsObject) -> Vec<JsValue> {
-    let len = get_array_length(obj);
-    let mut elements = Vec::with_capacity(len as usize);
+    let raw_len = get_array_length(obj);
+    let len = raw_len.clamp(0, MAX_COLLECT_LEN) as usize;
+    let mut elements = Vec::with_capacity(len);
     for i in 0..len {
         let val = obj
             .get_own_property_by_name(&i.to_string())
