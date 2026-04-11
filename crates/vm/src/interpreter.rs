@@ -1387,6 +1387,16 @@ fn exec_get_prop(
         let func_idx = obj_val.as_ptr().map_or(0, |p| p as usize);
         if func_idx >= BUILTIN_FN_MARKER {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            // Prototype proxy for builtin constructors: `Array.prototype`,
+            // `Object.prototype`, etc. Returns a lightweight object marked
+            // with `$$*_proto_proxy` so subsequent method lookups dispatch
+            // to the right method-id family.
+            if name == "prototype"
+                && let Some(val) = make_builtin_prototype_proxy(builtin_id, runtime)
+            {
+                state.stack.push(val);
+                return Ok(());
+            }
             if let Some(val) = resolve_builtin_object_prop(builtin_id, &name) {
                 state.stack.push(val);
                 return Ok(());
@@ -1466,6 +1476,28 @@ fn exec_get_prop(
         state.stack.push(JsValue::UNDEFINED);
     }
     Ok(())
+}
+
+/// Build an object that acts as the `prototype` of a builtin constructor
+/// (`Array.prototype`, `Object.prototype`, etc.).
+///
+/// The returned object carries a `$$*_proto_proxy` marker. `methods.rs`
+/// uses the marker to dispatch method lookups to the correct family of
+/// `MethodId`s. The method bodies themselves operate on the `thisArg`
+/// supplied via `Function.prototype.call`/`apply`, so the proxy holds no
+/// state and we simply allocate a fresh one on each access. The caller
+/// side stores no references to these objects beyond the immediate use,
+/// so GC reclaims them shortly.
+fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> Option<JsValue> {
+    let marker = if builtin_id == BuiltinFn::Array as usize {
+        "$$array_proto_proxy"
+    } else {
+        return None;
+    };
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    obj.set_property_by_name(marker.to_owned(), JsValue::TRUE);
+    Some(leak_object(runtime, obj))
 }
 
 /// Resolve a property access on a built-in function (e.g., `Object.keys`).

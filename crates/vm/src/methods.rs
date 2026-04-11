@@ -761,53 +761,67 @@ fn resolve_string_method_name(name: &str) -> Option<JsValue> {
     }
 }
 
+/// Resolve an Array.prototype method name (used both for direct instance
+/// lookups and for the `Array.prototype` static proxy).
+pub fn resolve_array_prototype_method(name: &str) -> Option<JsValue> {
+    match name {
+        "push" => Some(make_method_value(MethodId::ArrayPush)),
+        "pop" => Some(make_method_value(MethodId::ArrayPop)),
+        "join" => Some(make_method_value(MethodId::ArrayJoin)),
+        "indexOf" => Some(make_method_value(MethodId::ArrayIndexOf)),
+        "includes" => Some(make_method_value(MethodId::ArrayIncludes)),
+        "map" => Some(make_method_value(MethodId::ArrayMap)),
+        "filter" => Some(make_method_value(MethodId::ArrayFilter)),
+        "forEach" => Some(make_method_value(MethodId::ArrayForEach)),
+        "slice" => Some(make_method_value(MethodId::ArraySlice)),
+        "shift" => Some(make_method_value(MethodId::ArrayShift)),
+        "unshift" => Some(make_method_value(MethodId::ArrayUnshift)),
+        "splice" => Some(make_method_value(MethodId::ArraySplice)),
+        "sort" => Some(make_method_value(MethodId::ArraySort)),
+        "reverse" => Some(make_method_value(MethodId::ArrayReverse)),
+        "concat" => Some(make_method_value(MethodId::ArrayConcat)),
+        "every" => Some(make_method_value(MethodId::ArrayEvery)),
+        "some" => Some(make_method_value(MethodId::ArraySome)),
+        "reduce" => Some(make_method_value(MethodId::ArrayReduce)),
+        "reduceRight" => Some(make_method_value(MethodId::ArrayReduceRight)),
+        "fill" => Some(make_method_value(MethodId::ArrayFill)),
+        "copyWithin" => Some(make_method_value(MethodId::ArrayCopyWithin)),
+        "lastIndexOf" => Some(make_method_value(MethodId::ArrayLastIndexOf)),
+        "find" => Some(make_method_value(MethodId::ArrayFind)),
+        "findIndex" => Some(make_method_value(MethodId::ArrayFindIndex)),
+        "findLast" => Some(make_method_value(MethodId::ArrayFindLast)),
+        "findLastIndex" => Some(make_method_value(MethodId::ArrayFindLastIndex)),
+        "toSorted" => Some(make_method_value(MethodId::ArrayToSorted)),
+        "toReversed" => Some(make_method_value(MethodId::ArrayToReversed)),
+        "toSpliced" => Some(make_method_value(MethodId::ArrayToSpliced)),
+        "with" => Some(make_method_value(MethodId::ArrayWith)),
+        "flat" => Some(make_method_value(MethodId::ArrayFlat)),
+        "flatMap" => Some(make_method_value(MethodId::ArrayFlatMap)),
+        "at" => Some(make_method_value(MethodId::ArrayAt)),
+        "toString" => Some(make_method_value(MethodId::ArrayToString)),
+        "keys" => Some(make_method_value(MethodId::ArrayKeys)),
+        "values" => Some(make_method_value(MethodId::ArrayValues)),
+        "entries" => Some(make_method_value(MethodId::ArrayEntries)),
+        _ => None,
+    }
+}
+
 /// Try to resolve a property name on an object value to a built-in method.
 ///
 /// Checks whether the object is an array or error and returns the appropriate
 /// built-in method value.
 pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
     // Array methods
-    if obj.class_id() == CLASS_ARRAY {
-        match name {
-            "push" => return Some(make_method_value(MethodId::ArrayPush)),
-            "pop" => return Some(make_method_value(MethodId::ArrayPop)),
-            "join" => return Some(make_method_value(MethodId::ArrayJoin)),
-            "indexOf" => return Some(make_method_value(MethodId::ArrayIndexOf)),
-            "includes" => return Some(make_method_value(MethodId::ArrayIncludes)),
-            "map" => return Some(make_method_value(MethodId::ArrayMap)),
-            "filter" => return Some(make_method_value(MethodId::ArrayFilter)),
-            "forEach" => return Some(make_method_value(MethodId::ArrayForEach)),
-            "slice" => return Some(make_method_value(MethodId::ArraySlice)),
-            "shift" => return Some(make_method_value(MethodId::ArrayShift)),
-            "unshift" => return Some(make_method_value(MethodId::ArrayUnshift)),
-            "splice" => return Some(make_method_value(MethodId::ArraySplice)),
-            "sort" => return Some(make_method_value(MethodId::ArraySort)),
-            "reverse" => return Some(make_method_value(MethodId::ArrayReverse)),
-            "concat" => return Some(make_method_value(MethodId::ArrayConcat)),
-            "every" => return Some(make_method_value(MethodId::ArrayEvery)),
-            "some" => return Some(make_method_value(MethodId::ArraySome)),
-            "reduce" => return Some(make_method_value(MethodId::ArrayReduce)),
-            "reduceRight" => return Some(make_method_value(MethodId::ArrayReduceRight)),
-            "fill" => return Some(make_method_value(MethodId::ArrayFill)),
-            "copyWithin" => return Some(make_method_value(MethodId::ArrayCopyWithin)),
-            "lastIndexOf" => return Some(make_method_value(MethodId::ArrayLastIndexOf)),
-            "find" => return Some(make_method_value(MethodId::ArrayFind)),
-            "findIndex" => return Some(make_method_value(MethodId::ArrayFindIndex)),
-            "findLast" => return Some(make_method_value(MethodId::ArrayFindLast)),
-            "findLastIndex" => return Some(make_method_value(MethodId::ArrayFindLastIndex)),
-            "toSorted" => return Some(make_method_value(MethodId::ArrayToSorted)),
-            "toReversed" => return Some(make_method_value(MethodId::ArrayToReversed)),
-            "toSpliced" => return Some(make_method_value(MethodId::ArrayToSpliced)),
-            "with" => return Some(make_method_value(MethodId::ArrayWith)),
-            "flat" => return Some(make_method_value(MethodId::ArrayFlat)),
-            "flatMap" => return Some(make_method_value(MethodId::ArrayFlatMap)),
-            "at" => return Some(make_method_value(MethodId::ArrayAt)),
-            "toString" => return Some(make_method_value(MethodId::ArrayToString)),
-            "keys" => return Some(make_method_value(MethodId::ArrayKeys)),
-            "values" => return Some(make_method_value(MethodId::ArrayValues)),
-            "entries" => return Some(make_method_value(MethodId::ArrayEntries)),
-            _ => {}
-        }
+    if obj.class_id() == CLASS_ARRAY
+        && let Some(v) = resolve_array_prototype_method(name)
+    {
+        return Some(v);
+    }
+    // Array.prototype proxy (returned from `Array.prototype` static access)
+    if obj.has_own_property_by_name("$$array_proto_proxy")
+        && let Some(v) = resolve_array_prototype_method(name)
+    {
+        return Some(v);
     }
 
     // Promise instance methods (detected via the `$$promise_state` marker)
