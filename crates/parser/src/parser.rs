@@ -657,6 +657,10 @@ pub struct Parser<'src> {
     in_derived_ctor: bool,
     /// Whether we are inside a class method body (enables `super.prop` access).
     in_class_method: bool,
+    /// Whether the enclosing class (at parse time) has a heritage clause.
+    /// Used to know whether a constructor method body should be compiled
+    /// with `in_derived_ctor = true`.
+    current_class_is_derived: bool,
     /// Stack of private name scopes for class bodies. Each entry maps a
     /// `#name` to a unique constant-pool atom used as the internal property
     /// key for that private field/method.
@@ -705,6 +709,7 @@ impl<'src> Parser<'src> {
             in_class_ctor: false,
             in_derived_ctor: false,
             in_class_method: false,
+            current_class_is_derived: false,
             private_name_scopes: Vec::new(),
             template_entries: Vec::new(),
             switch_lexical_names: None,
@@ -3172,8 +3177,13 @@ impl<'src> Parser<'src> {
         // Push a new private name scope for this class body
         self.private_name_scopes.push(Vec::new());
 
-        // Collect all class elements before emitting code
-        let elements = self.parse_class_elements()?;
+        // Track whether the enclosing class has a heritage clause so the
+        // constructor body can be compiled with `in_derived_ctor = true`.
+        let outer_current_class_is_derived = self.current_class_is_derived;
+        self.current_class_is_derived = has_extends;
+        let elements_result = self.parse_class_elements();
+        self.current_class_is_derived = outer_current_class_is_derived;
+        let elements = elements_result?;
 
         self.expect(&Token::RBrace)?;
 
@@ -3677,6 +3687,7 @@ impl<'src> Parser<'src> {
             let outer_in_derived_ctor = self.in_derived_ctor;
             self.in_class_method = true;
             self.in_class_ctor = is_ctor;
+            self.in_derived_ctor = is_ctor && self.current_class_is_derived;
 
             let func_name = if is_ctor {
                 name.clone()
