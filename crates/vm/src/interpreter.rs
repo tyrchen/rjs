@@ -5483,10 +5483,12 @@ fn dispatch_value_of(receiver: JsValue) -> JsValue {
 }
 
 fn dispatch_has_own_property(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    // Use `js_value_to_property_key` so Symbol keys are converted to their
+    // internal `@@symbol_N` form (matching how they are stored).
     let name = args
         .first()
         .copied()
-        .map_or_else(|| "undefined".to_owned(), value_to_string);
+        .map_or_else(|| "undefined".to_owned(), js_value_to_property_key);
     if let Some(ptr) = receiver.as_ptr()
         && receiver.is_object()
     {
@@ -7645,10 +7647,11 @@ fn dispatch_object_get_own_property_descriptor(
     args: &[JsValue],
 ) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    // Use property-key conversion so Symbol keys round-trip correctly.
     let prop_name = args
         .get(1)
         .copied()
-        .map_or_else(|| "undefined".to_owned(), value_to_string);
+        .map_or_else(|| "undefined".to_owned(), js_value_to_property_key);
 
     if !obj_val.is_object() {
         // Per spec, should call ToObject first — for non-object primitives
@@ -7883,10 +7886,12 @@ fn same_value(a: JsValue, b: JsValue) -> bool {
 
 fn dispatch_object_has_own(args: &[JsValue]) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    // Use property-key conversion so Symbol keys are looked up by their
+    // internal `@@symbol_N` form.
     let prop_name = args
         .get(1)
         .copied()
-        .map_or_else(|| "undefined".to_owned(), value_to_string);
+        .map_or_else(|| "undefined".to_owned(), js_value_to_property_key);
 
     if !obj_val.is_object() {
         return Ok(JsValue::FALSE);
@@ -8022,7 +8027,7 @@ fn dispatch_property_is_enumerable(
     let name = args
         .first()
         .copied()
-        .map_or_else(|| "undefined".to_owned(), value_to_string);
+        .map_or_else(|| "undefined".to_owned(), js_value_to_property_key);
     if let Some(ptr) = receiver.as_ptr()
         && receiver.is_object()
     {
