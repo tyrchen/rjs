@@ -13923,6 +13923,12 @@ fn exec_class_setup(state: &mut VmState<'_>) -> Result<(), JsError> {
     let ctor_val = stack_pop(&mut state.stack)?;
     let parent_val = stack_pop(&mut state.stack)?;
 
+    // Reify `FunctionBytecode` references to absolute `ParsedFunction`
+    // pointers so that `super()` can call the parent constructor from a
+    // nested frame where the caller's function table differs from the one
+    // in which `parent_val` was originally emitted.
+    let parent_val = reify_func_value(parent_val, state);
+
     // Accept objects and function-bytecode values (builtin constructors like
     // Object, Array, etc.) as valid parent classes.
     let is_valid_parent =
@@ -14125,6 +14131,14 @@ fn call_constructor_with_this(
     // Check if it's a regular function
     if ctor.tag() == JsTag::FunctionBytecode as i32 {
         let func_idx = ctor.as_ptr().map_or(0, |p| p as usize);
+        // Reified absolute pointer — always safe to call, regardless of the
+        // caller's function table.
+        if func_idx >= CLOSURE_PTR_THRESHOLD {
+            // SAFETY: the pointer was produced by `reify_func_value` and
+            // references a `ParsedFunction` that outlives this call.
+            let func: &ParsedFunction = unsafe { &*(func_idx as *const ParsedFunction) };
+            return call_parsed_function_with_this(func, this_val, args, state, ctx, runtime);
+        }
         if func_idx < state.functions.len() {
             let func = &state.functions[func_idx];
             return call_parsed_function_with_this(func, this_val, args, state, ctx, runtime);
