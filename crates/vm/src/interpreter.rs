@@ -14049,10 +14049,13 @@ fn exec_define_class_method(state: &mut VmState<'_>) -> Result<(), JsError> {
 
     if let Some(ptr) = obj_val.as_ptr() {
         let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        // Class methods are configurable + writable but NOT enumerable,
+        // per ECMA-262 ClassDefinitionEvaluation.
+        let method_flags = PropertyFlags::CONFIGURABLE | PropertyFlags::WRITABLE;
         match kind {
             0 | 3 => {
                 // Method or static method: define as non-enumerable
-                obj.set_property_by_name(name, closure_val);
+                obj.set_property_with_flags(name, closure_val, method_flags);
             }
             1 | 4 => {
                 // Getter: define as accessor property
