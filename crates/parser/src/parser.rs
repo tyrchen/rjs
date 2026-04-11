@@ -1386,6 +1386,17 @@ impl<'src> Parser<'src> {
 
     fn parse_for_statement(&mut self) -> Result<(), ParseError> {
         self.advance()?; // skip 'for'
+        // Optional `await` keyword for `for await ... of`. Only allowed
+        // inside async functions. We accept and then treat the rest as a
+        // normal `for-of` since the runtime already awaits in the body;
+        // full async-iterator semantics would require iterator-result
+        // unwrapping via Promise.resolve at each step.
+        if self.current == Token::Await {
+            if !self.in_async {
+                return Err(self.error("'for await' is only valid inside async functions"));
+            }
+            self.advance()?;
+        }
         self.expect(&Token::LParen)?;
 
         // Detect for-in / for-of with a declaration.
