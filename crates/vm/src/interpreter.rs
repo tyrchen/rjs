@@ -2749,6 +2749,21 @@ fn builtin_proto_marker(builtin_id: usize) -> Option<&'static str> {
     }
 }
 
+/// Return the `@@toStringTag` for a built-in constructor or namespace object.
+/// Returns an empty string if no special tag is defined.
+fn builtin_to_string_tag(builtin_id: usize) -> &'static str {
+    if builtin_id == BuiltinFn::Math as usize {
+        "Math"
+    } else if builtin_id == BuiltinFn::Json as usize {
+        "JSON"
+    } else {
+        // All other built-in constructors (Array, Object, String, Number,
+        // Boolean, Function, Date, RegExp, Map, Set, Promise, ArrayBuffer,
+        // Error subtypes, etc.) are callable and report as Function.
+        "Function"
+    }
+}
+
 /// Perform the instanceof check given a builtin constructor id and the rhs value.
 fn instanceof_check(lhs: JsValue, rhs: JsValue, rhs_builtin_id: Option<usize>) -> bool {
     if let Some(rhs_id) = rhs_builtin_id {
@@ -5630,6 +5645,28 @@ fn dispatch_date_to_json(receiver: JsValue) -> Result<JsValue, JsError> {
 // -- toString / valueOf / hasOwnProperty --
 
 fn dispatch_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
+    // Handle null and undefined per spec: Object.prototype.toString.call(null)
+    // returns "[object Null]", and for undefined "[object Undefined]".
+    // These cannot be receivers of `x.toString()` so no ambiguity.
+    if receiver.is_null() {
+        return Ok(make_string_value("[object Null]"));
+    }
+    if receiver.is_undefined() {
+        return Ok(make_string_value("[object Undefined]"));
+    }
+    // Handle built-in namespace objects (Math, JSON, etc.) that are stored
+    // as BuiltinFn values rather than real JsObject instances.
+    if receiver.tag() == JsTag::FunctionBytecode as i32 {
+        if let Some(builtin_id) = extract_builtin_id(receiver) {
+            let tag = builtin_to_string_tag(builtin_id);
+            if !tag.is_empty() {
+                return Ok(make_string_value(&format!("[object {tag}]")));
+            }
+        }
+        // Regular functions: "[object Function]"
+        return Ok(make_string_value("[object Function]"));
+    }
+
     // For objects, check for specific types first
     if receiver.is_object()
         && let Some(ptr) = receiver.as_ptr()
