@@ -3431,8 +3431,7 @@ impl<'src> Parser<'src> {
             let func_offset = self.functions.len();
             self.functions
                 .extend(elem.computed_key_functions.iter().cloned());
-            let adjusted =
-                adjust_bytecode(&elem.computed_key_bytecode, const_offset, func_offset);
+            let adjusted = adjust_bytecode(&elem.computed_key_bytecode, const_offset, func_offset);
             self.bytecode.extend_from_slice(&adjusted);
         } else {
             let idx = self.add_string_constant(&elem.name);
@@ -7817,14 +7816,16 @@ mod tests {
 
     #[test]
     fn test_should_parse_let_declaration() {
+        // Top-level `let` binds to the globals so nested functions can find it.
         let result = parse_ok("let x = 1;");
-        assert!(result.var_count >= 1);
+        assert!(result.bytecode.contains(&(Op::SetGlobal as u8)));
     }
 
     #[test]
     fn test_should_parse_const_declaration() {
+        // Top-level `const` binds to the globals so nested functions can find it.
         let result = parse_ok("const x = 1;");
-        assert!(result.var_count >= 1);
+        assert!(result.bytecode.contains(&(Op::SetGlobal as u8)));
     }
 
     #[test]

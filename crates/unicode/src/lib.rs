@@ -347,8 +347,9 @@ fn is_other_id_continue(c: char) -> bool {
         c as u32,
         0x00B7          // MIDDLE DOT
         | 0x0387        // GREEK ANO TELEIA
-        | 0x1369..=0x1371 // ETHIOPIC DIGIT ONE..NINE
-        | 0x19DA        // NEW TAI LUE THAM DIGIT ONE
+        | 0x1369
+            ..=0x1371 // ETHIOPIC DIGIT ONE..NINE
+        | 0x19DA // NEW TAI LUE THAM DIGIT ONE
     )
 }
 

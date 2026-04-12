@@ -1491,9 +1491,7 @@ fn exec_get_prop(
 /// to an array prototype method via `.call`/`.apply`.
 fn receiver_as_object(receiver: JsValue) -> Result<&'static JsObject, JsError> {
     if !receiver.is_object() {
-        return Err(JsError::Type(
-            "method called on non-object receiver".into(),
-        ));
+        return Err(JsError::Type("method called on non-object receiver".into()));
     }
     let ptr = receiver
         .as_ptr()
@@ -1506,9 +1504,7 @@ fn receiver_as_object(receiver: JsValue) -> Result<&'static JsObject, JsError> {
 /// Mutable version of [`receiver_as_object`].
 fn receiver_as_object_mut(receiver: JsValue) -> Result<&'static mut JsObject, JsError> {
     if !receiver.is_object() {
-        return Err(JsError::Type(
-            "method called on non-object receiver".into(),
-        ));
+        return Err(JsError::Type("method called on non-object receiver".into()));
     }
     let ptr = receiver
         .as_ptr()
