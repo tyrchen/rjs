@@ -3643,7 +3643,7 @@ fn dispatch_method(
         MethodId::StringToLowerCase => dispatch_string_to_lower(receiver),
         MethodId::StringTrim => dispatch_string_trim(receiver),
         MethodId::StringSplit => dispatch_string_split(runtime, receiver, args),
-        MethodId::StringReplace => dispatch_string_replace(receiver, args),
+        MethodId::StringReplace => dispatch_string_replace(receiver, args, state, ctx, runtime),
         MethodId::StringIncludes => dispatch_string_includes(receiver, args),
         MethodId::StringStartsWith => dispatch_string_starts_with(receiver, args),
         MethodId::StringEndsWith => dispatch_string_ends_with(receiver, args),
@@ -6783,13 +6783,17 @@ fn dispatch_string_split(
     Ok(build_array_from_vec(runtime, &parts))
 }
 
-fn dispatch_string_replace(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_replace(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
     let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let replacement = args
-        .get(1)
-        .copied()
-        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    let replace_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let replace_is_fn = is_callable(replace_arg);
 
     // Check if arg is a RegExp object.
     if arg0.is_object()
@@ -6808,8 +6812,22 @@ fn dispatch_string_replace(receiver: JsValue, args: &[JsValue]) -> Result<JsValu
                 }
                 if let Some(Some((s_idx, e_idx))) = m.captures.first() {
                     result.push_str(&s[last_end..*s_idx]);
-                    // Simple replacement (no $1/$& substitution for now).
-                    result.push_str(&replacement);
+                    if replace_is_fn {
+                        let matched = methods::make_string_value(&s[*s_idx..*e_idx]);
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                        let offset = JsValue::new_int(*s_idx as i32);
+                        let str_val = methods::make_string_value(&s);
+                        let ret = call_js_function(
+                            replace_arg,
+                            &[matched, offset, str_val],
+                            state,
+                            ctx,
+                            runtime,
+                        )?;
+                        result.push_str(&value_to_string(ret));
+                    } else {
+                        result.push_str(&value_to_string(replace_arg));
+                    }
                     last_end = *e_idx;
                     start = if *e_idx == *s_idx { *e_idx + 1 } else { *e_idx };
                     if !is_global || start > s.len() {
@@ -6830,7 +6848,22 @@ fn dispatch_string_replace(receiver: JsValue, args: &[JsValue]) -> Result<JsValu
         Some(pos) => {
             let mut r = String::with_capacity(s.len());
             r.push_str(&s[..pos]);
-            r.push_str(&replacement);
+            if replace_is_fn {
+                let matched = methods::make_string_value(&search);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                let offset = JsValue::new_int(pos as i32);
+                let str_val = methods::make_string_value(&s);
+                let ret = call_js_function(
+                    replace_arg,
+                    &[matched, offset, str_val],
+                    state,
+                    ctx,
+                    runtime,
+                )?;
+                r.push_str(&value_to_string(ret));
+            } else {
+                r.push_str(&value_to_string(replace_arg));
+            }
             r.push_str(&s[pos + search.len()..]);
             r
         }
