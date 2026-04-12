@@ -97,6 +97,10 @@ pub struct JsRuntime {
     /// Global symbol registry for `Symbol.for()` / `Symbol.keyFor()`.
     /// Maps the string key to the corresponding `JsValue` (Symbol-tagged).
     pub global_symbol_registry: HashMap<String, JsValue>,
+    /// Singleton cache for built-in constructor `.prototype` proxy objects.
+    /// Keyed by builtin function ID so that `Array.prototype` always returns
+    /// the same object identity, enabling correct `instanceof` chain walks.
+    pub builtin_prototype_cache: HashMap<usize, JsValue>,
 }
 
 impl JsRuntime {
@@ -122,6 +126,7 @@ impl JsRuntime {
             job_queue: VecDeque::new(),
             template_object_cache: HashMap::new(),
             global_symbol_registry: HashMap::new(),
+            builtin_prototype_cache: HashMap::new(),
         }
     }
 

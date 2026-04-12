@@ -608,7 +608,7 @@ fn dispatch_op(
         }
         // -- Class opcodes (Phase C) --
         Some(Op::ClassCreate) => exec_class_create(state, runtime)?,
-        Some(Op::ClassSetup) => exec_class_setup(state)?,
+        Some(Op::ClassSetup) => exec_class_setup(state, runtime)?,
         Some(Op::DefineClassMethod) => exec_define_class_method(state)?,
         Some(Op::SuperCall) => exec_super_call(state, ctx, runtime)?,
         Some(Op::SuperGet) => exec_super_get(state)?,
@@ -1580,12 +1580,13 @@ fn receiver_as_object_mut(receiver: JsValue) -> Result<&'static mut JsObject, Js
 /// side stores no references to these objects beyond the immediate use,
 /// so GC reclaims them shortly.
 fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> Option<JsValue> {
+    // Return cached prototype if already created (singleton semantics).
+    if let Some(cached) = runtime.builtin_prototype_cache.get(&builtin_id) {
+        return Some(*cached);
+    }
     let marker = if builtin_id == BuiltinFn::Array as usize {
         "$$array_proto_proxy"
     } else if builtin_id == BuiltinFn::Object as usize {
-        // Plain object -- the generic method resolver already serves
-        // `toString`, `hasOwnProperty`, `isPrototypeOf`, etc. for any
-        // object, so an empty object is enough to act as `Object.prototype`.
         "$$object_proto_proxy"
     } else if builtin_id == BuiltinFn::StringFn as usize {
         "$$string_proto_proxy"
@@ -1595,13 +1596,34 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
         "$$boolean_proto_proxy"
     } else if builtin_id == BuiltinFn::Function as usize {
         "$$function_proto_proxy"
+    } else if builtin_id == BuiltinFn::Date as usize {
+        "$$date_proto_proxy"
+    } else if builtin_id == BuiltinFn::RegExp as usize {
+        "$$regexp_proto_proxy"
+    } else if builtin_id == BuiltinFn::Map as usize {
+        "$$map_proto_proxy"
+    } else if builtin_id == BuiltinFn::Set as usize {
+        "$$set_proto_proxy"
+    } else if builtin_id == BuiltinFn::WeakMap as usize {
+        "$$weakmap_proto_proxy"
+    } else if builtin_id == BuiltinFn::WeakSet as usize {
+        "$$weakset_proto_proxy"
+    } else if builtin_id == BuiltinFn::Promise as usize {
+        "$$promise_proto_proxy"
+    } else if builtin_id == BuiltinFn::ArrayBuffer as usize {
+        "$$arraybuffer_proto_proxy"
+    } else if is_error_builtin(builtin_id) {
+        "$$error_proto_proxy"
     } else {
-        return None;
+        // For typed arrays and other builtins, create a generic proxy.
+        "$$builtin_proto_proxy"
     };
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
     obj.set_property_by_name(marker.to_owned(), JsValue::TRUE);
-    Some(leak_object(runtime, obj))
+    let val = leak_object(runtime, obj);
+    runtime.builtin_prototype_cache.insert(builtin_id, val);
+    Some(val)
 }
 
 /// Resolve a property access on a built-in function (e.g., `Object.keys`).
@@ -2674,6 +2696,44 @@ fn extract_builtin_id(val: JsValue) -> Option<usize> {
     None
 }
 
+/// Return the `$$*_proto_proxy` marker property name for a built-in
+/// constructor, or `None` if the constructor has no prototype proxy.
+fn builtin_proto_marker(builtin_id: usize) -> Option<&'static str> {
+    if builtin_id == BuiltinFn::Array as usize {
+        Some("$$array_proto_proxy")
+    } else if builtin_id == BuiltinFn::Object as usize {
+        Some("$$object_proto_proxy")
+    } else if builtin_id == BuiltinFn::StringFn as usize {
+        Some("$$string_proto_proxy")
+    } else if builtin_id == BuiltinFn::Number as usize {
+        Some("$$number_proto_proxy")
+    } else if builtin_id == BuiltinFn::Boolean as usize {
+        Some("$$boolean_proto_proxy")
+    } else if builtin_id == BuiltinFn::Function as usize {
+        Some("$$function_proto_proxy")
+    } else if builtin_id == BuiltinFn::Date as usize {
+        Some("$$date_proto_proxy")
+    } else if builtin_id == BuiltinFn::RegExp as usize {
+        Some("$$regexp_proto_proxy")
+    } else if builtin_id == BuiltinFn::Map as usize {
+        Some("$$map_proto_proxy")
+    } else if builtin_id == BuiltinFn::Set as usize {
+        Some("$$set_proto_proxy")
+    } else if builtin_id == BuiltinFn::WeakMap as usize {
+        Some("$$weakmap_proto_proxy")
+    } else if builtin_id == BuiltinFn::WeakSet as usize {
+        Some("$$weakset_proto_proxy")
+    } else if builtin_id == BuiltinFn::Promise as usize {
+        Some("$$promise_proto_proxy")
+    } else if builtin_id == BuiltinFn::ArrayBuffer as usize {
+        Some("$$arraybuffer_proto_proxy")
+    } else if is_error_builtin(builtin_id) {
+        Some("$$error_proto_proxy")
+    } else {
+        Some("$$builtin_proto_proxy")
+    }
+}
+
 /// Perform the instanceof check given a builtin constructor id and the rhs value.
 fn instanceof_check(lhs: JsValue, rhs: JsValue, rhs_builtin_id: Option<usize>) -> bool {
     if let Some(rhs_id) = rhs_builtin_id {
@@ -2704,7 +2764,7 @@ fn instanceof_check(lhs: JsValue, rhs: JsValue, rhs_builtin_id: Option<usize>) -
 
         // Check class ID for wrapper objects
         let class = obj.class_id();
-        return match rhs_id {
+        let direct_match = match rhs_id {
             id if id == BuiltinFn::Boolean as usize => class == rjs_core::CLASS_BOOLEAN,
             id if id == BuiltinFn::Number as usize => class == rjs_core::CLASS_NUMBER,
             id if id == BuiltinFn::StringFn as usize => class == rjs_core::CLASS_STRING,
@@ -2715,6 +2775,31 @@ fn instanceof_check(lhs: JsValue, rhs: JsValue, rhs_builtin_id: Option<usize>) -
             }
             _ => false,
         };
+        if direct_match {
+            return true;
+        }
+        // For subclasses (e.g. `class Sub extends Array {}`), the instance's
+        // class ID won't match but its prototype chain may include the
+        // cached builtin prototype proxy object. Walk the prototype chain
+        // and check each node for the specific `$$*_proto_proxy` marker.
+        let marker = builtin_proto_marker(rhs_id);
+        if let Some(marker_name) = marker {
+            let mut cur: *mut JsObject = obj_ptr.cast::<JsObject>();
+            for _ in 0..100 {
+                let cur_obj: &JsObject = unsafe { &*cur };
+                match cur_obj.get_proto() {
+                    None => break,
+                    Some(p) => {
+                        let p_obj: &JsObject = unsafe { &*p };
+                        if p_obj.has_own_property_by_name(marker_name) {
+                            return true;
+                        }
+                        cur = p;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     // User-defined constructor: check prototype chain.
@@ -14075,7 +14160,7 @@ fn exec_class_create(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result
 ///
 /// Sets `prototype.__proto__ = parent.prototype` and
 /// `constructor.__proto__ = parent`.
-fn exec_class_setup(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_class_setup(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result<(), JsError> {
     let proto_val = stack_pop(&mut state.stack)?;
     let ctor_val = stack_pop(&mut state.stack)?;
     let parent_val = stack_pop(&mut state.stack)?;
@@ -14118,7 +14203,17 @@ fn exec_class_setup(state: &mut VmState<'_>) -> Result<(), JsError> {
                 ctor.set_property_by_name("$$parent_ctor".to_owned(), parent_val);
             }
         } else {
-            // Builtin function as parent: store reference for super calls
+            // Builtin function as parent (e.g. Array, Error): resolve its
+            // cached `.prototype` singleton and set up the prototype chain
+            // so that `new Sub() instanceof BuiltinParent` works.
+            if let Some(builtin_id) = extract_builtin_id(parent_val)
+                && let Some(pp) = make_builtin_prototype_proxy(builtin_id, runtime)
+                && pp.is_object()
+                && let Some(proto_ptr) = proto_val.as_ptr()
+            {
+                let proto: &mut JsObject = unsafe { &mut *proto_ptr.cast::<JsObject>() };
+                proto.set_proto(pp.as_ptr().unwrap_or(std::ptr::null_mut()).cast());
+            }
             if let Some(ctor_ptr) = ctor_val.as_ptr() {
                 let ctor: &mut JsObject = unsafe { &mut *ctor_ptr.cast::<JsObject>() };
                 ctor.set_property_by_name("$$parent_ctor".to_owned(), parent_val);
