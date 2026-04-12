@@ -1718,9 +1718,45 @@ fn resolve_function_property(name: &str, func_idx: usize, state: &VmState<'_>) -
         "apply" => make_method_value(MethodId::FunctionApply),
         "bind" => make_method_value(MethodId::FunctionBind),
         "toString" => make_method_value(MethodId::FunctionToString),
-        "prototype" | "length" | "name" => JsValue::UNDEFINED,
+        "name" => resolve_function_name(func_idx, state),
+        "length" => resolve_function_length(func_idx, state),
+        "prototype" => JsValue::UNDEFINED,
         _ => JsValue::UNDEFINED,
     }
+}
+
+/// Resolve the `name` property of a function value.
+fn resolve_function_name(func_idx: usize, state: &VmState<'_>) -> JsValue {
+    if func_idx >= CLOSURE_PTR_THRESHOLD {
+        // SAFETY: pointer was produced by reify_func_value from a valid ParsedFunction.
+        let func: &ParsedFunction = unsafe { &*(func_idx as *const ParsedFunction) };
+        if func.name.is_empty() {
+            return make_string_value("");
+        }
+        return make_string_value(&func.name);
+    }
+    if func_idx < state.functions.len() {
+        let func = &state.functions[func_idx];
+        if func.name.is_empty() {
+            return make_string_value("");
+        }
+        return make_string_value(&func.name);
+    }
+    make_string_value("")
+}
+
+/// Resolve the `length` property of a function value.
+fn resolve_function_length(func_idx: usize, state: &VmState<'_>) -> JsValue {
+    if func_idx >= CLOSURE_PTR_THRESHOLD {
+        // SAFETY: pointer was produced by reify_func_value from a valid ParsedFunction.
+        let func: &ParsedFunction = unsafe { &*(func_idx as *const ParsedFunction) };
+        return JsValue::new_int(func.arg_count as i32);
+    }
+    if func_idx < state.functions.len() {
+        let func = &state.functions[func_idx];
+        return JsValue::new_int(func.arg_count as i32);
+    }
+    JsValue::new_int(0)
 }
 
 fn exec_set_prop(
