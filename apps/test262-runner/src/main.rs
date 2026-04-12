@@ -68,10 +68,18 @@ const MINIMAL_HARNESS: &str = concat!(
     "}\n",
     "function verifyEqualTo(obj, name, value) { if (obj[name] !== value) { throw new \
      Test262Error(\"value mismatch for \" + name); } }\n",
-    "function verifyWritable(obj, name) { var d = Object.getOwnPropertyDescriptor(obj, name); if \
-     (!d || !d.writable) { throw new Test262Error(name + \" not writable\"); } }\n",
-    "function verifyNotWritable(obj, name) { var d = Object.getOwnPropertyDescriptor(obj, name); \
-     if (!d || d.writable) { throw new Test262Error(name + \" is writable\"); } }\n",
+    "function verifyWritable(obj, name, verifyProp, value) { var d = \
+     Object.getOwnPropertyDescriptor(obj, name); if (!verifyProp) { if (!d || !d.writable) { \
+     throw new Test262Error(name + \" not writable\"); } } else { var old = obj[name]; var newVal \
+     = value !== undefined ? value : (typeof old === 'number' ? old + 1 : 'x'); obj[name] = \
+     newVal; if (obj[verifyProp || name] !== newVal) { throw new Test262Error(name + \" not \
+     writable (setter)\"); } } }\n",
+    "function verifyNotWritable(obj, name, verifyProp, value) { var d = \
+     Object.getOwnPropertyDescriptor(obj, name); if (!verifyProp) { if (!d || d.writable) { throw \
+     new Test262Error(name + \" is writable\"); } } else { var old = obj[name]; var newVal = \
+     value !== undefined ? value : (typeof old === 'number' ? old + 1 : 'x'); obj[name] = newVal; \
+     if (obj[verifyProp || name] === newVal) { throw new Test262Error(name + \" is writable \
+     (setter)\"); } } }\n",
     "function verifyEnumerable(obj, name) { var d = Object.getOwnPropertyDescriptor(obj, name); \
      if (!d || !d.enumerable) { throw new Test262Error(name + \" not enumerable\"); } }\n",
     "function verifyNotEnumerable(obj, name) { var d = Object.getOwnPropertyDescriptor(obj, \
