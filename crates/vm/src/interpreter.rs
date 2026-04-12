@@ -1485,6 +1485,62 @@ fn exec_get_prop(
     Ok(())
 }
 
+/// Perform the ECMAScript `ToObject` abstract operation.
+///
+/// Converts a primitive `JsValue` to its corresponding wrapper object:
+/// - boolean  -> Boolean object
+/// - number   -> Number object
+/// - string   -> String object
+/// - symbol   -> Symbol object
+/// - object   -> returned as-is
+/// - null/undefined -> TypeError
+///
+/// BigInt wrapper objects are not yet implemented and return as-is.
+fn to_object_value(runtime: &mut JsRuntime, val: JsValue) -> Result<JsValue, JsError> {
+    if val.is_null_or_undefined() {
+        return Err(JsError::Type(
+            "cannot convert undefined or null to object".into(),
+        ));
+    }
+    if val.is_object() {
+        return Ok(val);
+    }
+    if val.is_bool() {
+        let shape = rjs_core::Shape::new(None);
+        let mut obj = JsObject::new(shape, rjs_core::CLASS_BOOLEAN);
+        obj.set_property_by_name(
+            "$$primitive_value".to_owned(),
+            JsValue::new_bool(is_truthy(val)),
+        );
+        return Ok(leak_object(runtime, obj));
+    }
+    if val.is_number() {
+        let shape = rjs_core::Shape::new(None);
+        let mut obj = JsObject::new(shape, rjs_core::CLASS_NUMBER);
+        obj.set_property_by_name("$$primitive_value".to_owned(), val);
+        return Ok(leak_object(runtime, obj));
+    }
+    if val.is_string() {
+        let s = to_string(val);
+        let shape = rjs_core::Shape::new(None);
+        let mut obj = JsObject::new(shape, rjs_core::CLASS_STRING);
+        obj.set_property_by_name("$$primitive_value".to_owned(), make_string_value(&s));
+        // String objects expose `length` as a non-configurable, non-writable property
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let len = s.chars().count() as i32;
+        obj.set_property_by_name("length".to_owned(), JsValue::new_int(len));
+        return Ok(leak_object(runtime, obj));
+    }
+    if val.is_symbol() {
+        let shape = rjs_core::Shape::new(None);
+        let mut obj = JsObject::new(shape, rjs_core::CLASS_SYMBOL);
+        obj.set_property_by_name("$$primitive_value".to_owned(), val);
+        return Ok(leak_object(runtime, obj));
+    }
+    // BigInt and other types: return as-is (wrapper not yet needed)
+    Ok(val)
+}
+
 /// Safely coerce a receiver `JsValue` into a `&JsObject`, rejecting any
 /// non-object tag with a TypeError. This avoids segfaults when a builtin
 /// (e.g. `Math`, which is tagged `FunctionBytecode`) is passed as `this`
@@ -3454,6 +3510,56 @@ fn call_user_function(
     result
 }
 
+/// Return `true` for method IDs whose spec algorithm starts with
+/// "Let O be ? ToObject(this value)".  These methods must accept primitive
+/// receivers (boolean, number, string, symbol) by auto-boxing them.
+fn needs_to_object(m: MethodId) -> bool {
+    matches!(
+        m,
+        MethodId::ToString
+            | MethodId::ValueOf
+            | MethodId::HasOwnProperty
+            | MethodId::PropertyIsEnumerable
+            | MethodId::ArrayPush
+            | MethodId::ArrayPop
+            | MethodId::ArrayJoin
+            | MethodId::ArrayIndexOf
+            | MethodId::ArrayIncludes
+            | MethodId::ArrayMap
+            | MethodId::ArrayFilter
+            | MethodId::ArrayForEach
+            | MethodId::ArraySlice
+            | MethodId::ArrayShift
+            | MethodId::ArrayUnshift
+            | MethodId::ArraySplice
+            | MethodId::ArraySort
+            | MethodId::ArrayReverse
+            | MethodId::ArrayConcat
+            | MethodId::ArrayEvery
+            | MethodId::ArraySome
+            | MethodId::ArrayReduce
+            | MethodId::ArrayReduceRight
+            | MethodId::ArrayFill
+            | MethodId::ArrayCopyWithin
+            | MethodId::ArrayLastIndexOf
+            | MethodId::ArrayFind
+            | MethodId::ArrayFindIndex
+            | MethodId::ArrayFindLast
+            | MethodId::ArrayFindLastIndex
+            | MethodId::ArrayToSorted
+            | MethodId::ArrayToReversed
+            | MethodId::ArrayToSpliced
+            | MethodId::ArrayWith
+            | MethodId::ArrayFlat
+            | MethodId::ArrayFlatMap
+            | MethodId::ArrayAt
+            | MethodId::ArrayToString
+            | MethodId::ArrayKeys
+            | MethodId::ArrayValues
+            | MethodId::ArrayEntries
+    )
+}
+
 /// Dispatch a bound method call with receiver and arguments.
 #[allow(clippy::too_many_lines)]
 fn dispatch_method(
@@ -3464,6 +3570,15 @@ fn dispatch_method(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    // Per ECMAScript spec, most Array/Object/String prototype methods begin
+    // with "Let O be ? ToObject(this value)".  Convert primitive receivers
+    // (boolean, number, string, symbol) to their wrapper objects so that
+    // downstream helpers that call `receiver_as_object` succeed.
+    let receiver = if needs_to_object(method_id) && !receiver.is_object() {
+        to_object_value(runtime, receiver)?
+    } else {
+        receiver
+    };
     match method_id {
         MethodId::ToString => dispatch_to_string(receiver),
         MethodId::ValueOf => Ok(dispatch_value_of(receiver)),
