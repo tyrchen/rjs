@@ -627,6 +627,7 @@ fn dispatch_op(
         Some(Op::SuperGetComputed) => exec_super_get_computed(state)?,
         Some(Op::SuperSetComputed) => exec_super_set_computed(state)?,
         Some(Op::CallNewSpread) => exec_call_new_spread(state, ctx, runtime)?,
+        Some(Op::Regexp) => exec_regexp(state, runtime)?,
         None => {
             return Err(JsError::Internal(format!(
                 "unknown opcode: {op_byte} at pc {}",
@@ -748,6 +749,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         141 => Some(Op::Await),
         142 => Some(Op::CallMethod),
         143 => Some(Op::CallMethodSpread),
+        150 => Some(Op::Regexp),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -11391,6 +11393,15 @@ fn exec_call_new_spread(
     } else {
         return Err(JsError::Type("not a constructor".into()));
     }
+    Ok(())
+}
+
+/// Create a RegExp object from pattern and flags strings on the stack.
+fn exec_regexp(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result<(), JsError> {
+    let flags_val = stack_pop(&mut state.stack)?;
+    let pattern_val = stack_pop(&mut state.stack)?;
+    let result = construct_regexp(runtime, &[pattern_val, flags_val])?;
+    state.stack.push(result);
     Ok(())
 }
 

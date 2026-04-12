@@ -1563,6 +1563,136 @@ impl<'src> Lexer<'src> {
         }
     }
 
+    /// Re-scan a regular expression literal after the opening `/` has been
+    /// consumed (by `scan_punctuation`). Called by the parser when context
+    /// indicates `/` starts a regex rather than division.
+    ///
+    /// For `Token::SlashEq` the `=` was also consumed, so it becomes the first
+    /// character of the pattern. Pass `starts_with_eq = true` in that case.
+    ///
+    /// # Errors
+    ///
+    /// Returns `LexError` for unterminated regex literals or invalid flags.
+    pub fn scan_regex_literal(&mut self, starts_with_eq: bool) -> Result<Token, LexError> {
+        let mut pattern = String::new();
+        if starts_with_eq {
+            pattern.push('=');
+        }
+
+        let mut in_char_class = false;
+
+        loop {
+            if self.pos >= self.source.len() {
+                return Err(LexError::Syntax {
+                    line: self.line,
+                    col: self.col,
+                    message: "unterminated regular expression literal".into(),
+                });
+            }
+            let ch = self.source[self.pos];
+            match ch {
+                b'/' if !in_char_class => {
+                    // End of pattern.
+                    self.pos += 1;
+                    self.col += 1;
+                    break;
+                }
+                b'[' => {
+                    in_char_class = true;
+                    pattern.push('[');
+                    self.pos += 1;
+                    self.col += 1;
+                }
+                b']' => {
+                    in_char_class = false;
+                    pattern.push(']');
+                    self.pos += 1;
+                    self.col += 1;
+                }
+                b'\\' => {
+                    // Escape sequence: consume backslash and next char.
+                    pattern.push('\\');
+                    self.pos += 1;
+                    self.col += 1;
+                    if self.pos >= self.source.len() {
+                        return Err(LexError::Syntax {
+                            line: self.line,
+                            col: self.col,
+                            message: "unterminated regular expression literal".into(),
+                        });
+                    }
+                    let next = self.source[self.pos];
+                    if next == b'\n' || next == b'\r' {
+                        return Err(LexError::Syntax {
+                            line: self.line,
+                            col: self.col,
+                            message: "unterminated regular expression literal".into(),
+                        });
+                    }
+                    // Handle multi-byte UTF-8 in the escaped char.
+                    if next < 0x80 {
+                        pattern.push(next as char);
+                        self.pos += 1;
+                        self.col += 1;
+                    } else {
+                        let rest = &self.source[self.pos..];
+                        if let Ok(s) = std::str::from_utf8(rest)
+                            && let Some(c) = s.chars().next()
+                        {
+                            let len = c.len_utf8();
+                            pattern.push(c);
+                            self.pos += len;
+                            self.col += 1;
+                        }
+                    }
+                }
+                b'\n' | b'\r' => {
+                    // Line terminators not allowed in regex literal.
+                    return Err(LexError::Syntax {
+                        line: self.line,
+                        col: self.col,
+                        message: "unterminated regular expression literal".into(),
+                    });
+                }
+                _ if ch < 0x80 => {
+                    pattern.push(ch as char);
+                    self.pos += 1;
+                    self.col += 1;
+                }
+                _ => {
+                    // Multi-byte UTF-8 character.
+                    let rest = &self.source[self.pos..];
+                    if let Ok(s) = std::str::from_utf8(rest) {
+                        if let Some(c) = s.chars().next() {
+                            let len = c.len_utf8();
+                            pattern.push(c);
+                            self.pos += len;
+                            self.col += 1;
+                        }
+                    } else {
+                        self.pos += 1;
+                        self.col += 1;
+                    }
+                }
+            }
+        }
+
+        // Scan flags (identifier chars immediately after closing `/`).
+        let mut flags = String::new();
+        while self.pos < self.source.len() {
+            let ch = self.source[self.pos];
+            if ch.is_ascii_alphabetic() || ch == b'$' || ch == b'_' {
+                flags.push(ch as char);
+                self.pos += 1;
+                self.col += 1;
+            } else {
+                break;
+            }
+        }
+
+        Ok(Token::RegExp { pattern, flags })
+    }
+
     fn scan_percent(&mut self) -> Result<Token, LexError> {
         if self.eat_char(b'=') {
             Ok(Token::PercentEq)

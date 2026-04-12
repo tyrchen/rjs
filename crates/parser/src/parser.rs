@@ -416,6 +416,11 @@ pub enum Op {
     /// Used by nullish coalescing `??` to skip the right operand.
     JumpIfNotNullish = 64,
 
+    /// Create a RegExp object from pattern and flags strings on the stack.
+    /// Stack: ... pattern flags -> ... regexp_object
+    /// No operands. Pops two strings, pushes a RegExp object.
+    Regexp = 150,
+
     /// Halt execution (end of script).
     Halt = 255,
 }
@@ -5877,6 +5882,45 @@ impl<'src> Parser<'src> {
                 self.advance()?;
                 self.emit_load_name("await");
                 Ok(())
+            }
+            // Regex literal: `/` in expression-start position means regex, not division.
+            Token::Slash | Token::SlashEq => {
+                let starts_with_eq = matches!(self.current, Token::SlashEq);
+                let regex_tok = self.lexer.scan_regex_literal(starts_with_eq)?;
+                if let Token::RegExp { pattern, flags } = regex_tok {
+                    // Replace current token with the next one from the lexer.
+                    self.current = self.lexer.next_token()?;
+                    self.had_newline = self.lexer.had_newline();
+                    // Emit pattern and flags as string constants, then Regexp op.
+                    let pat_idx = self.add_string_constant(&pattern);
+                    self.emit_op(Op::LoadConst);
+                    self.emit_u32(pat_idx);
+                    let flags_idx = self.add_string_constant(&flags);
+                    self.emit_op(Op::LoadConst);
+                    self.emit_u32(flags_idx);
+                    self.emit_op(Op::Regexp);
+                    Ok(())
+                } else {
+                    Err(ParseError::UnexpectedToken(TokenDisplay::new(
+                        self.current.clone(),
+                    )))
+                }
+            }
+            // Already-scanned regex token (shouldn't normally happen, but handle it).
+            Token::RegExp { .. } => {
+                if let Token::RegExp { pattern, flags } = self.current.clone() {
+                    self.advance()?;
+                    let pat_idx = self.add_string_constant(&pattern);
+                    self.emit_op(Op::LoadConst);
+                    self.emit_u32(pat_idx);
+                    let flags_idx = self.add_string_constant(&flags);
+                    self.emit_op(Op::LoadConst);
+                    self.emit_u32(flags_idx);
+                    self.emit_op(Op::Regexp);
+                    Ok(())
+                } else {
+                    unreachable!()
+                }
             }
             _ => Err(ParseError::UnexpectedToken(TokenDisplay::new(
                 self.current.clone(),
