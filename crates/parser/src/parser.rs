@@ -3085,6 +3085,15 @@ impl<'src> Parser<'src> {
             self.lexer.strict_mode = true;
             self.advance()?;
             self.eat(&Token::Semicolon)?;
+
+            // "use strict" in a function body with non-simple parameters is
+            // a SyntaxError per ES2024 sec-function-definitions-static-semantics-early-errors.
+            let is_simple = params.iter().all(|p| matches!(p, ParamSpec::Ident(_)));
+            if !is_simple {
+                return Err(self.error(
+                    "illegal 'use strict' directive in function with non-simple parameter list",
+                ));
+            }
         }
 
         // Pre-scan function body for `var` declarations and hoist them.
