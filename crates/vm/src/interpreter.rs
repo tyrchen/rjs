@@ -582,6 +582,7 @@ fn dispatch_op(
             let abs_target = (state.pc as i32 + rel) as usize;
             state.pending_abrupt_jump = Some(abs_target);
         }
+        Some(Op::ForInKeys) => exec_for_in_keys(state, runtime)?,
         Some(Op::MakeClosure) => exec_make_closure(state)?,
         Some(Op::ImportMeta) => {
             state.stack.push(JsValue::UNDEFINED);
@@ -762,6 +763,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         143 => Some(Op::CallMethodSpread),
         150 => Some(Op::Regexp),
         151 => Some(Op::SetAbruptJump),
+        152 => Some(Op::ForInKeys),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -3193,6 +3195,71 @@ fn exec_jump_if_nullish(state: &mut VmState<'_>, jump_if_nullish: bool) -> Resul
             state.pc = target as usize;
         }
     }
+    Ok(())
+}
+
+/// Collect all enumerable string keys from the object and its prototype chain
+/// for `for-in` enumeration. Pushes an array of key strings onto the stack.
+fn exec_for_in_keys(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result<(), JsError> {
+    let obj_val = stack_pop(&mut state.stack)?;
+    if obj_val.is_null_or_undefined() {
+        // for-in on null/undefined is a no-op, but the caller already
+        // guards with JumpIfNullish; push an empty array to be safe.
+        state.stack.push(build_array_from_vec(runtime, &[]));
+        return Ok(());
+    }
+    if !obj_val.is_object() {
+        // Primitives: no enumerable properties
+        state.stack.push(build_array_from_vec(runtime, &[]));
+        return Ok(());
+    }
+    let ptr = match obj_val.as_ptr() {
+        Some(p) => p,
+        None => {
+            state.stack.push(build_array_from_vec(runtime, &[]));
+            return Ok(());
+        }
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    let mut numeric_keys: Vec<usize> = Vec::new();
+    let mut string_keys: Vec<String> = Vec::new();
+    let mut current: *const JsObject = ptr.cast::<JsObject>();
+
+    for _ in 0..1000 {
+        let obj: &JsObject = unsafe { &*current };
+        for k in obj.simple_props().keys() {
+            if k.starts_with("$$") {
+                continue;
+            }
+            if !obj
+                .get_property_flags(k)
+                .contains(PropertyFlags::ENUMERABLE)
+            {
+                continue;
+            }
+            if !seen.insert(k.clone()) {
+                continue;
+            }
+            if let Ok(n) = k.parse::<usize>() {
+                numeric_keys.push(n);
+            } else {
+                string_keys.push(k.clone());
+            }
+        }
+        match obj.get_proto() {
+            Some(p) => current = p,
+            None => break,
+        }
+    }
+
+    numeric_keys.sort_unstable();
+    let mut key_vals: Vec<JsValue> = numeric_keys
+        .iter()
+        .map(|n| methods::make_string_value(&n.to_string()))
+        .collect();
+    key_vals.extend(string_keys.iter().map(|k| methods::make_string_value(k)));
+    state.stack.push(build_array_from_vec(runtime, &key_vals));
     Ok(())
 }
 

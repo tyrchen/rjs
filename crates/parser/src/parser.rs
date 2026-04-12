@@ -427,6 +427,12 @@ pub enum Op {
     /// Operand: `[u32 absolute_pc]`.
     SetAbruptJump = 151,
 
+    /// Collect all enumerable string keys from the prototype chain for
+    /// `for-in` enumeration. Stack: ... obj -> ... keysArray
+    /// No operands. Walks `[[Prototype]]` chain, collecting enumerable
+    /// string-keyed properties, deduplicating by name.
+    ForInKeys = 152,
+
     /// Halt execution (end of script).
     Halt = 255,
 }
@@ -1803,17 +1809,10 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::JumpIfNullish);
         self.emit_jump_placeholder(skip_label);
 
-        // Object.keys(obj)
-        let object_const = self.add_string_constant("Object");
-        self.emit_op(Op::GetGlobal);
-        self.emit_u32(object_const);
-        let keys_const = self.add_string_constant("keys");
-        self.emit_op(Op::GetProp);
-        self.emit_u32(keys_const);
+        // Collect all enumerable keys from the prototype chain (for-in spec).
         self.emit_op(Op::GetLocal);
         self.emit_u16(obj_slot);
-        self.emit_op(Op::Call);
-        self.emit_u16(1);
+        self.emit_op(Op::ForInKeys);
         let keys_slot = self.declare_anonymous_local();
         self.emit_op(Op::SetLocal);
         self.emit_u16(keys_slot);
