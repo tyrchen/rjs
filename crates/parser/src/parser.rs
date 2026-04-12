@@ -893,21 +893,53 @@ impl<'src> Parser<'src> {
             Token::Try => self.parse_try_statement(),
             Token::Switch => self.parse_switch_statement(),
             Token::Function => {
-                if !allow_lexical && self.strict_mode {
-                    return Err(self.error(
-                        "in strict mode, function declarations are not allowed in \
-                         single-statement context",
-                    ));
+                // Generator declarations (function*) are never allowed in
+                // single-statement context. Plain function declarations are
+                // only forbidden in strict mode.
+                if !allow_lexical {
+                    // Peek ahead: if the token after `function` is `*`, this is
+                    // a generator — always forbidden in non-block statement position.
+                    let saved = self.lexer.save_pos();
+                    let saved_current = self.current.clone();
+                    let saved_prev = self.previous.clone();
+                    let saved_nl = self.had_newline;
+                    self.advance()?; // skip 'function'
+                    let is_gen = self.check(&Token::Star);
+                    self.lexer.restore_pos(saved);
+                    self.current = saved_current;
+                    self.previous = saved_prev;
+                    self.had_newline = saved_nl;
+                    if is_gen {
+                        return Err(self.error(
+                            "generator declarations are not allowed in single-statement context",
+                        ));
+                    }
+                    if self.strict_mode {
+                        return Err(self.error(
+                            "in strict mode, function declarations are not allowed in \
+                             single-statement context",
+                        ));
+                    }
                 }
                 self.parse_function_declaration()
             }
             Token::Async => {
-                // `async function f() { ... }` - parse as function declaration.
-                // The async-ness is currently a no-op; await within the body
-                // is treated as a pass-through unary operator.
+                // `async function` / `async function*` in single-statement context
+                // (e.g. if body, while body) is always a SyntaxError.
+                if !allow_lexical {
+                    return Err(self.error(
+                        "async function declarations are not allowed in single-statement context",
+                    ));
+                }
                 self.parse_function_declaration()
             }
-            Token::Class => self.parse_class_declaration(),
+            Token::Class => {
+                if !allow_lexical {
+                    return Err(self
+                        .error("class declarations are not allowed in single-statement context"));
+                }
+                self.parse_class_declaration()
+            }
             Token::With => self.parse_with_statement(),
             Token::Break => self.parse_break_statement(),
             Token::Continue => self.parse_continue_statement(),
@@ -5062,6 +5094,11 @@ impl<'src> Parser<'src> {
     fn parse_binary_expr(&mut self, min_prec: u8) -> Result<(), ParseError> {
         self.parse_unary_expr()?;
 
+        // Track whether logical (&&/||) or nullish (??) operators have been
+        // used at this expression level, to detect illegal mixing.
+        let mut used_logical = false;
+        let mut used_nullish = false;
+
         loop {
             let prec = match self.current.precedence() {
                 Some(p) if p >= min_prec => p,
@@ -5074,6 +5111,13 @@ impl<'src> Parser<'src> {
             // Handle short-circuit operators
             match &op {
                 Token::AmpAmp => {
+                    if used_nullish {
+                        return Err(self.error(
+                            "logical AND (&&) cannot be mixed with nullish coalescing operator \
+                             (??) without parentheses",
+                        ));
+                    }
+                    used_logical = true;
                     let end_label = self.emit_label();
                     self.emit_op(Op::Dup);
                     self.emit_op(Op::JumpIfFalse);
@@ -5084,6 +5128,13 @@ impl<'src> Parser<'src> {
                     continue;
                 }
                 Token::PipePipe => {
+                    if used_nullish {
+                        return Err(self.error(
+                            "logical OR (||) cannot be mixed with nullish coalescing operator \
+                             (??) without parentheses",
+                        ));
+                    }
+                    used_logical = true;
                     let end_label = self.emit_label();
                     self.emit_op(Op::Dup);
                     self.emit_op(Op::JumpIfTrue);
@@ -5094,6 +5145,15 @@ impl<'src> Parser<'src> {
                     continue;
                 }
                 Token::QuestionQuestion => {
+                    // Nullish coalescing cannot be mixed with && or || without
+                    // parentheses (ES2020 spec restriction).
+                    if used_logical {
+                        return Err(self.error(
+                            "nullish coalescing operator (??) cannot be mixed with logical AND \
+                             (&&) or OR (||) without parentheses",
+                        ));
+                    }
+                    used_nullish = true;
                     let end_label = self.emit_label();
                     self.emit_op(Op::Dup);
                     // Nullish coalescing: jump if NOT null/undefined (keep left value)
