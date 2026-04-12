@@ -4607,8 +4607,10 @@ impl<'src> Parser<'src> {
         self.expect(&Token::Colon)?;
 
         // Store the pending label; loop/switch parsers will pick it up.
+        // Labeled statements only allow Statement or FunctionDeclaration,
+        // not class, generator, async, const, or let declarations.
         self.pending_label = Some(label_name);
-        let result = self.parse_statement();
+        let result = self.parse_non_lexical_statement();
         self.pending_label = None;
         result
     }
