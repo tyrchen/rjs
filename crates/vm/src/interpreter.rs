@@ -7605,13 +7605,14 @@ fn apply_property_descriptor(
         .ok_or_else(|| JsError::Type("not an object".into()))?;
     let desc: &JsObject = unsafe { &*desc_ptr.cast::<JsObject>() };
 
-    // Determine what kind of descriptor is being defined
-    let has_get = desc.has_own_property_by_name("get");
-    let has_set = desc.has_own_property_by_name("set");
-    let has_value = desc.has_own_property_by_name("value");
-    let has_writable = desc.has_own_property_by_name("writable");
-    let has_enumerable = desc.has_own_property_by_name("enumerable");
-    let has_configurable = desc.has_own_property_by_name("configurable");
+    // Determine what kind of descriptor is being defined.
+    // Per spec (ToPropertyDescriptor), use [[Get]] which walks prototype chain.
+    let has_get = desc.has_property_by_name("get");
+    let has_set = desc.has_property_by_name("set");
+    let has_value = desc.has_property_by_name("value");
+    let has_writable = desc.has_property_by_name("writable");
+    let has_enumerable = desc.has_property_by_name("enumerable");
+    let has_configurable = desc.has_property_by_name("configurable");
     let is_accessor_desc = has_get || has_set;
     let is_data_desc = has_value || has_writable;
 
@@ -7635,7 +7636,7 @@ fn apply_property_descriptor(
             // Non-configurable property: enforce restrictions
             if has_configurable
                 && desc
-                    .get_own_property_by_name("configurable")
+                    .get_property_by_name("configurable")
                     .is_some_and(is_truthy)
             {
                 return Err(JsError::Type(
@@ -7644,7 +7645,7 @@ fn apply_property_descriptor(
             }
             if has_enumerable {
                 let new_enum = desc
-                    .get_own_property_by_name("enumerable")
+                    .get_property_by_name("enumerable")
                     .is_some_and(is_truthy);
                 let old_enum = old_flags.contains(PropertyFlags::ENUMERABLE);
                 if new_enum != old_enum {
@@ -7668,17 +7669,14 @@ fn apply_property_descriptor(
                 // Non-configurable data property
                 if !old_flags.contains(PropertyFlags::WRITABLE) {
                     // Non-writable, non-configurable: cannot change writable to true
-                    if has_writable
-                        && desc
-                            .get_own_property_by_name("writable")
-                            .is_some_and(is_truthy)
+                    if has_writable && desc.get_property_by_name("writable").is_some_and(is_truthy)
                     {
                         return Err(JsError::Type("Cannot redefine property: writable".into()));
                     }
                     // Cannot change value
                     if has_value {
                         let new_val = desc
-                            .get_own_property_by_name("value")
+                            .get_property_by_name("value")
                             .unwrap_or(JsValue::UNDEFINED);
                         let old_val = obj
                             .get_own_property_by_name(prop_name)
@@ -7693,7 +7691,7 @@ fn apply_property_descriptor(
                 if let Some((old_get, old_set)) = obj.get_own_accessor(prop_name) {
                     if has_get {
                         let new_get = desc
-                            .get_own_property_by_name("get")
+                            .get_property_by_name("get")
                             .unwrap_or(JsValue::UNDEFINED);
                         if new_get.as_ptr() != old_get.as_ptr() || new_get.tag() != old_get.tag() {
                             return Err(JsError::Type("Cannot redefine property: getter".into()));
@@ -7701,7 +7699,7 @@ fn apply_property_descriptor(
                     }
                     if has_set {
                         let new_set = desc
-                            .get_own_property_by_name("set")
+                            .get_property_by_name("set")
                             .unwrap_or(JsValue::UNDEFINED);
                         if new_set.as_ptr() != old_set.as_ptr() || new_set.tag() != old_set.tag() {
                             return Err(JsError::Type("Cannot redefine property: setter".into()));
@@ -7719,10 +7717,10 @@ fn apply_property_descriptor(
     if is_accessor_desc {
         // Accessor descriptor
         let getter = desc
-            .get_own_property_by_name("get")
+            .get_property_by_name("get")
             .unwrap_or(JsValue::UNDEFINED);
         let setter = desc
-            .get_own_property_by_name("set")
+            .get_property_by_name("set")
             .unwrap_or(JsValue::UNDEFINED);
 
         // If converting from data to accessor, remove the data property
@@ -7749,13 +7747,13 @@ fn apply_property_descriptor(
         };
         let mut flags = PropertyFlags::GETSET;
         let configurable = if has_configurable {
-            desc.get_own_property_by_name("configurable")
+            desc.get_property_by_name("configurable")
                 .is_some_and(is_truthy)
         } else {
             base_flags.contains(PropertyFlags::CONFIGURABLE)
         };
         let enumerable = if has_enumerable {
-            desc.get_own_property_by_name("enumerable")
+            desc.get_property_by_name("enumerable")
                 .is_some_and(is_truthy)
         } else {
             base_flags.contains(PropertyFlags::ENUMERABLE)
@@ -7769,7 +7767,7 @@ fn apply_property_descriptor(
         obj.set_property_flags(prop_name.to_owned(), flags);
     } else {
         // Data descriptor (or generic descriptor with only enumerable/configurable)
-        let value = desc.get_own_property_by_name("value");
+        let value = desc.get_property_by_name("value");
 
         // If converting from accessor to data, remove the accessor
         if existing
@@ -7790,19 +7788,18 @@ fn apply_property_descriptor(
         };
 
         let writable = if has_writable {
-            desc.get_own_property_by_name("writable")
-                .is_some_and(is_truthy)
+            desc.get_property_by_name("writable").is_some_and(is_truthy)
         } else {
             base_flags.contains(PropertyFlags::WRITABLE)
         };
         let enumerable = if has_enumerable {
-            desc.get_own_property_by_name("enumerable")
+            desc.get_property_by_name("enumerable")
                 .is_some_and(is_truthy)
         } else {
             base_flags.contains(PropertyFlags::ENUMERABLE)
         };
         let configurable = if has_configurable {
-            desc.get_own_property_by_name("configurable")
+            desc.get_property_by_name("configurable")
                 .is_some_and(is_truthy)
         } else {
             base_flags.contains(PropertyFlags::CONFIGURABLE)
@@ -11117,7 +11114,16 @@ fn exec_call_new(
         // Reified closure used as constructor — call it with a new `this` object
         if func_idx >= CLOSURE_PTR_THRESHOLD {
             let shape = rjs_core::Shape::new(None);
-            let new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+            let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+            // Per spec, set [[Prototype]] to constructor.prototype if it is an object.
+            let proto_key = format!("$$func_prop:{func_idx}:prototype");
+            let globals = unsafe { &*state.globals };
+            if let Some(proto_val) = globals.get(&proto_key)
+                && proto_val.is_object()
+                && let Some(proto_ptr) = proto_val.as_ptr()
+            {
+                new_obj.set_proto(proto_ptr.cast::<JsObject>());
+            }
             let this_val = leak_object(runtime, new_obj);
             let result = call_reified_closure(func_idx, &args, this_val, state, ctx, runtime)?;
             // Constructor semantics: return `this` unless result is an object
@@ -11180,9 +11186,18 @@ fn exec_call_new(
         }
         let child_func = &state.functions[func_idx];
 
-        // Create a new object to serve as `this`
+        // Create a new object to serve as `this`, setting [[Prototype]]
+        // to constructor.prototype if it is an object.
         let shape = rjs_core::Shape::new(None);
-        let new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+        let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+        let proto_key = format!("$$func_prop:{func_idx}:prototype");
+        let globals_ref = unsafe { &*state.globals };
+        if let Some(proto_val) = globals_ref.get(&proto_key)
+            && proto_val.is_object()
+            && let Some(proto_ptr) = proto_val.as_ptr()
+        {
+            new_obj.set_proto(proto_ptr.cast::<JsObject>());
+        }
         let this_val = leak_object(runtime, new_obj);
 
         let mut child_locals = vec![JsValue::UNDEFINED; child_func.var_count as usize];
@@ -11319,7 +11334,15 @@ fn exec_call_new_spread(
         let func_idx = constructor.as_ptr().map_or(0, |p| p as usize);
         if func_idx >= CLOSURE_PTR_THRESHOLD {
             let shape = rjs_core::Shape::new(None);
-            let new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+            let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+            let proto_key = format!("$$func_prop:{func_idx}:prototype");
+            let globals_ref = unsafe { &*state.globals };
+            if let Some(proto_val) = globals_ref.get(&proto_key)
+                && proto_val.is_object()
+                && let Some(proto_ptr) = proto_val.as_ptr()
+            {
+                new_obj.set_proto(proto_ptr.cast::<JsObject>());
+            }
             let this_val = leak_object(runtime, new_obj);
             let result = call_reified_closure(func_idx, &args, this_val, state, ctx, runtime)?;
             if result.is_object() {
@@ -11343,7 +11366,15 @@ fn exec_call_new_spread(
         }
         let child_func = &state.functions[func_idx];
         let shape = rjs_core::Shape::new(None);
-        let new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+        let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+        let proto_key = format!("$$func_prop:{func_idx}:prototype");
+        let globals_ref = unsafe { &*state.globals };
+        if let Some(proto_val) = globals_ref.get(&proto_key)
+            && proto_val.is_object()
+            && let Some(proto_ptr) = proto_val.as_ptr()
+        {
+            new_obj.set_proto(proto_ptr.cast::<JsObject>());
+        }
         let this_val = leak_object(runtime, new_obj);
         let mut child_locals = vec![JsValue::UNDEFINED; child_func.var_count as usize];
         for (i, arg) in args.iter().enumerate() {
