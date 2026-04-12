@@ -63,6 +63,10 @@ pub enum Token {
     // -- Identifiers --
     /// An identifier (variable name, property name, etc.).
     Ident(String),
+    /// A reserved word spelled with Unicode escapes (e.g. `bre\u0061k`).
+    /// Valid as a property name but NOT as a `BindingIdentifier` or
+    /// `IdentifierReference`.
+    EscapedReserved(String),
     /// A private name (`#name`).
     PrivateName(String),
 
@@ -408,6 +412,7 @@ impl fmt::Debug for Token {
             }
             Self::RegExp { pattern, flags } => write!(f, "RegExp(/{pattern}/{flags})"),
             Self::Ident(s) => write!(f, "Ident({s})"),
+            Self::EscapedReserved(s) => write!(f, "EscapedReserved({s})"),
             Self::PrivateName(s) => write!(f, "PrivateName(#{s})"),
             Self::Break => write!(f, "Break"),
             Self::Case => write!(f, "Case"),
@@ -619,6 +624,24 @@ pub fn is_reserved_word(s: &str) -> bool {
             | "true"
             | "false"
             | "enum"
+    )
+}
+
+/// Returns `true` if the identifier string is a strict-mode-only reserved
+/// word per ES2024 §12.6.2.2. These words are valid identifiers in sloppy
+/// mode but reserved in strict mode.
+pub fn is_strict_mode_reserved_word(s: &str) -> bool {
+    matches!(
+        s,
+        "implements"
+            | "interface"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "static"
+            | "let"
+            | "yield"
     )
 }
 

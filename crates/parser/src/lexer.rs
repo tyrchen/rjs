@@ -7,7 +7,7 @@
 
 use crate::{
     error::LexError,
-    token::{Token, lookup_keyword},
+    token::{Token, is_reserved_word, is_strict_mode_reserved_word, lookup_keyword},
 };
 
 /// Saved lexer position for backtracking during speculative parsing.
@@ -1232,8 +1232,9 @@ impl<'src> Lexer<'src> {
         }
         // Literal keywords (`true`, `false`, `null`) spelled with unicode
         // escapes are SyntaxErrors per spec. Other reserved words with escapes
-        // are valid as property names but not as statement-level identifiers;
-        // the parser handles those cases.
+        // are valid as property names but not as binding identifiers or
+        // identifier references — emit `EscapedReserved` so the parser can
+        // distinguish them.
         if has_escape {
             match decoded.as_str() {
                 "true" | "false" | "null" => {
@@ -1246,6 +1247,9 @@ impl<'src> Lexer<'src> {
                     });
                 }
                 _ => {}
+            }
+            if is_reserved_word(&decoded) || is_strict_mode_reserved_word(&decoded) {
+                return Ok(Token::EscapedReserved(decoded));
             }
         }
         Ok(Token::Ident(decoded))

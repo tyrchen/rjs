@@ -11,7 +11,7 @@ use rjs_core::{JsBigInt, JsString, JsTag, JsValue};
 use crate::{
     error::{ParseError, TokenDisplay},
     lexer::Lexer,
-    token::{Token, is_reserved_word},
+    token::{Token, is_reserved_word, is_strict_mode_reserved_word},
 };
 
 /// Describes the target of a left-hand-side expression for assignment.
@@ -1170,6 +1170,26 @@ impl<'src> Parser<'src> {
     }
 
     fn expect_identifier(&mut self) -> Result<String, ParseError> {
+        // Escaped reserved words (e.g. `bre\u0061k`) are never valid as
+        // BindingIdentifier or IdentifierReference. Strict-mode reserved
+        // words (e.g. `\u0069mplements`) are only invalid in strict mode.
+        if let Token::EscapedReserved(ref name) = self.current {
+            if is_reserved_word(name) {
+                return Err(self.error(&format!(
+                    "'{name}' is a reserved word and cannot be used as an identifier"
+                )));
+            }
+            // Strict-mode reserved words with escapes: reject only in strict mode.
+            if self.strict_mode && is_strict_mode_reserved_word(name) {
+                return Err(self.error(&format!(
+                    "'{name}' is not allowed as an identifier in strict mode"
+                )));
+            }
+            // In non-strict mode, strict-mode reserved words are valid identifiers.
+            let name = name.clone();
+            self.advance()?;
+            return Ok(name);
+        }
         if let Token::Ident(ref name) = self.current {
             let name = name.clone();
             // Escaped reserved words like bre\u0061k ("break") cannot be used
@@ -3783,6 +3803,7 @@ impl<'src> Parser<'src> {
             let next_is_method = matches!(
                 &self.current,
                 Token::Ident(_)
+                    | Token::EscapedReserved(_)
                     | Token::String(_)
                     | Token::Number(_)
                     | Token::LegacyOctal(_)
@@ -4011,7 +4032,7 @@ impl<'src> Parser<'src> {
     /// Parse a class property name (identifier, string, number, keyword).
     fn parse_class_property_name(&mut self) -> Result<String, ParseError> {
         match &self.current {
-            Token::Ident(s) => {
+            Token::Ident(s) | Token::EscapedReserved(s) => {
                 let s = s.clone();
                 self.advance()?;
                 Ok(s)
@@ -4085,6 +4106,7 @@ impl<'src> Parser<'src> {
             matches!(
                 &self.current,
                 Token::Ident(_)
+                    | Token::EscapedReserved(_)
                     | Token::String(_)
                     | Token::Number(_)
                     | Token::LegacyOctal(_)
@@ -5848,7 +5870,7 @@ impl<'src> Parser<'src> {
     fn expect_identifier_or_keyword(&mut self) -> Result<String, ParseError> {
         // Allow keywords and contextual keywords as property names
         let name = match &self.current {
-            Token::Ident(s) => s.clone(),
+            Token::Ident(s) | Token::EscapedReserved(s) => s.clone(),
             Token::Get => "get".to_owned(),
             Token::Set => "set".to_owned(),
             Token::Of => "of".to_owned(),
@@ -5935,14 +5957,30 @@ impl<'src> Parser<'src> {
                 self.emit_op(Op::LoadThis);
                 Ok(())
             }
-            Token::Ident(name) => {
+            Token::EscapedReserved(name) => {
                 let name = name.clone();
-                // Escaped reserved words cannot be used as identifier references.
+                // Always-reserved words cannot be identifier references.
                 if is_reserved_word(&name) {
                     return Err(self.error(&format!(
                         "'{name}' is a reserved word and cannot be used as an identifier"
                     )));
                 }
+                // Strict-mode reserved words are only invalid in strict mode.
+                if self.strict_mode && is_strict_mode_reserved_word(&name) {
+                    return Err(self.error(&format!(
+                        "'{name}' is not allowed as an identifier in strict mode"
+                    )));
+                }
+                // In non-strict mode, treat as a normal identifier.
+                self.advance()?;
+                if self.check(&Token::Arrow) {
+                    return self.parse_arrow_function(vec![name]);
+                }
+                self.emit_load_name(&name);
+                Ok(())
+            }
+            Token::Ident(name) => {
+                let name = name.clone();
                 // Escaped keywords like \u0061wait ("await") / \u0079ield ("yield")
                 // are restricted as identifier references in async/generator contexts.
                 if self.in_async && name == "await" {
@@ -6427,7 +6465,7 @@ impl<'src> Parser<'src> {
         // Note: `get` and `set` are contextual keywords. They act as getter/setter
         // prefixes only when followed by a property name (not `:` or `,` or `}`).
         let key = match &self.current {
-            Token::Ident(s) => {
+            Token::Ident(s) | Token::EscapedReserved(s) => {
                 let s = s.clone();
                 self.advance()?;
                 s
@@ -6508,6 +6546,7 @@ impl<'src> Parser<'src> {
         matches!(
             &self.current,
             Token::Ident(_)
+                | Token::EscapedReserved(_)
                 | Token::String(_)
                 | Token::Number(_)
                 | Token::LegacyOctal(_)
@@ -6597,7 +6636,7 @@ impl<'src> Parser<'src> {
     /// Parse a property name and return it as a string.
     fn parse_property_name_string(&mut self) -> Result<String, ParseError> {
         match &self.current {
-            Token::Ident(s) => {
+            Token::Ident(s) | Token::EscapedReserved(s) => {
                 let s = s.clone();
                 self.advance()?;
                 Ok(s)
@@ -7049,6 +7088,7 @@ impl<'src> Parser<'src> {
                 rest = Some(name);
                 break;
             }
+            let mut key_is_escaped_reserved = false;
             let (key, computed_key_bytecode) = if self.eat(&Token::LBracket)? {
                 let bc_start = self.bytecode.len();
                 self.parse_assignment_expr()?;
@@ -7057,13 +7097,23 @@ impl<'src> Parser<'src> {
                 self.expect(&Token::RBracket)?;
                 ("__computed__".to_owned(), Some(computed_bc))
             } else {
-                let k = self.parse_destructuring_property_key()?;
+                let (k, escaped) = self.parse_destructuring_property_key()?;
+                key_is_escaped_reserved = escaped;
                 (k, None)
             };
 
             let target = if self.eat(&Token::Colon)? {
                 self.parse_assign_target()?
             } else {
+                if is_reserved_word(&key)
+                    || (key_is_escaped_reserved
+                        && self.strict_mode
+                        && is_strict_mode_reserved_word(&key))
+                {
+                    return Err(self.error(&format!(
+                        "'{key}' is a reserved word and cannot be used as an identifier"
+                    )));
+                }
                 BindingTarget::Ident(key.clone())
             };
             let default = if self.eat(&Token::Eq)? {
@@ -7324,51 +7374,56 @@ impl<'src> Parser<'src> {
     /// Assumes current token is `{`.
     /// Parse a property key in a destructuring pattern. Handles identifiers,
     /// strings, numbers, and contextual keywords (`get`, `set`, `of`, etc.).
-    fn parse_destructuring_property_key(&mut self) -> Result<String, ParseError> {
+    fn parse_destructuring_property_key(&mut self) -> Result<(String, bool), ParseError> {
         match &self.current {
+            Token::EscapedReserved(s) => {
+                let s = s.clone();
+                self.advance()?;
+                Ok((s, true))
+            }
             Token::Ident(s) => {
                 let s = s.clone();
                 self.advance()?;
-                Ok(s)
+                Ok((s, false))
             }
             Token::String(s) => {
                 let s = s.clone();
                 self.advance()?;
-                Ok(s)
+                Ok((s, false))
             }
             Token::Number(n) | Token::LegacyOctal(n) => {
                 let s = format!("{n}");
                 self.advance()?;
-                Ok(s)
+                Ok((s, false))
             }
             Token::Get => {
                 self.advance()?;
-                Ok("get".to_owned())
+                Ok(("get".to_owned(), false))
             }
             Token::Set => {
                 self.advance()?;
-                Ok("set".to_owned())
+                Ok(("set".to_owned(), false))
             }
             Token::Of => {
                 self.advance()?;
-                Ok("of".to_owned())
+                Ok(("of".to_owned(), false))
             }
             Token::As => {
                 self.advance()?;
-                Ok("as".to_owned())
+                Ok(("as".to_owned(), false))
             }
             Token::From => {
                 self.advance()?;
-                Ok("from".to_owned())
+                Ok(("from".to_owned(), false))
             }
             Token::Async => {
                 self.advance()?;
-                Ok("async".to_owned())
+                Ok(("async".to_owned(), false))
             }
             tok if tok.is_keyword() => {
                 let s = format!("{tok:?}").to_lowercase();
                 self.advance()?;
-                Ok(s)
+                Ok((s, false))
             }
             _ => Err(self.error_expected("property name in destructuring pattern")),
         }
@@ -7386,6 +7441,7 @@ impl<'src> Parser<'src> {
                 break;
             }
             // Handle computed property keys: { [expr]: target }
+            let mut key_is_escaped_reserved = false;
             let (key, computed_key_bytecode) = if self.eat(&Token::LBracket)? {
                 let bc_start = self.bytecode.len();
                 self.parse_assignment_expr()?;
@@ -7395,6 +7451,12 @@ impl<'src> Parser<'src> {
                 ("__computed__".to_owned(), Some(computed_bc))
             } else {
                 let k = match &self.current {
+                    Token::EscapedReserved(s) => {
+                        key_is_escaped_reserved = true;
+                        let s = s.clone();
+                        self.advance()?;
+                        s
+                    }
                     Token::Ident(s) => {
                         let s = s.clone();
                         self.advance()?;
@@ -7448,7 +7510,19 @@ impl<'src> Parser<'src> {
             let target = if self.eat(&Token::Colon)? {
                 self.parse_binding_target()?
             } else {
-                // Shorthand {x} equivalent to {x: x}
+                // Shorthand {x} equivalent to {x: x} — the key must be a valid
+                // BindingIdentifier, so reserved words are not allowed (whether
+                // escaped like `bre\u0061k` or un-escaped keyword tokens like
+                // `default`).
+                if is_reserved_word(&key)
+                    || (key_is_escaped_reserved
+                        && self.strict_mode
+                        && is_strict_mode_reserved_word(&key))
+                {
+                    return Err(self.error(&format!(
+                        "'{key}' is a reserved word and cannot be used as an identifier"
+                    )));
+                }
                 BindingTarget::Ident(key.clone())
             };
             let default = if self.eat(&Token::Eq)? {
