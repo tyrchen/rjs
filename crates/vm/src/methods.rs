@@ -1351,7 +1351,10 @@ const MAX_COLLECT_LEN: i32 = 1 << 24;
 /// 0; values exceeding `i32::MAX` are saturated. This guarantees callers can
 /// always safely cast to `usize` without overflow.
 pub fn get_array_length(obj: &JsObject) -> i32 {
-    let Some(v) = obj.get_own_property_by_name("length") else {
+    // Walk prototype chain so inherited `length` (e.g. from
+    // Boolean.prototype.length) is visible, matching ECMAScript
+    // `LengthOfArrayLike` which uses `Get(O, "length")`.
+    let Some(v) = obj.get_property_by_name("length") else {
         return 0;
     };
     if let Some(i) = v.as_int() {
@@ -1386,8 +1389,10 @@ pub fn collect_array_elements(obj: &JsObject) -> Vec<JsValue> {
     let len = raw_len.clamp(0, MAX_COLLECT_LEN) as usize;
     let mut elements = Vec::with_capacity(len);
     for i in 0..len {
+        // Walk prototype chain so inherited indexed properties (e.g.
+        // Boolean.prototype[0]) are visible, matching ECMAScript Get(O, P).
         let val = obj
-            .get_own_property_by_name(&i.to_string())
+            .get_property_by_name(&i.to_string())
             .unwrap_or(JsValue::UNDEFINED);
         elements.push(val);
     }
