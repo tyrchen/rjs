@@ -1842,20 +1842,33 @@ impl<'src> Parser<'src> {
         self.emit_u16(iter_slot);
         self.emit_op(Op::Pop);
 
+        // Store iterator results in a temp slot so nothing is left on the
+        // stack during the loop body. This ensures break/continue can jump
+        // to the break label without stack depth mismatch.
+        let result_slot = self.declare_anonymous_local();
+
         let loop_start = self.bytecode.len();
         // result = iter.next()
         self.emit_op(Op::GetLocal);
         self.emit_u16(iter_slot);
         self.emit_op(Op::IteratorNext);
-        // Dup so we can read .done
-        self.emit_op(Op::Dup);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(result_slot);
+        self.emit_op(Op::Pop);
+
+        // Check result.done
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(result_slot);
         let done_const = self.add_string_constant("done");
         self.emit_op(Op::GetProp);
         self.emit_u32(done_const);
         let break_label = self.emit_label();
         self.emit_op(Op::JumpIfTrue);
         self.emit_jump_placeholder(break_label);
-        // Read .value into loop variable
+
+        // Read result.value into loop variable
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(result_slot);
         let value_const = self.add_string_constant("value");
         self.emit_op(Op::GetProp);
         self.emit_u32(value_const);
@@ -1883,10 +1896,7 @@ impl<'src> Parser<'src> {
         self.emit_i32(offset);
 
         self.patch_label(break_label);
-        // The result-from-failed-test is still on the stack at the break point;
-        // pop it (since we duped before reading .done, the duplicate was
-        // consumed by JumpIfTrue, leaving the original).
-        self.emit_op(Op::Pop);
+        // Stack is clean here — no extra values to pop.
         Ok(())
     }
 
@@ -1906,17 +1916,32 @@ impl<'src> Parser<'src> {
         self.emit_u16(iter_slot);
         self.emit_op(Op::Pop);
 
+        // Store iterator results in a temp slot so nothing is left on the
+        // stack during the loop body. This ensures break/continue can jump
+        // to the break label without stack depth mismatch.
+        let result_slot = self.declare_anonymous_local();
+
         let loop_start = self.bytecode.len();
         self.emit_op(Op::GetLocal);
         self.emit_u16(iter_slot);
         self.emit_op(Op::IteratorNext);
-        self.emit_op(Op::Dup);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(result_slot);
+        self.emit_op(Op::Pop);
+
+        // Check result.done
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(result_slot);
         let done_const = self.add_string_constant("done");
         self.emit_op(Op::GetProp);
         self.emit_u32(done_const);
         let break_label = self.emit_label();
         self.emit_op(Op::JumpIfTrue);
         self.emit_jump_placeholder(break_label);
+
+        // Read result.value into loop variable
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(result_slot);
         let value_const = self.add_string_constant("value");
         self.emit_op(Op::GetProp);
         self.emit_u32(value_const);
@@ -1950,7 +1975,7 @@ impl<'src> Parser<'src> {
         self.emit_i32(offset);
 
         self.patch_label(break_label);
-        self.emit_op(Op::Pop);
+        // Stack is clean here — no extra values to pop.
         Ok(())
     }
 
