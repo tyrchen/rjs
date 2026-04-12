@@ -640,6 +640,8 @@ fn dispatch_op(
         Some(Op::SuperSetComputed) => exec_super_set_computed(state)?,
         Some(Op::CallNewSpread) => exec_call_new_spread(state, ctx, runtime)?,
         Some(Op::Regexp) => exec_regexp(state, runtime)?,
+        Some(Op::WithGetVar) => exec_with_get_var(state, ctx, runtime)?,
+        Some(Op::WithPutVar) => exec_with_put_var(state, ctx, runtime)?,
         None => {
             return Err(JsError::Internal(format!(
                 "unknown opcode: {op_byte} at pc {}",
@@ -764,6 +766,8 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         150 => Some(Op::Regexp),
         151 => Some(Op::SetAbruptJump),
         152 => Some(Op::ForInKeys),
+        160 => Some(Op::WithGetVar),
+        161 => Some(Op::WithPutVar),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -1355,6 +1359,72 @@ fn exec_set_global(
     let globals = unsafe { &mut *state.globals };
     globals.insert(name.clone(), val);
     // Also sync to the global `this` object so `this.x` reflects global changes.
+    if state.this_val.is_object()
+        && let Some(ptr) = state.this_val.as_ptr()
+    {
+        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        obj.set_property_by_name(name, val);
+    }
+    Ok(())
+}
+
+/// `WithGetVar` — look up a variable by name, checking the with-scope chain
+/// first, then falling through to the normal global resolution path.
+fn exec_with_get_var(
+    state: &mut VmState<'_>,
+    _ctx: &mut JsContext,
+    _runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let atom_idx = read_u32(state)?;
+    let name = get_constant_string_name(state, atom_idx);
+
+    // Check with-scope chain first (innermost first)
+    if let Some(val) = lookup_with_stack(&state.with_stack, &name) {
+        state.stack.push(val);
+        return Ok(());
+    }
+
+    // Fall through to normal global resolution
+    let globals = unsafe { &*state.globals };
+    let val = if let Some(v) = globals.get(&name) {
+        *v
+    } else if name == "globalThis" {
+        state.this_val
+    } else if let Some(builtin) = resolve_builtin_global(&name) {
+        builtin
+    } else if is_known_global(&name) {
+        JsValue::UNDEFINED
+    } else if let Some(v) = lookup_global_this(state.this_val, &name) {
+        v
+    } else if state.pc < state.bytecode.len() && state.bytecode[state.pc] == Op::TypeOf as u8 {
+        JsValue::UNDEFINED
+    } else {
+        return Err(JsError::Reference(format!("{name} is not defined")));
+    };
+    state.stack.push(val);
+    Ok(())
+}
+
+/// `WithPutVar` — set a variable by name, checking the with-scope chain
+/// first, then falling through to the normal global assignment path.
+fn exec_with_put_var(
+    state: &mut VmState<'_>,
+    _ctx: &mut JsContext,
+    _runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let atom_idx = read_u32(state)?;
+    let val = stack_peek(&state.stack)?;
+    let name = get_constant_string_name(state, atom_idx);
+
+    // Check with-scope chain first
+    if set_with_stack_property(&state.with_stack, &name, val) {
+        return Ok(());
+    }
+
+    // Fall through to normal global assignment
+    let val = reify_func_value(val, state);
+    let globals = unsafe { &mut *state.globals };
+    globals.insert(name.clone(), val);
     if state.this_val.is_object()
         && let Some(ptr) = state.this_val.as_ptr()
     {

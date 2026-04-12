@@ -433,6 +433,13 @@ pub enum Op {
     /// string-keyed properties, deduplicating by name.
     ForInKeys = 152,
 
+    /// Get a variable through the with-scope chain (falls through to
+    /// globals). 5 bytes: `[op] [u32 atom]`.
+    WithGetVar = 160,
+    /// Put a variable through the with-scope chain (falls through to
+    /// globals). 5 bytes: `[op] [u32 atom]`.
+    WithPutVar = 161,
+
     /// Halt execution (end of script).
     Halt = 255,
 }
@@ -581,8 +588,8 @@ fn adjust_bytecode(bc: &[u8], const_offset: usize, func_offset: usize) -> Vec<u8
             // Opcodes with u32 constant pool index: LoadConst, GetGlobal, SetGlobal,
             // GetProp, SetProp, SuperGet (124), SuperSet (125),
             // PrivateGet (126), PrivateSet (127), PrivateIn (128),
-            // DefinePrivateField (129)
-            1 | 9 | 10 | 11 | 12 | 124 | 125 | 126 | 127 | 128 | 129 => {
+            // DefinePrivateField (129), WithGetVar (160), WithPutVar (161)
+            1 | 9 | 10 | 11 | 12 | 124 | 125 | 126 | 127 | 128 | 129 | 160 | 161 => {
                 if pc + 4 <= out.len() {
                     let idx = u32::from_le_bytes([out[pc], out[pc + 1], out[pc + 2], out[pc + 3]]);
                     #[allow(clippy::cast_possible_truncation)]
@@ -701,6 +708,10 @@ pub struct Parser<'src> {
     /// and the flag indicates whether the catch handler is still active (true
     /// in the try body, false in the catch body).
     finally_scope_stack: Vec<(u32, bool)>,
+    /// Nesting depth of `with` statements. When > 0, non-local variable
+    /// accesses must use `WithGetVar`/`WithPutVar` opcodes that consult the
+    /// runtime with-scope chain before falling through to globals.
+    with_depth: u32,
 }
 
 impl<'src> Parser<'src> {
@@ -744,6 +755,7 @@ impl<'src> Parser<'src> {
             switch_lexical_names: None,
             block_lexical_scopes: Vec::new(),
             finally_scope_stack: Vec::new(),
+            with_depth: 0,
         })
     }
 
@@ -1139,9 +1151,7 @@ impl<'src> Parser<'src> {
             if self.eat(&Token::Eq)? {
                 self.parse_assignment_expr()?;
                 if use_global {
-                    let atom = self.add_string_constant(&name);
-                    self.emit_op(Op::SetGlobal);
-                    self.emit_u32(atom);
+                    self.emit_set_global(&name);
                 } else {
                     self.emit_op(Op::SetLocal);
                     self.emit_u16(local_idx);
@@ -1152,6 +1162,9 @@ impl<'src> Parser<'src> {
             } else {
                 self.emit_op(Op::LoadUndefined);
                 if use_global {
+                    // No initializer: just declare the binding in the function
+                    // scope. Do NOT use WithPutVar — the `var` hoisting itself
+                    // should not set the with object.
                     let atom = self.add_string_constant(&name);
                     self.emit_op(Op::SetGlobal);
                     self.emit_u32(atom);
@@ -1184,6 +1197,17 @@ impl<'src> Parser<'src> {
                 return Err(self.error(&format!(
                     "'{name}' is not allowed as an identifier in strict mode"
                 )));
+            }
+            // Escaped `yield` with escapes is restricted in generator contexts.
+            if self.in_generator && name == "yield" {
+                return Err(self
+                    .error("'yield' is not allowed as an identifier inside generator functions"));
+            }
+            // Escaped `await` with escapes is restricted in async contexts.
+            if self.in_async && name == "await" {
+                return Err(
+                    self.error("'await' is not allowed as an identifier inside async functions")
+                );
             }
             // In non-strict mode, strict-mode reserved words are valid identifiers.
             let name = name.clone();
@@ -2500,7 +2524,9 @@ impl<'src> Parser<'src> {
         self.parse_expression()?;
         self.expect(&Token::RParen)?;
         self.emit_op(Op::EnterWith);
+        self.with_depth += 1;
         self.parse_non_lexical_statement()?;
+        self.with_depth -= 1;
         self.emit_op(Op::LeaveWith);
         Ok(())
     }
@@ -2908,12 +2934,10 @@ impl<'src> Parser<'src> {
             if self.function_depth == 0 {
                 // Top-level function declaration: install on the globals
                 // so that nested functions and methods can find it.
-                let atom = self.add_string_constant(&name);
                 self.emit_op(Op::MakeClosure);
                 #[allow(clippy::cast_possible_truncation)]
                 self.emit_u32(func_idx as u32);
-                self.emit_op(Op::SetGlobal);
-                self.emit_u32(atom);
+                self.emit_set_global(&name);
                 self.emit_op(Op::Pop);
             } else {
                 let local_idx = self.declare_local(&name);
@@ -2981,6 +3005,7 @@ impl<'src> Parser<'src> {
         let outer_functions = std::mem::take(&mut self.functions);
         let outer_loop_stack = std::mem::take(&mut self.loop_stack);
         let outer_function_depth = self.function_depth;
+        let outer_with_depth = self.with_depth;
 
         self.bytecode = Vec::with_capacity(64);
         self.constants = Vec::new();
@@ -2991,6 +3016,7 @@ impl<'src> Parser<'src> {
         self.functions = Vec::new();
         self.loop_stack = Vec::new();
         self.function_depth += 1;
+        self.with_depth = 0;
 
         let is_async = self.in_async;
 
@@ -3047,6 +3073,7 @@ impl<'src> Parser<'src> {
         self.label_offsets = outer_label_offsets;
         self.loop_stack = outer_loop_stack;
         self.function_depth = outer_function_depth;
+        self.with_depth = outer_with_depth;
 
         let func_idx = outer_functions.len();
         self.functions = outer_functions;
@@ -3100,6 +3127,7 @@ impl<'src> Parser<'src> {
         let outer_function_depth = self.function_depth;
         let outer_in_generator = self.in_generator;
         let outer_in_async = self.in_async;
+        let outer_with_depth = self.with_depth;
         self.in_generator = is_generator;
         self.in_async = is_async;
 
@@ -3112,6 +3140,7 @@ impl<'src> Parser<'src> {
         self.functions = Vec::new();
         self.loop_stack = Vec::new();
         self.function_depth += 1;
+        self.with_depth = 0;
 
         let params = self.parse_parameter_list()?;
         self.expect(&Token::RParen)?;
@@ -3307,6 +3336,7 @@ impl<'src> Parser<'src> {
         self.functions = outer_functions;
         self.loop_stack = outer_loop_stack;
         self.function_depth = outer_function_depth;
+        self.with_depth = outer_with_depth;
         self.in_generator = outer_in_generator;
         self.in_async = outer_in_async;
         self.strict_mode = outer_strict;
@@ -4229,6 +4259,7 @@ impl<'src> Parser<'src> {
         let outer_functions = std::mem::take(&mut self.functions);
         let outer_loop_stack = std::mem::take(&mut self.loop_stack);
         let outer_function_depth = self.function_depth;
+        let outer_with_depth = self.with_depth;
 
         self.bytecode = Vec::with_capacity(64);
         self.constants = Vec::new();
@@ -4239,6 +4270,7 @@ impl<'src> Parser<'src> {
         self.functions = Vec::new();
         self.loop_stack = Vec::new();
         self.function_depth += 1;
+        self.with_depth = 0;
 
         self.expect(&Token::LBrace)?;
         while self.current != Token::RBrace && self.current != Token::Eof {
@@ -4279,6 +4311,7 @@ impl<'src> Parser<'src> {
         self.functions = outer_functions;
         self.loop_stack = outer_loop_stack;
         self.function_depth = outer_function_depth;
+        self.with_depth = outer_with_depth;
 
         Ok(func)
     }
@@ -4826,16 +4859,14 @@ impl<'src> Parser<'src> {
                         self.emit_logical_assign_jump(&op, end_label);
                         self.emit_op(Op::Pop);
                         self.parse_assignment_expr()?;
-                        self.emit_op(Op::SetGlobal);
-                        self.emit_u32(const_idx);
+                        self.emit_set_global_idx(const_idx);
                         self.patch_label(end_label);
                         return Ok(());
                     } else {
                         self.parse_assignment_expr()?;
                         self.emit_compound_op(&op);
                     }
-                    self.emit_op(Op::SetGlobal);
-                    self.emit_u32(const_idx);
+                    self.emit_set_global_idx(const_idx);
                 }
                 LhsTarget::Property { obj_end, atom_idx } => {
                     // Truncate the trailing GetProp, leaving the object on the stack.
@@ -4964,7 +4995,7 @@ impl<'src> Parser<'src> {
         if bc.len() == 3 && bc[0] == Op::GetLocal as u8 {
             let idx = u16::from_le_bytes([bc[1], bc[2]]);
             LhsTarget::Local(idx)
-        } else if bc.len() == 5 && bc[0] == Op::GetGlobal as u8 {
+        } else if bc.len() == 5 && (bc[0] == Op::GetGlobal as u8 || bc[0] == Op::WithGetVar as u8) {
             let idx = u32::from_le_bytes([bc[1], bc[2], bc[3], bc[4]]);
             LhsTarget::Global(idx)
         } else if bc.len() >= 5 && bc[bc.len() - 5] == Op::GetProp as u8 {
@@ -5018,8 +5049,7 @@ impl<'src> Parser<'src> {
                     self.emit_op(Op::Dec);
                 }
                 self.emit_op(Op::Dup);
-                self.emit_op(Op::SetGlobal);
-                self.emit_u32(atom_idx);
+                self.emit_set_global_idx(atom_idx);
                 self.emit_op(Op::Pop);
             }
             LhsTarget::Property { obj_end, atom_idx } => {
@@ -5085,8 +5115,7 @@ impl<'src> Parser<'src> {
                 } else {
                     self.emit_op(Op::Dec);
                 }
-                self.emit_op(Op::SetGlobal);
-                self.emit_u32(atom_idx);
+                self.emit_set_global_idx(atom_idx);
                 self.emit_op(Op::Pop);
             }
             LhsTarget::Property { obj_end, atom_idx } => {
@@ -5971,6 +6000,16 @@ impl<'src> Parser<'src> {
                         "'{name}' is not allowed as an identifier in strict mode"
                     )));
                 }
+                // Escaped `yield`/`await` restricted in generator/async contexts.
+                if self.in_generator && name == "yield" {
+                    return Err(self.error(
+                        "'yield' is not allowed as an identifier inside generator functions",
+                    ));
+                }
+                if self.in_async && name == "await" {
+                    return Err(self
+                        .error("'await' is not allowed as an identifier inside async functions"));
+                }
                 // In non-strict mode, treat as a normal identifier.
                 self.advance()?;
                 if self.check(&Token::Arrow) {
@@ -6274,6 +6313,7 @@ impl<'src> Parser<'src> {
         let outer_functions = std::mem::take(&mut self.functions);
         let outer_loop_stack = std::mem::take(&mut self.loop_stack);
         let outer_function_depth = self.function_depth;
+        let outer_with_depth_gs = self.with_depth;
 
         self.bytecode = Vec::with_capacity(64);
         self.constants = Vec::new();
@@ -6284,6 +6324,7 @@ impl<'src> Parser<'src> {
         self.functions = Vec::new();
         self.loop_stack = Vec::new();
         self.function_depth += 1;
+        self.with_depth = 0;
 
         // Declare parameters and collect destructuring ops
         let mut destructure_ops: Vec<(u16, BindingPattern)> = Vec::new();
@@ -6387,6 +6428,7 @@ impl<'src> Parser<'src> {
         self.label_offsets = outer_label_offsets;
         self.loop_stack = outer_loop_stack;
         self.function_depth = outer_function_depth;
+        self.with_depth = outer_with_depth_gs;
 
         let func_idx = outer_functions.len();
         self.functions = outer_functions;
@@ -7281,9 +7323,7 @@ impl<'src> Parser<'src> {
                     self.emit_u16(idx);
                     self.emit_op(Op::Pop);
                 } else {
-                    let atom = self.add_string_constant(name);
-                    self.emit_op(Op::SetGlobal);
-                    self.emit_u32(atom);
+                    self.emit_set_global(name);
                     self.emit_op(Op::Pop);
                 }
                 Ok(())
@@ -7945,9 +7985,30 @@ impl<'src> Parser<'src> {
             self.emit_u16(idx);
         } else {
             let atom_idx = self.add_string_constant(name);
-            self.emit_op(Op::GetGlobal);
+            if self.with_depth > 0 {
+                self.emit_op(Op::WithGetVar);
+            } else {
+                self.emit_op(Op::GetGlobal);
+            }
             self.emit_u32(atom_idx);
         }
+    }
+
+    /// Emit a global variable store, using `WithPutVar` when inside a `with`
+    /// block so the runtime can check the with-scope chain first.
+    fn emit_set_global(&mut self, name: &str) {
+        let atom = self.add_string_constant(name);
+        self.emit_set_global_idx(atom);
+    }
+
+    /// Emit a global variable store using a pre-existing constant pool index.
+    fn emit_set_global_idx(&mut self, atom: u32) {
+        if self.with_depth > 0 {
+            self.emit_op(Op::WithPutVar);
+        } else {
+            self.emit_op(Op::SetGlobal);
+        }
+        self.emit_u32(atom);
     }
 
     // -- Bytecode emission helpers --
