@@ -8824,8 +8824,8 @@ fn call_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<
             }
         }
         id if id == BuiltinFn::Array as usize => {
-            // Array() as function creates an empty array
-            Ok(create_empty_array(runtime))
+            // Array() as function behaves identically to new Array()
+            Ok(construct_array(runtime, args))
         }
         id if id == BuiltinFn::Function as usize => new_function_constructor(runtime, args),
         id if id == BuiltinFn::RegExp as usize => construct_regexp(runtime, args),
