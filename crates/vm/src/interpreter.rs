@@ -7572,15 +7572,19 @@ fn dispatch_object_create(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<J
 
     // Second argument: Properties descriptor object. Each own property's
     // value is a property descriptor to define on the new object.
+    // Per spec, ToObject is applied; null/undefined throw, primitives
+    // produce wrappers with no relevant own enumerable properties.
     if let Some(props_val) = args.get(1).copied()
         && !props_val.is_undefined()
     {
-        if !props_val.is_object() {
-            return Err(JsError::Type(
-                "Object.create: Properties argument must be an object".into(),
-            ));
+        if props_val.is_null() {
+            return Err(JsError::Type("Cannot convert null to object".into()));
         }
-        define_properties_from(created, props_val, runtime)?;
+        if props_val.is_object() {
+            define_properties_from(created, props_val, runtime)?;
+        }
+        // Non-object primitives: ToObject creates a wrapper with no
+        // own enumerable descriptor properties, so nothing to define.
     }
     Ok(created)
 }
@@ -7894,10 +7898,19 @@ fn dispatch_object_define_properties(
             "Object.defineProperties called on non-object".into(),
         ));
     }
-    if !props_val.is_object() {
+    // Per spec, ToObject is called on Properties argument. For non-object
+    // primitives (boolean, number, string), ToObject creates a wrapper with
+    // no own enumerable string-keyed properties relevant as descriptors, so
+    // defineProperties is effectively a no-op. Null/undefined throw TypeError.
+    if props_val.is_null_or_undefined() {
         return Err(JsError::Type(
-            "Property descriptions must be an object".into(),
+            "Cannot convert undefined or null to object".into(),
         ));
+    }
+    if !props_val.is_object() {
+        // Primitive wrappers have no own enumerable descriptor properties,
+        // so there's nothing to define.
+        return Ok(obj_val);
     }
 
     let props_ptr = props_val
