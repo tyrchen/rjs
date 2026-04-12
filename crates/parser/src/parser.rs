@@ -672,6 +672,11 @@ pub struct Parser<'src> {
     /// duplicate declarations (ES2024 §14.12.1 Early Errors).
     /// `Some((lexical, var))` while parsing inside a switch body, `None` otherwise.
     switch_lexical_names: Option<(Vec<String>, Vec<String>)>,
+    /// Stack of lexically-declared and var-declared names for block statements.
+    /// Each entry corresponds to a `{ ... }` block scope and tracks
+    /// `(lexical_names, var_names)` to detect duplicate lexical declarations
+    /// and var-vs-lexical conflicts per ES2024 §14.2.1 Early Errors.
+    block_lexical_scopes: Vec<(Vec<String>, Vec<String>)>,
 }
 
 impl<'src> Parser<'src> {
@@ -713,6 +718,7 @@ impl<'src> Parser<'src> {
             private_name_scopes: Vec::new(),
             template_entries: Vec::new(),
             switch_lexical_names: None,
+            block_lexical_scopes: Vec::new(),
         })
     }
 
@@ -922,9 +928,11 @@ impl<'src> Parser<'src> {
 
     fn parse_block(&mut self) -> Result<(), ParseError> {
         self.expect(&Token::LBrace)?;
+        self.block_lexical_scopes.push((Vec::new(), Vec::new()));
         while self.current != Token::RBrace && self.current != Token::Eof {
             self.parse_statement()?;
         }
+        self.block_lexical_scopes.pop();
         self.expect(&Token::RBrace)?;
         Ok(())
     }
@@ -941,6 +949,30 @@ impl<'src> Parser<'src> {
         self.advance()?; // skip 'let' or 'const'
         self.parse_var_declarations_inner_kind(is_const, false)?;
         self.expect_semicolon()?;
+        Ok(())
+    }
+
+    /// Register a lexically-declared name in the innermost block scope.
+    /// Returns an error if the name duplicates a lexical or var name.
+    fn check_block_lexical_name(&mut self, name: &str) -> Result<(), ParseError> {
+        if let Some(scope) = self.block_lexical_scopes.last_mut() {
+            if scope.0.iter().any(|n| n == name) || scope.1.iter().any(|n| n == name) {
+                return Err(self.error(&format!("identifier '{name}' has already been declared")));
+            }
+            scope.0.push(name.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Register a var-declared name in the innermost block scope.
+    /// Returns an error if the name conflicts with a lexical name.
+    fn check_block_var_name(&mut self, name: &str) -> Result<(), ParseError> {
+        if let Some(scope) = self.block_lexical_scopes.last_mut() {
+            if scope.0.iter().any(|n| n == name) {
+                return Err(self.error(&format!("identifier '{name}' has already been declared")));
+            }
+            scope.1.push(name.to_owned());
+        }
         Ok(())
     }
 
@@ -1027,10 +1059,12 @@ impl<'src> Parser<'src> {
 
             let name = self.expect_identifier()?;
             self.check_strict_binding_name(&name)?;
-            // Reject duplicate lexical names / var-lexical conflicts in switch blocks.
+            // Reject duplicate lexical names in block and switch scopes.
             if is_var {
+                self.check_block_var_name(&name)?;
                 self.check_switch_var_name(&name)?;
             } else {
+                self.check_block_lexical_name(&name)?;
                 self.check_switch_lexical_name(&name)?;
             }
             // At script level (function_depth == 0), all declarations
@@ -2733,9 +2767,10 @@ impl<'src> Parser<'src> {
 
         let func = self.parse_function_body(&name, is_generator, is_async)?;
 
-        // Reject duplicate lexical names in switch blocks for function declarations.
-        // Function declarations are lexically scoped in switch blocks.
+        // Reject duplicate lexical names in block and switch scopes for
+        // function declarations (they are lexically scoped in blocks).
         if !name.is_empty() {
+            self.check_block_lexical_name(&name)?;
             self.check_switch_lexical_name(&name)?;
         }
 
@@ -3130,7 +3165,9 @@ impl<'src> Parser<'src> {
 
         self.parse_class_body_and_emit(&name)?;
 
-        // Reject duplicate lexical names in switch blocks (class declarations are lexical).
+        // Reject duplicate lexical names in block and switch scopes (class declarations are
+        // lexical).
+        self.check_block_lexical_name(&name)?;
         self.check_switch_lexical_name(&name)?;
 
         // Bind the class name (block-scoped like `let`)
