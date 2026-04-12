@@ -3000,6 +3000,25 @@ impl<'src> Parser<'src> {
         is_generator: bool,
         is_async: bool,
     ) -> Result<ParsedFunction, ParseError> {
+        self.parse_function_body_inner(name, is_generator, is_async, false)
+    }
+
+    fn parse_method_body(
+        &mut self,
+        name: &str,
+        is_generator: bool,
+        is_async: bool,
+    ) -> Result<ParsedFunction, ParseError> {
+        self.parse_function_body_inner(name, is_generator, is_async, true)
+    }
+
+    fn parse_function_body_inner(
+        &mut self,
+        name: &str,
+        is_generator: bool,
+        is_async: bool,
+        is_method: bool,
+    ) -> Result<ParsedFunction, ParseError> {
         self.expect(&Token::LParen)?;
 
         // Save outer parser state BEFORE parsing parameters so that
@@ -3071,9 +3090,22 @@ impl<'src> Parser<'src> {
         // Pre-scan function body for `var` declarations and hoist them.
         self.hoist_var_declarations();
 
-        // In strict mode, reject functions with duplicate parameters, or
-        // parameters named `eval`/`arguments`.
-        if self.strict_mode {
+        // Duplicate parameter names are forbidden in:
+        // - strict mode (always)
+        // - generators, async functions, arrow functions (UniqueFormalParameters)
+        // - functions with default or destructuring parameters
+        let has_defaults = params
+            .iter()
+            .any(|p| matches!(p, ParamSpec::IdentDefault(..)));
+        let has_destructuring = params.iter().any(|p| matches!(p, ParamSpec::Pattern(_)));
+        let require_unique = self.strict_mode
+            || is_generator
+            || is_async
+            || is_method
+            || has_defaults
+            || has_destructuring;
+
+        if require_unique {
             let mut names: Vec<&str> = Vec::new();
             for p in &params {
                 let n_opt = match p {
@@ -3081,22 +3113,22 @@ impl<'src> Parser<'src> {
                     ParamSpec::Pattern(_) => None,
                 };
                 if let Some(n) = n_opt {
-                    if n == "eval" || n == "arguments" {
+                    if self.strict_mode && (n == "eval" || n == "arguments") {
                         return Err(self.error(&format!(
                             "parameter name '{n}' is not allowed in strict mode"
                         )));
                     }
                     if names.contains(&n.as_str()) {
-                        return Err(self.error(&format!(
-                            "duplicate parameter name '{n}' is not allowed in strict mode"
-                        )));
+                        return Err(
+                            self.error(&format!("duplicate parameter name '{n}' is not allowed"))
+                        );
                     }
                     names.push(n);
                 }
             }
             // Also reject function expressions/declarations named
             // `eval`/`arguments` in strict mode.
-            if name == "eval" || name == "arguments" {
+            if self.strict_mode && (name == "eval" || name == "arguments") {
                 return Err(self.error(&format!(
                     "function name '{name}' is not allowed in strict mode"
                 )));
@@ -3815,7 +3847,7 @@ impl<'src> Parser<'src> {
                 name.clone()
             };
 
-            let func = self.parse_function_body(&func_name, _is_generator, _is_async)?;
+            let func = self.parse_method_body(&func_name, _is_generator, _is_async)?;
             let func_idx = self.functions.len();
             self.functions.push(func);
 
@@ -6290,7 +6322,7 @@ impl<'src> Parser<'src> {
             let idx = self.add_string_constant(&name);
             self.emit_op(Op::LoadConst);
             self.emit_u32(idx);
-            let func = self.parse_function_body(&name, true, false)?;
+            let func = self.parse_method_body(&name, true, false)?;
             let func_idx = self.functions.len();
             self.functions.push(func);
             self.emit_op(Op::MakeClosure);
@@ -6306,7 +6338,7 @@ impl<'src> Parser<'src> {
             self.expect(&Token::RBracket)?;
             if self.check(&Token::LParen) {
                 // Computed method shorthand: [expr]() { ... }
-                let func = self.parse_function_body("<computed>", false, false)?;
+                let func = self.parse_method_body("<computed>", false, false)?;
                 let func_idx = self.functions.len();
                 self.functions.push(func);
                 self.emit_op(Op::MakeClosure);
@@ -6446,7 +6478,7 @@ impl<'src> Parser<'src> {
             // Recover the property name from the constant we just emitted
             accessor.to_string()
         };
-        let func = self.parse_function_body(&func_name, false, false)?;
+        let func = self.parse_method_body(&func_name, false, false)?;
         let func_idx = self.functions.len();
         self.functions.push(func);
         self.emit_op(Op::MakeClosure);
@@ -6467,7 +6499,7 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::LoadConst);
         self.emit_u32(idx);
 
-        let func = self.parse_function_body(name, false, false)?;
+        let func = self.parse_method_body(name, false, false)?;
         let func_idx = self.functions.len();
         self.functions.push(func);
         self.emit_op(Op::MakeClosure);
@@ -6488,7 +6520,7 @@ impl<'src> Parser<'src> {
 
         // Parse as a regular function body (async semantics are not fully
         // implemented yet, but the function structure is correct).
-        let func = self.parse_function_body(&name, false, true)?;
+        let func = self.parse_method_body(&name, false, true)?;
         let func_idx = self.functions.len();
         self.functions.push(func);
         self.emit_op(Op::MakeClosure);
