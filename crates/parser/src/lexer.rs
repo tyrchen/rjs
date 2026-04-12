@@ -293,6 +293,13 @@ impl<'src> Lexer<'src> {
                 // Legacy octal (0-7) or non-octal decimal (8-9): both are legacy
                 // extensions forbidden in strict mode.
                 b'0'..=b'9' => return self.scan_legacy_octal(start),
+                // `0_` followed by a digit is a legacy-octal-like literal with
+                // a numeric separator, which is forbidden.
+                b'_' if self.pos + 2 < self.source.len()
+                    && self.source[self.pos + 2].is_ascii_digit() =>
+                {
+                    return self.scan_legacy_octal(start);
+                }
                 _ => {}
             }
         }
