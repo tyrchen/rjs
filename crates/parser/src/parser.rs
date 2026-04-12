@@ -4926,8 +4926,11 @@ impl<'src> Parser<'src> {
     /// At this point, `parse_unary_expr()` has been called and the LHS bytecode
     /// (ending with GetLocal/GetGlobal/GetProp) is emitted. We extract the target
     /// BEFORE emitting Inc/Dec so the trailing opcode is still the getter.
-    fn emit_prefix_update(&mut self, bc_start: usize, increment: bool) {
+    fn emit_prefix_update(&mut self, bc_start: usize, increment: bool) -> Result<(), ParseError> {
         let target = self.extract_lhs_target(bc_start);
+        if matches!(target, LhsTarget::Unknown) {
+            return Err(self.error("invalid left-hand side expression in prefix operation"));
+        }
         match target {
             LhsTarget::Local(idx) => {
                 if increment {
@@ -4977,14 +4980,18 @@ impl<'src> Parser<'src> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Emit postfix increment/decrement with proper store-back.
     ///
     /// For postfix `x++`, the OLD value should remain on the stack, but the
     /// variable should be updated to the new value.
-    fn emit_postfix_update(&mut self, bc_start: usize, increment: bool) {
+    fn emit_postfix_update(&mut self, bc_start: usize, increment: bool) -> Result<(), ParseError> {
         let target = self.extract_lhs_target(bc_start);
+        if matches!(target, LhsTarget::Unknown) {
+            return Err(self.error("invalid left-hand side expression in postfix operation"));
+        }
         match target {
             LhsTarget::Local(idx) => {
                 // Stack has: old_value
@@ -5070,6 +5077,7 @@ impl<'src> Parser<'src> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Emit the short-circuit jump for logical assignment operators.
@@ -5358,14 +5366,14 @@ impl<'src> Parser<'src> {
                 self.advance()?;
                 let bc_start = self.bytecode.len();
                 self.parse_unary_expr()?;
-                self.emit_prefix_update(bc_start, true);
+                self.emit_prefix_update(bc_start, true)?;
                 Ok(())
             }
             Token::MinusMinus => {
                 self.advance()?;
                 let bc_start = self.bytecode.len();
                 self.parse_unary_expr()?;
-                self.emit_prefix_update(bc_start, false);
+                self.emit_prefix_update(bc_start, false)?;
                 Ok(())
             }
             _ => self.parse_postfix_expr(),
@@ -5598,9 +5606,9 @@ impl<'src> Parser<'src> {
 
         if !self.had_newline {
             if self.eat(&Token::PlusPlus)? {
-                self.emit_postfix_update(bc_start, true);
+                self.emit_postfix_update(bc_start, true)?;
             } else if self.eat(&Token::MinusMinus)? {
-                self.emit_postfix_update(bc_start, false);
+                self.emit_postfix_update(bc_start, false)?;
             }
         }
         Ok(())
