@@ -895,16 +895,27 @@ impl<'src> Parser<'src> {
     // -- Statement parsing --
 
     fn parse_statement(&mut self) -> Result<(), ParseError> {
-        self.parse_statement_impl(true)
+        self.parse_statement_impl(true, false)
     }
 
     /// Parse a statement that does not allow lexical declarations
-    /// (e.g., the body of `if`, `while`, `for`, `with`).
+    /// (e.g., the body of `if`, `with`).
     fn parse_non_lexical_statement(&mut self) -> Result<(), ParseError> {
-        self.parse_statement_impl(false)
+        self.parse_statement_impl(false, false)
     }
 
-    fn parse_statement_impl(&mut self, allow_lexical: bool) -> Result<(), ParseError> {
+    /// Parse a statement body for an iteration statement (`while`, `for`,
+    /// `do-while`, `for-in`, `for-of`). Function declarations are
+    /// forbidden per ES2024 §14.7.1 (even in sloppy mode).
+    fn parse_iteration_body(&mut self) -> Result<(), ParseError> {
+        self.parse_statement_impl(false, true)
+    }
+
+    fn parse_statement_impl(
+        &mut self,
+        allow_lexical: bool,
+        forbid_func_decl: bool,
+    ) -> Result<(), ParseError> {
         match &self.current {
             Token::LBrace => self.parse_block(),
             Token::Var => self.parse_var_statement(),
@@ -927,8 +938,15 @@ impl<'src> Parser<'src> {
             Token::Function => {
                 // Generator declarations (function*) are never allowed in
                 // single-statement context. Plain function declarations are
-                // only forbidden in strict mode.
+                // only forbidden in strict mode or in iteration statement bodies.
                 if !allow_lexical {
+                    // Iteration statement bodies forbid ALL function declarations.
+                    if forbid_func_decl {
+                        return Err(self.error(
+                            "function declarations are not allowed as the body of an iteration \
+                             statement",
+                        ));
+                    }
                     // Peek ahead: if the token after `function` is `*`, this is
                     // a generator — always forbidden in non-block statement position.
                     let saved = self.lexer.save_pos();
@@ -1492,7 +1510,7 @@ impl<'src> Parser<'src> {
             name: self.pending_label.take(),
         });
 
-        self.parse_non_lexical_statement()?;
+        self.parse_iteration_body()?;
 
         self.loop_stack.pop();
 
@@ -1523,7 +1541,7 @@ impl<'src> Parser<'src> {
             name: self.pending_label.take(),
         });
 
-        self.parse_non_lexical_statement()?;
+        self.parse_iteration_body()?;
 
         self.loop_stack.pop();
         self.patch_label(continue_label);
@@ -1628,7 +1646,7 @@ impl<'src> Parser<'src> {
         });
 
         // Body
-        self.parse_non_lexical_statement()?;
+        self.parse_iteration_body()?;
 
         self.loop_stack.pop();
 
@@ -1997,7 +2015,7 @@ impl<'src> Parser<'src> {
             name: self.pending_label.take(),
         });
 
-        self.parse_non_lexical_statement()?;
+        self.parse_iteration_body()?;
 
         self.loop_stack.pop();
         self.patch_label(continue_label);
@@ -2077,7 +2095,7 @@ impl<'src> Parser<'src> {
             name: self.pending_label.take(),
         });
 
-        self.parse_non_lexical_statement()?;
+        self.parse_iteration_body()?;
 
         self.loop_stack.pop();
         self.patch_label(continue_label);
@@ -2171,7 +2189,7 @@ impl<'src> Parser<'src> {
             name: self.pending_label.take(),
         });
 
-        self.parse_non_lexical_statement()?;
+        self.parse_iteration_body()?;
 
         self.loop_stack.pop();
         self.patch_label(continue_label);
@@ -2242,7 +2260,7 @@ impl<'src> Parser<'src> {
         });
 
         // Parse body.
-        self.parse_non_lexical_statement()?;
+        self.parse_iteration_body()?;
 
         self.loop_stack.pop();
         self.patch_label(continue_label);
