@@ -207,6 +207,7 @@ pub fn resume_generator(
         is_generator_frame: true,
         pending_throw: None,
         pending_abrupt_return: None,
+        pending_abrupt_jump: None,
         template_entries: saved.template_entries,
         func_identity: saved.func_identity,
     };
@@ -313,6 +314,7 @@ pub fn resume_generator_abrupt(
         is_generator_frame: true,
         pending_throw,
         pending_abrupt_return,
+        pending_abrupt_jump: None,
         template_entries: saved.template_entries,
         func_identity: saved.func_identity,
     };

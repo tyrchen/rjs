@@ -421,6 +421,12 @@ pub enum Op {
     /// No operands. Pops two strings, pushes a RegExp object.
     Regexp = 150,
 
+    /// Set a pending abrupt-jump target. When `break`/`continue` must first
+    /// pass through a `finally` block, this opcode stores the absolute target
+    /// PC so `LeaveFinally` can jump there after the finally body runs.
+    /// Operand: `[u32 absolute_pc]`.
+    SetAbruptJump = 151,
+
     /// Halt execution (end of script).
     Halt = 255,
 }
@@ -682,6 +688,13 @@ pub struct Parser<'src> {
     /// `(lexical_names, var_names)` to detect duplicate lexical declarations
     /// and var-vs-lexical conflicts per ES2024 §14.2.1 Early Errors.
     block_lexical_scopes: Vec<(Vec<String>, Vec<String>)>,
+    /// Stack of try/finally scopes. When `break`/`continue` crosses a
+    /// try/finally boundary, the emitter must jump through the finally block
+    /// instead of directly to the target. Each entry is `(finally_label,
+    /// needs_pop_catch)`: the label points to the `EnterFinally` instruction,
+    /// and the flag indicates whether the catch handler is still active (true
+    /// in the try body, false in the catch body).
+    finally_scope_stack: Vec<(u32, bool)>,
 }
 
 impl<'src> Parser<'src> {
@@ -724,6 +737,7 @@ impl<'src> Parser<'src> {
             template_entries: Vec::new(),
             switch_lexical_names: None,
             block_lexical_scopes: Vec::new(),
+            finally_scope_stack: Vec::new(),
         })
     }
 
@@ -1315,8 +1329,21 @@ impl<'src> Parser<'src> {
         };
 
         if let Some(ctx) = ctx {
-            self.emit_op(Op::Jump);
-            self.emit_jump_placeholder(ctx.break_label);
+            if let Some(&(finally_label, needs_pop_catch)) = self.finally_scope_stack.last() {
+                // Break crosses a try/finally boundary: store the actual
+                // target in pending_abrupt_jump, optionally pop the catch
+                // handler, then jump to the finally block entry.
+                self.emit_op(Op::SetAbruptJump);
+                self.emit_jump_placeholder(ctx.break_label);
+                if needs_pop_catch {
+                    self.emit_op(Op::PopCatch);
+                }
+                self.emit_op(Op::Jump);
+                self.emit_jump_placeholder(finally_label);
+            } else {
+                self.emit_op(Op::Jump);
+                self.emit_jump_placeholder(ctx.break_label);
+            }
         } else if label_name.is_some() {
             return Err(self.error("undefined break target"));
         } else if self.loop_stack.is_empty() {
@@ -1362,7 +1389,23 @@ impl<'src> Parser<'src> {
         };
 
         if let Some(ctx) = ctx {
-            if let Some(label) = ctx.continue_label {
+            if let Some(&(finally_label, needs_pop_catch)) = self.finally_scope_stack.last() {
+                // Continue crosses a try/finally boundary: store the actual
+                // target in pending_abrupt_jump, optionally pop the catch
+                // handler, then jump to the finally block entry.
+                self.emit_op(Op::SetAbruptJump);
+                if let Some(label) = ctx.continue_label {
+                    self.emit_jump_placeholder(label);
+                } else if let Some(target) = ctx.continue_target {
+                    let offset = target as i32 - self.bytecode.len() as i32 - 4;
+                    self.emit_i32(offset);
+                }
+                if needs_pop_catch {
+                    self.emit_op(Op::PopCatch);
+                }
+                self.emit_op(Op::Jump);
+                self.emit_jump_placeholder(finally_label);
+            } else if let Some(label) = ctx.continue_label {
                 // Forward jump (for `for` loops where update is after body)
                 self.emit_op(Op::Jump);
                 self.emit_jump_placeholder(label);
@@ -1419,26 +1462,21 @@ impl<'src> Parser<'src> {
         self.advance()?; // skip 'do'
         let loop_start = self.bytecode.len();
         let break_label = self.emit_label();
+        let continue_label = self.emit_label();
 
-        // For do-while, continue goes to the condition check, but we don't know
-        // where that is yet. We'll use the condition start position.
-        // Push loop context - continue_target will be fixed after body
+        // For do-while, continue goes to the condition check (after the body).
+        // Use a forward-jump label since the condition hasn't been emitted yet.
         self.loop_stack.push(LoopContext {
             break_label,
-            continue_target: Some(loop_start),
-            continue_label: None,
+            continue_target: None,
+            continue_label: Some(continue_label),
             name: self.pending_label.take(),
         });
 
         self.parse_non_lexical_statement()?;
 
-        // Update continue target to point to the condition check
-        let condition_start = self.bytecode.len();
-        if let Some(ctx) = self.loop_stack.last_mut() {
-            ctx.continue_target = Some(condition_start);
-        }
-
         self.loop_stack.pop();
+        self.patch_label(continue_label);
 
         self.expect(&Token::While)?;
         self.expect(&Token::LParen)?;
@@ -2253,11 +2291,18 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::PushCatch);
         self.emit_jump_placeholder(catch_label);
 
+        // Pre-create the finally label so break/continue inside the try
+        // body can reference it (they need to jump through the finally
+        // block before completing the abrupt transfer).
+        let finally_label = self.emit_label();
+        self.finally_scope_stack.push((finally_label, true));
+
         // Try block
         self.parse_block()?;
         self.emit_op(Op::PopCatch);
 
-        let finally_label = self.emit_label();
+        self.finally_scope_stack.pop();
+
         self.emit_op(Op::Jump);
         self.emit_jump_placeholder(finally_label);
 

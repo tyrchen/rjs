@@ -276,6 +276,7 @@ impl Interpreter {
             is_generator_frame: false,
             pending_throw: None,
             pending_abrupt_return: None,
+            pending_abrupt_jump: None,
             template_entries: &func.template_entries,
             func_identity: std::ptr::from_ref(func) as usize,
         };
@@ -561,15 +562,25 @@ fn dispatch_op(
         Some(Op::LeaveFinally) => {
             // If the finally block was entered due to a pending throw,
             // rethrow now. If due to a pending abrupt-return, return.
-            // Normal fall-through (completion of the try body without
-            // exception and with no pending generator-return) is a no-op.
+            // If due to a pending abrupt-jump (break/continue through
+            // finally), jump to the stored target.
+            // Normal fall-through is a no-op.
             if let Some(v) = state.pending_abrupt_return.take() {
                 return Ok(DispatchResult::Return(v));
+            }
+            if let Some(target) = state.pending_abrupt_jump.take() {
+                state.pc = target;
             }
             if let Some(thrown) = state.pending_throw.take() {
                 ctx.throw_exception(thrown);
                 return Err(JsError::Exception);
             }
+        }
+        Some(Op::SetAbruptJump) => {
+            // Read relative offset and compute absolute target PC.
+            let rel = read_i32(state)?;
+            let abs_target = (state.pc as i32 + rel) as usize;
+            state.pending_abrupt_jump = Some(abs_target);
         }
         Some(Op::MakeClosure) => exec_make_closure(state)?,
         Some(Op::ImportMeta) => {
@@ -750,6 +761,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         142 => Some(Op::CallMethod),
         143 => Some(Op::CallMethodSpread),
         150 => Some(Op::Regexp),
+        151 => Some(Op::SetAbruptJump),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -2201,6 +2213,7 @@ fn call_user_function_with_this(
         is_generator_frame: false,
         pending_throw: None,
         pending_abrupt_return: None,
+        pending_abrupt_jump: None,
         template_entries: &child_func.template_entries,
         func_identity: std::ptr::from_ref(child_func) as usize,
     };
@@ -3472,6 +3485,7 @@ fn call_parsed_function(
         is_generator_frame: false,
         pending_throw: None,
         pending_abrupt_return: None,
+        pending_abrupt_jump: None,
         template_entries: &func.template_entries,
         func_identity: std::ptr::from_ref(func) as usize,
     };
@@ -3566,6 +3580,7 @@ fn call_user_function(
         is_generator_frame: false,
         pending_throw: None,
         pending_abrupt_return: None,
+        pending_abrupt_jump: None,
         template_entries: &child_func.template_entries,
         func_identity: std::ptr::from_ref(child_func) as usize,
     };
@@ -8959,6 +8974,7 @@ fn call_eval(
         is_generator_frame: false,
         pending_throw: None,
         pending_abrupt_return: None,
+        pending_abrupt_jump: None,
         template_entries: &func.template_entries,
         func_identity: std::ptr::from_ref(&func) as usize,
     };
@@ -11232,6 +11248,7 @@ fn exec_call_new(
             is_generator_frame: false,
             pending_throw: None,
             pending_abrupt_return: None,
+            pending_abrupt_jump: None,
             template_entries: &child_func.template_entries,
             func_identity: std::ptr::from_ref(child_func) as usize,
         };
@@ -11405,6 +11422,7 @@ fn exec_call_new_spread(
             is_generator_frame: false,
             pending_throw: None,
             pending_abrupt_return: None,
+            pending_abrupt_jump: None,
             template_entries: &child_func.template_entries,
             func_identity: std::ptr::from_ref(child_func) as usize,
         };
@@ -14517,6 +14535,7 @@ fn call_parsed_function_with_this(
         is_generator_frame: false,
         pending_throw: None,
         pending_abrupt_return: None,
+        pending_abrupt_jump: None,
         template_entries: &func.template_entries,
         func_identity: std::ptr::from_ref(func) as usize,
     };
@@ -14828,6 +14847,7 @@ fn exec_class_field_init(
             is_generator_frame: false,
             pending_throw: None,
             pending_abrupt_return: None,
+            pending_abrupt_jump: None,
             template_entries: &init_func.template_entries,
             func_identity: std::ptr::from_ref(init_func) as usize,
         };

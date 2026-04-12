@@ -124,6 +124,10 @@ pub struct CallFrame<'a> {
     /// value immediately; otherwise it unwinds through finally handlers and
     /// the final `LeaveFinally` returns this value.
     pub pending_abrupt_return: Option<JsValue>,
+    /// Pending abrupt jump target. Set when `break`/`continue` must first
+    /// execute a `finally` block before completing the jump. After
+    /// `LeaveFinally`, the VM resumes by jumping to this PC.
+    pub pending_abrupt_jump: Option<usize>,
     /// Template entries for tagged template literal support.
     pub template_entries: &'a [TemplateEntry],
     /// Identity key for the current function definition, used as part of
