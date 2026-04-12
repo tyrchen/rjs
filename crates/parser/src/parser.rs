@@ -5444,8 +5444,20 @@ impl<'src> Parser<'src> {
                             "deleting a variable identifier is not allowed in strict mode",
                         ));
                     }
+                    LhsTarget::Global(_) => {
+                        // delete globalVar → in sloppy mode, delete from globals
+                        // and return true (even if unresolvable).
+                        // Truncate the GetGlobal that would throw for unresolvable.
+                        self.bytecode.truncate(bc_start);
+                        self.emit_op(Op::LoadTrue);
+                    }
+                    LhsTarget::Local(_) => {
+                        // delete localVar → always false (local bindings are not deletable)
+                        self.bytecode.truncate(bc_start);
+                        self.emit_op(Op::LoadFalse);
+                    }
                     _ => {
-                        // delete <other> → evaluate and discard, push true
+                        // delete <other expr> → evaluate and discard, push true
                         self.emit_op(Op::Pop);
                         self.emit_op(Op::LoadTrue);
                     }
