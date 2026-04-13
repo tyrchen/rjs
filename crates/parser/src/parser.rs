@@ -510,6 +510,9 @@ pub struct ParsedFunction {
     /// Whether this function was defined inside a `with` block and needs
     /// to inherit the caller's with-scope chain at call time.
     pub needs_with_scope: bool,
+    /// Whether this function is an arrow function (inherits `this` from
+    /// the enclosing lexical scope rather than having its own `this`).
+    pub is_arrow: bool,
     /// Local variable names indexed by slot, for closure variable capture.
     /// Inner functions access outer locals via `GetGlobal(name)`, so we
     /// need to export the caller's locals to the globals map at call time.
@@ -843,6 +846,7 @@ impl<'src> Parser<'src> {
             is_derived_ctor: false,
             has_super_access: false,
             needs_with_scope: false,
+            is_arrow: false,
             template_entries: std::mem::take(&mut self.template_entries),
             local_names: self.locals.iter().map(|l| l.name.clone()).collect(),
         })
@@ -3153,6 +3157,7 @@ impl<'src> Parser<'src> {
             is_derived_ctor: false,
             has_super_access: false,
             needs_with_scope: parent_had_with,
+            is_arrow: false,
             template_entries: std::mem::take(&mut self.template_entries),
             local_names,
         };
@@ -3419,6 +3424,7 @@ impl<'src> Parser<'src> {
             is_derived_ctor: false,
             has_super_access: false,
             needs_with_scope: parent_had_with_fn,
+            is_arrow: false,
             template_entries: std::mem::take(&mut self.template_entries),
             local_names: local_names_fn,
         };
@@ -4326,6 +4332,7 @@ impl<'src> Parser<'src> {
             is_derived_ctor: is_derived,
             has_super_access: false,
             needs_with_scope: false,
+            is_arrow: false,
             template_entries: std::mem::take(&mut self.template_entries),
             local_names: local_names_cls,
         };
@@ -4402,6 +4409,7 @@ impl<'src> Parser<'src> {
             is_derived_ctor: false,
             has_super_access: false,
             needs_with_scope: false,
+            is_arrow: false,
             template_entries: std::mem::take(&mut self.template_entries),
             local_names: local_names_init,
         };
@@ -4549,6 +4557,7 @@ impl<'src> Parser<'src> {
             is_derived_ctor: false,
             has_super_access: false,
             needs_with_scope: false,
+            is_arrow: false,
             template_entries: std::mem::take(&mut self.template_entries),
             local_names: local_names_fi,
         };
@@ -4693,6 +4702,7 @@ impl<'src> Parser<'src> {
             is_derived_ctor: false,
             has_super_access: false,
             needs_with_scope: false,
+            is_arrow: false,
             template_entries: std::mem::take(&mut self.template_entries),
             local_names: local_names_si,
         };
@@ -6554,6 +6564,7 @@ impl<'src> Parser<'src> {
             is_derived_ctor: false,
             has_super_access: false,
             needs_with_scope: parent_had_with_gs,
+            is_arrow: true,
             template_entries: std::mem::take(&mut self.template_entries),
             local_names: local_names_arrow,
         };

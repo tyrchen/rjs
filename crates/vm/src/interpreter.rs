@@ -3912,6 +3912,12 @@ fn call_parsed_function(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    // Arrow functions inherit `this` from the enclosing lexical scope.
+    let this_val = if func.is_arrow {
+        state.this_val
+    } else {
+        this_val
+    };
     let mut child_locals = vec![JsValue::UNDEFINED; func.var_count as usize];
     for (i, arg) in args.iter().enumerate() {
         if i < child_locals.len() {
