@@ -2383,6 +2383,9 @@ impl<'src> Parser<'src> {
         if has_catch {
             self.patch_label(catch_label);
 
+            // Save locals state so the catch binding is block-scoped.
+            let saved_locals_len = self.locals.len();
+
             // Optional catch binding: catch(e), catch({message}), catch([a, b])
             if self.eat(&Token::LParen)? {
                 if self.check(&Token::LBracket) || self.check(&Token::LBrace) {
@@ -2410,6 +2413,11 @@ impl<'src> Parser<'src> {
             }
 
             self.parse_block()?;
+
+            // Restore locals to remove the catch binding from scope. The
+            // allocated slots remain valid (the VM locals array keeps its
+            // size) but the name will no longer resolve to them.
+            self.locals.truncate(saved_locals_len);
         } else {
             self.patch_label(catch_label);
         }
