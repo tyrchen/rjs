@@ -3038,6 +3038,24 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_arrow_function(&mut self, params: Vec<String>) -> Result<(), ParseError> {
+        // Arrow functions always have strict parameter semantics: no duplicates.
+        for i in 0..params.len() {
+            for j in (i + 1)..params.len() {
+                if params[i] == params[j] {
+                    return Err(self.error("duplicate parameter name in arrow function"));
+                }
+            }
+        }
+        // In strict mode, `arguments` and `eval` are not valid parameter names.
+        if self.strict_mode {
+            for p in &params {
+                if p == "arguments" || p == "eval" {
+                    return Err(self.error(&format!(
+                        "'{p}' is not a valid parameter name in strict mode"
+                    )));
+                }
+            }
+        }
         self.advance()?; // skip '=>'
 
         // Save outer parser state
@@ -6082,7 +6100,7 @@ impl<'src> Parser<'src> {
                 }
                 // In non-strict mode, treat as a normal identifier.
                 self.advance()?;
-                if self.check(&Token::Arrow) {
+                if !self.had_newline && self.check(&Token::Arrow) {
                     return self.parse_arrow_function(vec![name]);
                 }
                 self.emit_load_name(&name);
@@ -6103,7 +6121,7 @@ impl<'src> Parser<'src> {
                 }
                 self.advance()?;
                 // Single-param arrow function: x => expr
-                if self.check(&Token::Arrow) {
+                if !self.had_newline && self.check(&Token::Arrow) {
                     return self.parse_arrow_function(vec![name]);
                 }
                 self.emit_load_name(&name);
@@ -6121,7 +6139,7 @@ impl<'src> Parser<'src> {
                 }
                 .to_owned();
                 self.advance()?;
-                if self.check(&Token::Arrow) {
+                if !self.had_newline && self.check(&Token::Arrow) {
                     return self.parse_arrow_function(vec![name]);
                 }
                 self.emit_load_name(&name);
@@ -6171,7 +6189,7 @@ impl<'src> Parser<'src> {
                 }
                 if let Token::Ident(_) = &self.current {
                     let name = self.expect_identifier()?;
-                    if self.check(&Token::Arrow) {
+                    if !self.had_newline && self.check(&Token::Arrow) {
                         let r = self.parse_arrow_function(vec![name]);
                         self.in_async = outer_in_async;
                         return r;
@@ -6273,7 +6291,7 @@ impl<'src> Parser<'src> {
         let is_arrow = if self.check(&Token::RParen) {
             // () => ...
             self.advance()?;
-            self.check(&Token::Arrow)
+            !self.had_newline && self.check(&Token::Arrow)
         } else {
             // Try parsing as (ident, ident, ...) => ...
             let mut looks_like_params = true;
@@ -6304,7 +6322,7 @@ impl<'src> Parser<'src> {
                     break;
                 }
             }
-            looks_like_params && self.check(&Token::Arrow)
+            looks_like_params && !self.had_newline && self.check(&Token::Arrow)
         };
 
         if is_arrow {
@@ -6344,8 +6362,12 @@ impl<'src> Parser<'src> {
                 _ => {}
             }
             if depth == 0 {
-                // We just consumed ')' — check if next is '=>'
-                if self.advance().is_ok() && self.current == Token::Arrow {
+                // We just consumed ')' — check if next is '=>' with no
+                // line terminator (spec: [no LineTerminator here] =>).
+                if self.advance().is_ok()
+                    && !self.had_newline
+                    && self.current == Token::Arrow
+                {
                     found_arrow = true;
                 }
                 break;
