@@ -1707,9 +1707,195 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
     obj.set_property_by_name(marker.to_owned(), JsValue::TRUE);
+    // Populate prototype with method values so that e.g.
+    // `Map.prototype.get` resolves to the correct built-in method.
+    populate_prototype_methods(&mut obj, builtin_id);
     let val = leak_object(runtime, obj);
     runtime.builtin_prototype_cache.insert(builtin_id, val);
     Some(val)
+}
+
+/// Populate a prototype proxy object with method values for the given
+/// builtin constructor. This allows tests like `Map.prototype.get` to
+/// resolve correctly.
+fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
+    use methods::MethodId;
+    let methods: &[(&str, MethodId)] = if builtin_id == BuiltinFn::Map as usize {
+        &[
+            ("get", MethodId::MapGet),
+            ("set", MethodId::MapSet),
+            ("has", MethodId::MapHas),
+            ("delete", MethodId::MapDelete),
+            ("clear", MethodId::MapClear),
+            ("keys", MethodId::MapKeys),
+            ("values", MethodId::MapValues),
+            ("entries", MethodId::MapEntries),
+            ("forEach", MethodId::MapForEach),
+        ]
+    } else if builtin_id == BuiltinFn::Set as usize {
+        &[
+            ("add", MethodId::SetAdd),
+            ("has", MethodId::SetHas),
+            ("delete", MethodId::SetDelete),
+            ("clear", MethodId::SetClear),
+            ("values", MethodId::SetValues),
+            ("entries", MethodId::SetEntries),
+            ("forEach", MethodId::SetForEach),
+        ]
+    } else if builtin_id == BuiltinFn::WeakMap as usize {
+        &[
+            ("get", MethodId::WeakMapGet),
+            ("set", MethodId::WeakMapSet),
+            ("has", MethodId::WeakMapHas),
+            ("delete", MethodId::WeakMapDelete),
+        ]
+    } else if builtin_id == BuiltinFn::WeakSet as usize {
+        &[
+            ("add", MethodId::WeakSetAdd),
+            ("has", MethodId::WeakSetHas),
+            ("delete", MethodId::WeakSetDelete),
+        ]
+    } else if builtin_id == BuiltinFn::Promise as usize {
+        &[
+            ("then", MethodId::PromiseThen),
+            ("catch", MethodId::PromiseCatch),
+            ("finally", MethodId::PromiseFinally),
+        ]
+    } else if builtin_id == BuiltinFn::Date as usize {
+        &[
+            ("getFullYear", MethodId::DateGetFullYear),
+            ("getMonth", MethodId::DateGetMonth),
+            ("getDate", MethodId::DateGetDate),
+            ("getDay", MethodId::DateGetDay),
+            ("getHours", MethodId::DateGetHours),
+            ("getMinutes", MethodId::DateGetMinutes),
+            ("getSeconds", MethodId::DateGetSeconds),
+            ("getMilliseconds", MethodId::DateGetMilliseconds),
+            ("getTime", MethodId::DateGetTime),
+            ("setFullYear", MethodId::DateSetFullYear),
+            ("setMonth", MethodId::DateSetMonth),
+            ("setDate", MethodId::DateSetDate),
+            ("setHours", MethodId::DateSetHours),
+            ("setMinutes", MethodId::DateSetMinutes),
+            ("setSeconds", MethodId::DateSetSeconds),
+            ("setMilliseconds", MethodId::DateSetMilliseconds),
+            ("setTime", MethodId::DateSetTime),
+            ("getTimezoneOffset", MethodId::DateGetTimezoneOffset),
+            ("valueOf", MethodId::DateValueOf),
+            ("toString", MethodId::DateToString),
+            ("toDateString", MethodId::DateToDateString),
+            ("toTimeString", MethodId::DateToTimeString),
+            ("toISOString", MethodId::DateToISOString),
+            ("toUTCString", MethodId::DateToUTCString),
+            ("toJSON", MethodId::DateToJSON),
+            ("toLocaleDateString", MethodId::DateToLocaleDateString),
+            ("toLocaleString", MethodId::DateToLocaleString),
+            ("toLocaleTimeString", MethodId::DateToLocaleTimeString),
+        ]
+    } else if builtin_id == BuiltinFn::RegExp as usize {
+        &[
+            ("test", MethodId::RegExpTest),
+            ("exec", MethodId::RegExpExec),
+            ("toString", MethodId::RegExpToString),
+        ]
+    } else if builtin_id == BuiltinFn::Array as usize {
+        &[
+            ("push", MethodId::ArrayPush),
+            ("pop", MethodId::ArrayPop),
+            ("join", MethodId::ArrayJoin),
+            ("indexOf", MethodId::ArrayIndexOf),
+            ("includes", MethodId::ArrayIncludes),
+            ("map", MethodId::ArrayMap),
+            ("filter", MethodId::ArrayFilter),
+            ("forEach", MethodId::ArrayForEach),
+            ("slice", MethodId::ArraySlice),
+            ("shift", MethodId::ArrayShift),
+            ("unshift", MethodId::ArrayUnshift),
+            ("splice", MethodId::ArraySplice),
+            ("sort", MethodId::ArraySort),
+            ("reverse", MethodId::ArrayReverse),
+            ("concat", MethodId::ArrayConcat),
+            ("every", MethodId::ArrayEvery),
+            ("some", MethodId::ArraySome),
+            ("reduce", MethodId::ArrayReduce),
+            ("reduceRight", MethodId::ArrayReduceRight),
+            ("fill", MethodId::ArrayFill),
+            ("copyWithin", MethodId::ArrayCopyWithin),
+            ("lastIndexOf", MethodId::ArrayLastIndexOf),
+            ("find", MethodId::ArrayFind),
+            ("findIndex", MethodId::ArrayFindIndex),
+            ("findLast", MethodId::ArrayFindLast),
+            ("findLastIndex", MethodId::ArrayFindLastIndex),
+            ("toSorted", MethodId::ArrayToSorted),
+            ("toReversed", MethodId::ArrayToReversed),
+            ("toSpliced", MethodId::ArrayToSpliced),
+            ("with", MethodId::ArrayWith),
+            ("flat", MethodId::ArrayFlat),
+            ("flatMap", MethodId::ArrayFlatMap),
+            ("at", MethodId::ArrayAt),
+            ("toString", MethodId::ArrayToString),
+            ("keys", MethodId::ArrayKeys),
+            ("values", MethodId::ArrayValues),
+            ("entries", MethodId::ArrayEntries),
+        ]
+    } else if builtin_id == BuiltinFn::Object as usize {
+        &[
+            ("toString", MethodId::ToString),
+            ("valueOf", MethodId::ValueOf),
+            ("hasOwnProperty", MethodId::HasOwnProperty),
+            ("propertyIsEnumerable", MethodId::PropertyIsEnumerable),
+            ("isPrototypeOf", MethodId::IsPrototypeOf),
+        ]
+    } else if builtin_id == BuiltinFn::Function as usize {
+        &[
+            ("call", MethodId::FunctionCall),
+            ("apply", MethodId::FunctionApply),
+            ("bind", MethodId::FunctionBind),
+            ("toString", MethodId::FunctionToString),
+        ]
+    } else if builtin_id == BuiltinFn::Number as usize {
+        &[
+            ("toFixed", MethodId::NumberToFixed),
+            ("toString", MethodId::NumberToStringRadix),
+            ("valueOf", MethodId::ValueOf),
+            ("toPrecision", MethodId::NumberToPrecision),
+        ]
+    } else if builtin_id == BuiltinFn::StringFn as usize {
+        &[
+            ("charAt", MethodId::StringCharAt),
+            ("charCodeAt", MethodId::StringCharCodeAt),
+            ("indexOf", MethodId::StringIndexOf),
+            ("slice", MethodId::StringSlice),
+            ("toUpperCase", MethodId::StringToUpperCase),
+            ("toLowerCase", MethodId::StringToLowerCase),
+            ("trim", MethodId::StringTrim),
+            ("split", MethodId::StringSplit),
+            ("replace", MethodId::StringReplace),
+            ("includes", MethodId::StringIncludes),
+            ("startsWith", MethodId::StringStartsWith),
+            ("endsWith", MethodId::StringEndsWith),
+            ("substring", MethodId::StringSubstring),
+            ("lastIndexOf", MethodId::StringLastIndexOf),
+            ("repeat", MethodId::StringRepeat),
+            ("padStart", MethodId::StringPadStart),
+            ("padEnd", MethodId::StringPadEnd),
+            ("trimStart", MethodId::StringTrimStart),
+            ("trimEnd", MethodId::StringTrimEnd),
+            ("at", MethodId::StringAt),
+            ("concat", MethodId::StringConcat),
+            ("replaceAll", MethodId::StringReplaceAll),
+            ("search", MethodId::StringSearch),
+            ("match", MethodId::StringMatch),
+            ("normalize", MethodId::StringNormalize),
+            ("codePointAt", MethodId::StringCodePointAt),
+        ]
+    } else {
+        &[]
+    };
+
+    for (name, method_id) in methods {
+        obj.set_property_by_name(name.to_string(), make_method_value(*method_id));
+    }
 }
 
 /// Resolve a property access on a built-in function (e.g., `Object.keys`).
