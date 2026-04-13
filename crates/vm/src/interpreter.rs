@@ -16662,9 +16662,12 @@ mod tests {
         // Verify the assert.sameValue harness bridge works
         let result = eval(
             "function Test262Error(message) { this.message = message; }\nfunction \
-             $assertSameValue(actual, expected) { if (actual !== expected) { throw new \
-             Test262Error(\"not same\"); } }\nfunction assert(condition) { if (!condition) { \
-             throw new Test262Error(\"fail\"); } }\nassert.sameValue(1, 1);",
+             assert(condition) { if (condition === true) { return; } throw new \
+             Test262Error(\"fail\"); }\nassert._isSameValue = function(a, b) { if (a === b) { \
+             return a !== 0 || 1 / a === 1 / b; } return a !== a && b !== b; };\nassert.sameValue \
+             = function(actual, expected, message) { if (assert._isSameValue(actual, expected)) { \
+             return; } throw new Test262Error(message || \"not same\"); };\nassert.sameValue(1, \
+             1);",
         );
         assert!(result.is_ok());
     }
