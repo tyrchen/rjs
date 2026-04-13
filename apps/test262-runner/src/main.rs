@@ -24,6 +24,7 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(2);
 /// Additional harness files from `includes:` metadata are appended on top.
 const MINIMAL_HARNESS: &str = concat!(
     "function Test262Error(message) { this.message = message; }\n",
+    "function $DONOTEVALUATE() { throw new Test262Error('$DONOTEVALUATE was reached'); }\n",
     "function assert(condition, message) { if (condition === true) { return; } if (message === \
      undefined) { message = 'Expected true but got ' + assert._toString(condition); } throw new \
      Test262Error(message); }\n",
