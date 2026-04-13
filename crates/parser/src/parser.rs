@@ -62,6 +62,8 @@ enum ParamSpec {
     /// function-body scope (where it must reference the inner constant pool).
     IdentDefault(String, DefaultExprRange),
     Pattern(BindingPattern),
+    /// A destructuring parameter with a default expression (e.g. `([x] = [])`).
+    PatternDefault(BindingPattern, DefaultExprRange),
 }
 
 /// Compute ES spec `[[FunctionLength]]`: count of parameters before the first
@@ -71,7 +73,7 @@ fn compute_fn_length(params: &[ParamSpec]) -> u16 {
     for p in params {
         match p {
             ParamSpec::Ident(_) | ParamSpec::Pattern(_) => count += 1,
-            ParamSpec::IdentDefault(_, _) => break,
+            ParamSpec::IdentDefault(_, _) | ParamSpec::PatternDefault(_, _) => break,
         }
     }
     count
@@ -3367,6 +3369,11 @@ impl<'src> Parser<'src> {
                     let slot = self.declare_anonymous_local();
                     destructure_ops.push((slot, pat.clone()));
                 }
+                ParamSpec::PatternDefault(pat, range) => {
+                    let slot = self.declare_anonymous_local();
+                    default_ops.push((slot, range.clone()));
+                    destructure_ops.push((slot, pat.clone()));
+                }
             }
         }
 
@@ -3400,10 +3407,15 @@ impl<'src> Parser<'src> {
         // - strict mode (always)
         // - generators, async functions, arrow functions (UniqueFormalParameters)
         // - functions with default or destructuring parameters
-        let has_defaults = params
+        let has_defaults = params.iter().any(|p| {
+            matches!(
+                p,
+                ParamSpec::IdentDefault(..) | ParamSpec::PatternDefault(..)
+            )
+        });
+        let has_destructuring = params
             .iter()
-            .any(|p| matches!(p, ParamSpec::IdentDefault(..)));
-        let has_destructuring = params.iter().any(|p| matches!(p, ParamSpec::Pattern(_)));
+            .any(|p| matches!(p, ParamSpec::Pattern(_) | ParamSpec::PatternDefault(..)));
         let require_unique = self.strict_mode
             || is_generator
             || is_async
@@ -3416,7 +3428,7 @@ impl<'src> Parser<'src> {
             for p in &params {
                 let n_opt = match p {
                     ParamSpec::Ident(n) | ParamSpec::IdentDefault(n, _) => Some(n),
-                    ParamSpec::Pattern(_) => None,
+                    ParamSpec::Pattern(_) | ParamSpec::PatternDefault(_, _) => None,
                 };
                 if let Some(n) = n_opt {
                     if self.strict_mode && (n == "eval" || n == "arguments") {
@@ -4870,27 +4882,43 @@ impl<'src> Parser<'src> {
                 // Destructuring parameter
                 if self.check(&Token::LBracket) {
                     let pat = self.parse_array_pattern()?;
-                    params.push(ParamSpec::Pattern(pat));
                     if self.eat(&Token::Eq)? {
+                        let first_token = self.current.clone();
+                        let had_newline = self.had_newline;
+                        let lex_after_first = self.lexer.save_pos();
                         let bc_start = self.bytecode.len();
-                        let const_start = self.constants.len();
-                        let func_start = self.functions.len();
                         self.parse_assignment_expr()?;
                         self.bytecode.truncate(bc_start);
-                        self.constants.truncate(const_start);
-                        self.functions.truncate(func_start);
+                        params.push(ParamSpec::PatternDefault(
+                            pat,
+                            DefaultExprRange {
+                                lex_after_first,
+                                first_token,
+                                had_newline,
+                            },
+                        ));
+                    } else {
+                        params.push(ParamSpec::Pattern(pat));
                     }
                 } else if self.check(&Token::LBrace) {
                     let pat = self.parse_object_pattern()?;
-                    params.push(ParamSpec::Pattern(pat));
                     if self.eat(&Token::Eq)? {
+                        let first_token = self.current.clone();
+                        let had_newline = self.had_newline;
+                        let lex_after_first = self.lexer.save_pos();
                         let bc_start = self.bytecode.len();
-                        let const_start = self.constants.len();
-                        let func_start = self.functions.len();
                         self.parse_assignment_expr()?;
                         self.bytecode.truncate(bc_start);
-                        self.constants.truncate(const_start);
-                        self.functions.truncate(func_start);
+                        params.push(ParamSpec::PatternDefault(
+                            pat,
+                            DefaultExprRange {
+                                lex_after_first,
+                                first_token,
+                                had_newline,
+                            },
+                        ));
+                    } else {
+                        params.push(ParamSpec::Pattern(pat));
                     }
                 } else {
                     let name = self.expect_identifier()?;
@@ -6661,9 +6689,10 @@ impl<'src> Parser<'src> {
         // destructuring-default bytecode references constant indices from the
         // outer scope.  Copy the outer constants into the inner pool so those
         // indices remain valid.
-        let has_destructuring_defaults = params
-            .iter()
-            .any(|p| matches!(p, ParamSpec::Pattern(pat) if pattern_has_default(pat)));
+        let has_destructuring_defaults = params.iter().any(|p| {
+            matches!(p, ParamSpec::Pattern(pat) if pattern_has_default(pat))
+                || matches!(p, ParamSpec::PatternDefault(..))
+        });
         if has_destructuring_defaults {
             self.constants = outer_constants.clone();
         }
@@ -6682,6 +6711,11 @@ impl<'src> Parser<'src> {
                 }
                 ParamSpec::Pattern(pat) => {
                     let slot = self.declare_anonymous_local();
+                    destructure_ops.push((slot, pat.clone()));
+                }
+                ParamSpec::PatternDefault(pat, range) => {
+                    let slot = self.declare_anonymous_local();
+                    default_ops.push((slot, range.clone()));
                     destructure_ops.push((slot, pat.clone()));
                 }
             }
