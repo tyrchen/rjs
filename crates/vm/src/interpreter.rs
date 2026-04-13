@@ -2073,7 +2073,7 @@ fn resolve_function_length(func_idx: usize, state: &VmState<'_>) -> JsValue {
     if func_idx >= CLOSURE_PTR_THRESHOLD {
         // SAFETY: pointer was produced by exec_make_closure/reify_func_value.
         let func = unsafe { resolve_closure_func(func_idx) };
-        return JsValue::new_int(func.arg_count as i32);
+        return JsValue::new_int(func.fn_length as i32);
     }
     // Bound method values carry their length in method_info.
     if let Some(mid) = extract_method_id_from_idx(func_idx) {
@@ -2082,7 +2082,7 @@ fn resolve_function_length(func_idx: usize, state: &VmState<'_>) -> JsValue {
     }
     if func_idx < state.functions.len() {
         let func = &state.functions[func_idx];
-        return JsValue::new_int(func.arg_count as i32);
+        return JsValue::new_int(func.fn_length as i32);
     }
     JsValue::new_int(0)
 }

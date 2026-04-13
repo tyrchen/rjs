@@ -64,6 +64,19 @@ enum ParamSpec {
     Pattern(BindingPattern),
 }
 
+/// Compute ES spec `[[FunctionLength]]`: count of parameters before the first
+/// one with a default value. Rest parameters don't count.
+fn compute_fn_length(params: &[ParamSpec]) -> u16 {
+    let mut count: u16 = 0;
+    for p in params {
+        match p {
+            ParamSpec::Ident(_) | ParamSpec::Pattern(_) => count += 1,
+            ParamSpec::IdentDefault(_, _) => break,
+        }
+    }
+    count
+}
+
 /// A binding pattern for destructuring (array or object).
 #[derive(Debug, Clone)]
 enum BindingPattern {
@@ -513,6 +526,9 @@ pub struct ParsedFunction {
     pub constants: Vec<JsValue>,
     /// Number of declared parameters.
     pub arg_count: u16,
+    /// ES spec `[[FunctionLength]]`: number of parameters before the first
+    /// default value or rest parameter.
+    pub fn_length: u16,
     /// Number of local variable slots needed.
     pub var_count: u16,
     /// Whether the function is in strict mode.
@@ -890,6 +906,7 @@ impl<'src> Parser<'src> {
             bytecode: std::mem::take(&mut self.bytecode),
             constants: std::mem::take(&mut self.constants),
             arg_count: 0,
+            fn_length: 0,
             var_count: self.next_local,
             is_strict: self.strict_mode,
             name: String::new(),
@@ -3198,11 +3215,13 @@ impl<'src> Parser<'src> {
             self.emit_op(ret_op);
         }
 
+        // Simple arrow: params is Vec<String>, no defaults possible
         #[allow(clippy::cast_possible_truncation)]
         let func = ParsedFunction {
             bytecode: std::mem::take(&mut self.bytecode),
             constants: std::mem::take(&mut self.constants),
             arg_count: params.len() as u16,
+            fn_length: params.len() as u16,
             var_count: self.next_local,
             is_strict: self.strict_mode,
             name: String::new(),
@@ -3326,6 +3345,9 @@ impl<'src> Parser<'src> {
 
         let params = self.parse_parameter_list()?;
         self.expect(&Token::RParen)?;
+
+        // Compute fn_length: count params before first default/rest
+        let fn_length = compute_fn_length(&params);
 
         // Declare parameters as locals in the new scope. For destructuring
         // patterns, allocate an anonymous slot for the argument.
@@ -3492,6 +3514,7 @@ impl<'src> Parser<'src> {
             bytecode: std::mem::take(&mut self.bytecode),
             constants: std::mem::take(&mut self.constants),
             arg_count: params.len() as u16,
+            fn_length,
             var_count: self.next_local,
             is_strict: self.strict_mode,
             name: name.to_owned(),
@@ -4409,6 +4432,7 @@ impl<'src> Parser<'src> {
             bytecode: std::mem::take(&mut self.bytecode),
             constants: std::mem::take(&mut self.constants),
             arg_count: 0,
+            fn_length: 0,
             var_count: self.next_local,
             is_strict: true, // class bodies are always strict
             name: name.to_owned(),
@@ -4497,6 +4521,7 @@ impl<'src> Parser<'src> {
             bytecode: std::mem::take(&mut self.bytecode),
             constants: std::mem::take(&mut self.constants),
             arg_count: 0,
+            fn_length: 0,
             var_count: self.next_local,
             is_strict: true,
             name: String::new(),
@@ -4652,6 +4677,7 @@ impl<'src> Parser<'src> {
             bytecode: std::mem::take(&mut self.bytecode),
             constants: std::mem::take(&mut self.constants),
             arg_count: 0,
+            fn_length: 0,
             var_count: self.next_local,
             is_strict: true,
             name: ".field_init".to_owned(),
@@ -4796,6 +4822,7 @@ impl<'src> Parser<'src> {
             bytecode: std::mem::take(&mut self.bytecode),
             constants: std::mem::take(&mut self.constants),
             arg_count: 0,
+            fn_length: 0,
             var_count: self.next_local,
             is_strict: true,
             name: ".static_init".to_owned(),
@@ -6715,10 +6742,12 @@ impl<'src> Parser<'src> {
         }
 
         #[allow(clippy::cast_possible_truncation)]
+        let computed_fn_length = compute_fn_length(&params);
         let func = ParsedFunction {
             bytecode: std::mem::take(&mut self.bytecode),
             constants: std::mem::take(&mut self.constants),
             arg_count: params.len() as u16,
+            fn_length: computed_fn_length,
             var_count: self.next_local,
             is_strict: self.strict_mode,
             name: String::new(),
