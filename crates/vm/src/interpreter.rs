@@ -3408,12 +3408,59 @@ fn exec_for_in_keys(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result<
 
 fn exec_make_closure(state: &mut VmState<'_>) -> Result<(), JsError> {
     let func_idx = read_u32(state)?;
+
+    // If the function was defined inside a `with` block, capture the
+    // current with-scope chain so it can be restored at call time.
+    if (func_idx as usize) < state.functions.len()
+        && state.functions[func_idx as usize].needs_with_scope
+        && !state.with_stack.is_empty()
+    {
+        // Store the captured with-stack in the globals side channel,
+        // keyed by the function pointer that reify_func_value will
+        // produce.
+        let func_ptr = std::ptr::from_ref(&state.functions[func_idx as usize]) as usize;
+        let globals = unsafe { &mut *state.globals };
+        // Encode each with-scope object as an entry.
+        for (i, with_obj) in state.with_stack.iter().enumerate() {
+            let key = format!("$$with_capture:{func_ptr}:{i}");
+            globals.insert(key, *with_obj);
+        }
+        let count_key = format!("$$with_capture_count:{func_ptr}");
+        globals.insert(count_key, JsValue::new_int(state.with_stack.len() as i32));
+    }
+
     // Encode the function index using the FunctionBytecode tag so the
     // interpreter can look it up on Call.
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let val = JsValue::new_ptr(JsTag::FunctionBytecode, func_idx as usize as *mut u8);
     state.stack.push(val);
     Ok(())
+}
+
+/// Restore a captured with-stack from the globals side channel.
+/// Returns the captured with_stack for the given function pointer, or an
+/// empty vec if none was captured.
+fn restore_captured_with_stack(
+    func_ptr: usize,
+    globals: *mut std::collections::HashMap<String, JsValue>,
+) -> Vec<JsValue> {
+    let globals = unsafe { &*globals };
+    let count_key = format!("$$with_capture_count:{func_ptr}");
+    let count = globals
+        .get(&count_key)
+        .and_then(|v| v.as_int())
+        .unwrap_or(0) as usize;
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut result = Vec::with_capacity(count);
+    for i in 0..count {
+        let key = format!("$$with_capture:{func_ptr}:{i}");
+        if let Some(val) = globals.get(&key) {
+            result.push(*val);
+        }
+    }
+    result
 }
 
 /// Method-call variant of `Op::Call`. The stack layout produced by the
@@ -3690,6 +3737,19 @@ fn call_parsed_function(
     let globals = unsafe { &mut *state.globals };
     let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
 
+    let inherited_with_pf = if func.needs_with_scope {
+        if !state.with_stack.is_empty() {
+            state.with_stack.clone()
+        } else {
+            restore_captured_with_stack(
+                std::ptr::from_ref(func) as usize,
+                state.globals,
+            )
+        }
+    } else {
+        Vec::new()
+    };
+
     let mut child_state = VmState {
         pc: 0,
         stack: Vec::with_capacity(32),
@@ -3702,7 +3762,7 @@ fn call_parsed_function(
         functions: &func.functions,
         globals: state.globals,
         this_val,
-        with_stack: Vec::new(),
+        with_stack: inherited_with_pf,
         last_prop_receiver: JsValue::UNDEFINED,
         kind: FrameKind::Function,
         suspended: false,
@@ -3785,6 +3845,21 @@ fn call_user_function(
         JsValue::UNDEFINED
     };
 
+    // If the child function was defined inside a `with` block, inherit
+    // the caller's with-scope chain so lookups resolve correctly.
+    let inherited_with = if child_func.needs_with_scope {
+        if !state.with_stack.is_empty() {
+            state.with_stack.clone()
+        } else {
+            restore_captured_with_stack(
+                std::ptr::from_ref(child_func) as usize,
+                state.globals,
+            )
+        }
+    } else {
+        Vec::new()
+    };
+
     let mut child_state = VmState {
         pc: 0,
         stack: Vec::with_capacity(32),
@@ -3797,7 +3872,7 @@ fn call_user_function(
         functions: &child_func.functions,
         globals: state.globals,
         this_val,
-        with_stack: Vec::new(),
+        with_stack: inherited_with,
         last_prop_receiver: JsValue::UNDEFINED,
         kind: FrameKind::Function,
         suspended: false,

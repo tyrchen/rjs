@@ -491,6 +491,9 @@ pub struct ParsedFunction {
     pub is_derived_ctor: bool,
     /// Whether this function uses `super` property access (needs home object).
     pub has_super_access: bool,
+    /// Whether this function was defined inside a `with` block and needs
+    /// to inherit the caller's with-scope chain at call time.
+    pub needs_with_scope: bool,
     /// Template-strings table for tagged template literals. Each entry holds
     /// the cooked and raw strings for one call site, indexed by
     /// `Op::TemplateObject` operands.
@@ -819,6 +822,7 @@ impl<'src> Parser<'src> {
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
+            needs_with_scope: false,
             template_entries: std::mem::take(&mut self.template_entries),
         })
     }
@@ -3042,7 +3046,12 @@ impl<'src> Parser<'src> {
         self.functions = Vec::new();
         self.loop_stack = Vec::new();
         self.function_depth += 1;
-        self.with_depth = 0;
+        // If the parent had a `with` scope, keep with_depth at 1 so that
+        // non-local variable accesses inside the inner function use
+        // `WithGetVar`/`WithPutVar`. The function will inherit the
+        // caller's with-scope chain at call time.
+        let parent_had_with = outer_with_depth > 0;
+        self.with_depth = if parent_had_with { 1 } else { 0 };
 
         let is_async = self.in_async;
 
@@ -3086,6 +3095,7 @@ impl<'src> Parser<'src> {
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
+            needs_with_scope: parent_had_with,
             template_entries: std::mem::take(&mut self.template_entries),
         };
 
@@ -3166,7 +3176,8 @@ impl<'src> Parser<'src> {
         self.functions = Vec::new();
         self.loop_stack = Vec::new();
         self.function_depth += 1;
-        self.with_depth = 0;
+        let parent_had_with_fn = outer_with_depth > 0;
+        self.with_depth = if parent_had_with_fn { 1 } else { 0 };
 
         let params = self.parse_parameter_list()?;
         self.expect(&Token::RParen)?;
@@ -3348,6 +3359,7 @@ impl<'src> Parser<'src> {
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
+            needs_with_scope: parent_had_with_fn,
             template_entries: std::mem::take(&mut self.template_entries),
         };
 
@@ -4250,6 +4262,7 @@ impl<'src> Parser<'src> {
             is_class_ctor: true,
             is_derived_ctor: is_derived,
             has_super_access: false,
+            needs_with_scope: false,
             template_entries: std::mem::take(&mut self.template_entries),
         };
 
@@ -4323,6 +4336,7 @@ impl<'src> Parser<'src> {
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
+            needs_with_scope: false,
             template_entries: std::mem::take(&mut self.template_entries),
         };
 
@@ -4467,6 +4481,7 @@ impl<'src> Parser<'src> {
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
+            needs_with_scope: false,
             template_entries: std::mem::take(&mut self.template_entries),
         };
 
@@ -4608,6 +4623,7 @@ impl<'src> Parser<'src> {
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
+            needs_with_scope: false,
             template_entries: std::mem::take(&mut self.template_entries),
         };
 
@@ -6362,7 +6378,8 @@ impl<'src> Parser<'src> {
         self.functions = Vec::new();
         self.loop_stack = Vec::new();
         self.function_depth += 1;
-        self.with_depth = 0;
+        let parent_had_with_gs = outer_with_depth_gs > 0;
+        self.with_depth = if parent_had_with_gs { 1 } else { 0 };
 
         // Declare parameters and collect destructuring ops
         let mut destructure_ops: Vec<(u16, BindingPattern)> = Vec::new();
@@ -6454,6 +6471,7 @@ impl<'src> Parser<'src> {
             is_class_ctor: false,
             is_derived_ctor: false,
             has_super_access: false,
+            needs_with_scope: parent_had_with_gs,
             template_entries: std::mem::take(&mut self.template_entries),
         };
 
