@@ -7657,21 +7657,7 @@ impl<'src> Parser<'src> {
     ) -> Result<(), ParseError> {
         match pattern {
             BindingPattern::Array { elements, rest } => {
-                for (i, elem) in elements.iter().enumerate() {
-                    if let ArrayPatternElement::Element { target, default } = elem {
-                        self.emit_op(Op::GetLocal);
-                        self.emit_u16(source_slot);
-                        #[allow(clippy::cast_possible_truncation)]
-                        self.emit_number(i as f64);
-                        self.emit_op(Op::GetElem);
-                        self.emit_default_if_undefined(default.as_ref());
-                        self.compile_assign_target(target)?;
-                    }
-                }
-                if let Some(r) = rest {
-                    self.emit_rest_array(source_slot, elements.len())?;
-                    self.compile_assign_target(r)?;
-                }
+                self.compile_array_destructure_iter(elements, rest.as_deref(), source_slot, true)?;
             }
             BindingPattern::Object { properties, rest } => {
                 for p in properties {
@@ -8002,24 +7988,7 @@ impl<'src> Parser<'src> {
     ) -> Result<(), ParseError> {
         match pattern {
             BindingPattern::Array { elements, rest } => {
-                for (i, elem) in elements.iter().enumerate() {
-                    if let ArrayPatternElement::Element { target, default } = elem {
-                        // Push source[i]
-                        self.emit_op(Op::GetLocal);
-                        self.emit_u16(source_slot);
-                        #[allow(clippy::cast_possible_truncation)]
-                        self.emit_number(i as f64);
-                        self.emit_op(Op::GetElem);
-                        self.emit_default_if_undefined(default.as_ref());
-                        self.compile_target_assign(target)?;
-                    }
-                }
-                if let Some(r) = rest {
-                    // Build an array slice from index `elements.len()` to end.
-                    // Fallback: collect rest by iterating source.length.
-                    self.emit_rest_array(source_slot, elements.len())?;
-                    self.compile_target_assign(r)?;
-                }
+                self.compile_array_destructure_iter(elements, rest.as_deref(), source_slot, false)?;
             }
             BindingPattern::Object { properties, rest } => {
                 for p in properties {
@@ -8129,70 +8098,209 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// Emit code that builds an array from `source[start_index..source.length]`
-    /// and leaves it on the top of the stack.
-    fn emit_rest_array(&mut self, source_slot: u16, start_index: usize) -> Result<(), ParseError> {
-        // Plan: create empty array, loop i = start_index while i < source.length,
-        //       set result[i - start_index] = source[i]; i++.
-        // Use temps: result_slot, i_slot.
-        let result_slot = self.declare_anonymous_local();
-        let i_slot = self.declare_anonymous_local();
+    /// Emit iterator-based array destructuring.
+    ///
+    /// Per the spec, array destructuring uses the iterator protocol
+    /// (`Symbol.iterator` / `.next()`) rather than numeric indexing.
+    /// This handles both declaration (`compile_destructuring`) and
+    /// assignment (`compile_assign_destructuring`) forms.
+    fn compile_array_destructure_iter(
+        &mut self,
+        elements: &[ArrayPatternElement],
+        rest: Option<&BindingTarget>,
+        source_slot: u16,
+        is_assignment: bool,
+    ) -> Result<(), ParseError> {
+        // 1. Get the iterator: iter = GetIterator(source)
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(source_slot);
+        self.emit_op(Op::GetIterator);
+        let iter_slot = self.declare_anonymous_local();
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(iter_slot);
+        self.emit_op(Op::Pop);
 
-        // result = []
+        // 2. Track done state: done = false
+        let done_slot = self.declare_anonymous_local();
+        self.emit_op(Op::LoadFalse);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(done_slot);
+        self.emit_op(Op::Pop);
+
+        // Temp slot for iterator results
+        let result_slot = self.declare_anonymous_local();
+
+        // 3. For each element, advance the iterator
+        for elem in elements {
+            match elem {
+                ArrayPatternElement::Hole => {
+                    // Elision: advance iterator if not done
+                    self.emit_iter_advance_if_not_done(iter_slot, done_slot, result_slot);
+                }
+                ArrayPatternElement::Element { target, default } => {
+                    // Advance iterator, get value (or undefined if done)
+                    self.emit_iter_advance_if_not_done(iter_slot, done_slot, result_slot);
+
+                    // Extract value from result (or undefined if done)
+                    // If done, push undefined; else push result.value
+                    self.emit_op(Op::GetLocal);
+                    self.emit_u16(done_slot);
+                    let has_value_label = self.emit_label();
+                    self.emit_op(Op::JumpIfFalse);
+                    self.emit_jump_placeholder(has_value_label);
+                    // done=true: push undefined
+                    self.emit_op(Op::LoadUndefined);
+                    let after_value_label = self.emit_label();
+                    self.emit_op(Op::Jump);
+                    self.emit_jump_placeholder(after_value_label);
+                    // done=false: push result.value
+                    self.patch_label(has_value_label);
+                    self.emit_op(Op::GetLocal);
+                    self.emit_u16(result_slot);
+                    let value_idx = self.add_string_constant("value");
+                    self.emit_op(Op::GetProp);
+                    self.emit_u32(value_idx);
+                    self.patch_label(after_value_label);
+
+                    // Apply default if value is undefined
+                    self.emit_default_if_undefined(default.as_ref());
+
+                    // Assign to target
+                    if is_assignment {
+                        self.compile_assign_target(target)?;
+                    } else {
+                        self.compile_target_assign(target)?;
+                    }
+                }
+            }
+        }
+
+        // 4. Handle rest element
+        if let Some(rest_target) = rest {
+            // Collect remaining iterator values into an array
+            self.emit_rest_from_iterator(iter_slot, done_slot)?;
+            if is_assignment {
+                self.compile_assign_target(rest_target)?;
+            } else {
+                self.compile_target_assign(rest_target)?;
+            }
+        } else {
+            // No rest: close the iterator if not done
+            self.emit_iter_close_if_not_done(iter_slot, done_slot);
+        }
+
+        Ok(())
+    }
+
+    /// Emit code to advance the iterator one step, updating done_slot.
+    /// Stores the result in result_slot.
+    fn emit_iter_advance_if_not_done(&mut self, iter_slot: u16, done_slot: u16, result_slot: u16) {
+        // if (done) skip
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(done_slot);
+        let skip_label = self.emit_label();
+        self.emit_op(Op::JumpIfTrue);
+        self.emit_jump_placeholder(skip_label);
+
+        // result = iter.next()
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(iter_slot);
+        self.emit_op(Op::IteratorNext);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(result_slot);
+        self.emit_op(Op::Pop);
+
+        // done = result.done
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(result_slot);
+        let done_idx = self.add_string_constant("done");
+        self.emit_op(Op::GetProp);
+        self.emit_u32(done_idx);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(done_slot);
+        self.emit_op(Op::Pop);
+
+        self.patch_label(skip_label);
+    }
+
+    /// Emit code to collect remaining iterator values into a new array.
+    /// Leaves the array on the stack.
+    fn emit_rest_from_iterator(
+        &mut self,
+        iter_slot: u16,
+        done_slot: u16,
+    ) -> Result<(), ParseError> {
+        let arr_slot = self.declare_anonymous_local();
+        let idx_slot = self.declare_anonymous_local();
+
+        // arr = []
         self.emit_op(Op::NewArray);
         self.emit_u16(0);
         self.emit_op(Op::SetLocal);
-        self.emit_u16(result_slot);
+        self.emit_u16(arr_slot);
         self.emit_op(Op::Pop);
 
-        // i = start_index
-        #[allow(clippy::cast_possible_truncation)]
-        self.emit_number(start_index as f64);
+        // idx = 0
+        self.emit_number(0.0);
         self.emit_op(Op::SetLocal);
-        self.emit_u16(i_slot);
+        self.emit_u16(idx_slot);
         self.emit_op(Op::Pop);
 
-        // loop start
+        // loop:
         let loop_start = self.bytecode.len();
-        // cond: i < source.length
+
+        // if done, break
         self.emit_op(Op::GetLocal);
-        self.emit_u16(i_slot);
-        self.emit_op(Op::GetLocal);
-        self.emit_u16(source_slot);
-        let len_idx = self.add_string_constant("length");
-        self.emit_op(Op::GetProp);
-        self.emit_u32(len_idx);
-        self.emit_op(Op::Lt);
+        self.emit_u16(done_slot);
         let exit_label = self.emit_label();
-        self.emit_op(Op::JumpIfFalse);
+        self.emit_op(Op::JumpIfTrue);
         self.emit_jump_placeholder(exit_label);
 
-        // result[i - start_index] = source[i]
-        // push result
+        // result = iter.next()
+        let result_slot = self.declare_anonymous_local();
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(iter_slot);
+        self.emit_op(Op::IteratorNext);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(result_slot);
+        self.emit_op(Op::Pop);
+
+        // done = result.done
         self.emit_op(Op::GetLocal);
         self.emit_u16(result_slot);
-        // push i - start_index
+        let done_idx = self.add_string_constant("done");
+        self.emit_op(Op::GetProp);
+        self.emit_u32(done_idx);
+        self.emit_op(Op::SetLocal);
+        self.emit_u16(done_slot);
+        self.emit_op(Op::Pop);
+
+        // if done, break
         self.emit_op(Op::GetLocal);
-        self.emit_u16(i_slot);
-        #[allow(clippy::cast_possible_truncation)]
-        self.emit_number(start_index as f64);
-        self.emit_op(Op::Sub);
-        // push source[i]
+        self.emit_u16(done_slot);
+        let exit_label2 = self.emit_label();
+        self.emit_op(Op::JumpIfTrue);
+        self.emit_jump_placeholder(exit_label2);
+
+        // arr[idx] = result.value
         self.emit_op(Op::GetLocal);
-        self.emit_u16(source_slot);
+        self.emit_u16(arr_slot);
         self.emit_op(Op::GetLocal);
-        self.emit_u16(i_slot);
-        self.emit_op(Op::GetElem);
-        // SetElem leaves value on stack; pop it
+        self.emit_u16(idx_slot);
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(result_slot);
+        let value_idx = self.add_string_constant("value");
+        self.emit_op(Op::GetProp);
+        self.emit_u32(value_idx);
         self.emit_op(Op::SetElem);
         self.emit_op(Op::Pop);
 
-        // i++
+        // idx++
         self.emit_op(Op::GetLocal);
-        self.emit_u16(i_slot);
+        self.emit_u16(idx_slot);
         self.emit_op(Op::Inc);
         self.emit_op(Op::SetLocal);
-        self.emit_u16(i_slot);
+        self.emit_u16(idx_slot);
         self.emit_op(Op::Pop);
 
         // jump to loop_start
@@ -8202,11 +8310,54 @@ impl<'src> Parser<'src> {
         self.emit_i32(offset);
 
         self.patch_label(exit_label);
+        self.patch_label(exit_label2);
 
-        // Leave the result array on top of the stack.
+        // Leave the array on the stack
         self.emit_op(Op::GetLocal);
-        self.emit_u16(result_slot);
+        self.emit_u16(arr_slot);
         Ok(())
+    }
+
+    /// Emit code to close the iterator if it is not done (call `.return()`).
+    fn emit_iter_close_if_not_done(&mut self, iter_slot: u16, done_slot: u16) {
+        // if done, skip
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(done_slot);
+        let skip_label = self.emit_label();
+        self.emit_op(Op::JumpIfTrue);
+        self.emit_jump_placeholder(skip_label);
+
+        // Call iter.return() as a method call using CallMethod.
+        // Stack layout for CallMethod(0): [receiver, function]
+        // First get the return method
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(iter_slot);
+        let return_idx = self.add_string_constant("return");
+        self.emit_op(Op::GetProp);
+        self.emit_u32(return_idx);
+        // Check if return method exists (is not undefined/null)
+        self.emit_op(Op::Dup);
+        self.emit_op(Op::LoadUndefined);
+        self.emit_op(Op::StrictEq);
+        let no_return_label = self.emit_label();
+        self.emit_op(Op::JumpIfTrue);
+        self.emit_jump_placeholder(no_return_label);
+        // Stack: [return_fn] — set up for CallMethod: need [receiver, fn]
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(iter_slot);
+        self.emit_op(Op::Swap);
+        self.emit_op(Op::CallMethod);
+        self.emit_u16(0); // 0 args
+        self.emit_op(Op::Pop);
+        let done_label = self.emit_label();
+        self.emit_op(Op::Jump);
+        self.emit_jump_placeholder(done_label);
+        // No return method: just pop the undefined
+        self.patch_label(no_return_label);
+        self.emit_op(Op::Pop);
+        self.patch_label(done_label);
+
+        self.patch_label(skip_label);
     }
 
     /// Emit code that creates a rest object from `source`, excluding the
