@@ -6258,7 +6258,7 @@ fn dispatch_array_push(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, J
     let mut len = get_array_length(obj);
     for arg in args {
         obj.set_property_by_name(len.to_string(), *arg);
-        len += 1;
+        len = len.saturating_add(1);
     }
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(len));
     Ok(JsValue::new_int(len))
@@ -6512,7 +6512,7 @@ fn dispatch_array_splice(
         obj.set_property_by_name((start + i as i32).to_string(), *item);
     }
 
-    let new_len = len + shift;
+    let new_len = len.saturating_add(shift);
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(new_len));
     Ok(build_array_from_vec(runtime, &deleted))
 }
