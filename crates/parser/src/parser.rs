@@ -88,6 +88,18 @@ struct DefaultBytecode {
     func_start: usize,
 }
 
+/// Check if a binding pattern contains any default-value expressions.
+fn pattern_has_default(pattern: &BindingPattern) -> bool {
+    match pattern {
+        BindingPattern::Array { elements, .. } => elements.iter().any(|e| {
+            matches!(e, ArrayPatternElement::Element { default: Some(_), .. })
+        }),
+        BindingPattern::Object { properties, .. } => {
+            properties.iter().any(|p| p.default.is_some())
+        }
+    }
+}
+
 /// A single element of an array destructuring pattern.
 #[derive(Debug, Clone)]
 enum ArrayPatternElement {
@@ -6380,6 +6392,17 @@ impl<'src> Parser<'src> {
         self.function_depth += 1;
         let parent_had_with_gs = outer_with_depth_gs > 0;
         self.with_depth = if parent_had_with_gs { 1 } else { 0 };
+
+        // Parameters were parsed before the scope switch, so any
+        // destructuring-default bytecode references constant indices from the
+        // outer scope.  Copy the outer constants into the inner pool so those
+        // indices remain valid.
+        let has_destructuring_defaults = params.iter().any(|p| {
+            matches!(p, ParamSpec::Pattern(pat) if pattern_has_default(pat))
+        });
+        if has_destructuring_defaults {
+            self.constants = outer_constants.clone();
+        }
 
         // Declare parameters and collect destructuring ops
         let mut destructure_ops: Vec<(u16, BindingPattern)> = Vec::new();
