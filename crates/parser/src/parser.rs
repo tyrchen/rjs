@@ -3531,10 +3531,12 @@ impl<'src> Parser<'src> {
             self.synthesize_default_ctor(name, has_extends, &elements)?
         };
 
-        // Mark the constructor function appropriately
+        // Mark the constructor function appropriately and set its name to
+        // the class name so that `ClassName.name` returns the correct value.
         if let Some(f) = self.functions.get_mut(ctor_func_idx) {
             f.is_class_ctor = true;
             f.is_derived_ctor = has_extends;
+            f.name = name.to_owned();
         }
 
         // Emit: ClassCreate <ctor_func_idx>
