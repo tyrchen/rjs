@@ -3004,8 +3004,25 @@ fn exec_instanceof(state: &mut VmState<'_>) -> Result<(), JsError> {
         ));
     }
 
-    if !lhs.is_object() {
+    // Functions with FunctionBytecode tag are JS objects -- they are instances
+    // of Function and Object even though their NaN-boxed tag is not Object.
+    let lhs_is_func_tag = lhs.tag() == JsTag::FunctionBytecode as i32;
+    if !lhs.is_object() && !lhs_is_func_tag {
         state.stack.push(JsValue::FALSE);
+        return Ok(());
+    }
+    if lhs_is_func_tag && !lhs.is_object() {
+        let rhs_builtin_id = extract_builtin_id(rhs);
+        let lhs_builtin_id = extract_builtin_id(lhs);
+        let lhs_is_namespace = lhs_builtin_id.is_some_and(|id| {
+            id == BuiltinFn::Math as usize || id == BuiltinFn::Json as usize
+        });
+        let result = match rhs_builtin_id {
+            Some(id) if id == BuiltinFn::Object as usize => true,
+            Some(id) if id == BuiltinFn::Function as usize => !lhs_is_namespace,
+            _ => false,
+        };
+        state.stack.push(JsValue::new_bool(result));
         return Ok(());
     }
 
@@ -3107,8 +3124,11 @@ fn instanceof_check(lhs: JsValue, rhs: JsValue, rhs_builtin_id: Option<usize>) -
             }
         }
 
-        // Check class ID for wrapper objects
+        // Check class ID for wrapper objects and callable markers
         let class = obj.class_id();
+        let is_callable_obj = obj.has_own_property_by_name("$$closure_func_ptr")
+            || obj.has_own_property_by_name("$$class_func_ptr")
+            || obj.has_own_property_by_name("$$bound_target");
         let direct_match = match rhs_id {
             id if id == BuiltinFn::Boolean as usize => class == rjs_core::CLASS_BOOLEAN,
             id if id == BuiltinFn::Number as usize => class == rjs_core::CLASS_NUMBER,
@@ -3118,6 +3138,7 @@ fn instanceof_check(lhs: JsValue, rhs: JsValue, rhs_builtin_id: Option<usize>) -
             id if id == BuiltinFn::Promise as usize => {
                 obj.has_own_property_by_name("$$promise_state")
             }
+            id if id == BuiltinFn::Function as usize => is_callable_obj,
             _ => false,
         };
         if direct_match {
@@ -14379,14 +14400,14 @@ fn is_constructor_value(val: JsValue) -> bool {
         // functions, but we don't track that separately yet).
         return true;
     }
-    if val.is_object() {
-        if let Some(ptr) = val.as_ptr() {
-            let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-            // Class constructors and closure functions are constructors
-            return obj.has_own_property_by_name("$$class_func_ptr")
-                || obj.has_own_property_by_name("$$class_ctor")
-                || obj.has_own_property_by_name("$$closure_func_ptr");
-        }
+    if val.is_object()
+        && let Some(ptr) = val.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        // Class constructors and closure functions are constructors
+        return obj.has_own_property_by_name("$$class_func_ptr")
+            || obj.has_own_property_by_name("$$class_ctor")
+            || obj.has_own_property_by_name("$$closure_func_ptr");
     }
     false
 }
