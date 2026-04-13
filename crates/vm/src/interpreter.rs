@@ -1488,6 +1488,14 @@ fn exec_get_prop(
     // Always store receiver for potential method calls
     state.last_prop_receiver = obj_val;
 
+    // null/undefined property access is a TypeError per spec
+    if obj_val.is_null_or_undefined() {
+        return Err(JsError::Type(format!(
+            "Cannot read properties of {} (reading '{name}')",
+            if obj_val.is_null() { "null" } else { "undefined" }
+        )));
+    }
+
     if obj_val.is_object() {
         let obj_ptr = obj_val
             .as_ptr()
@@ -2099,6 +2107,15 @@ fn exec_set_prop(
     let val = stack_pop(&mut state.stack)?;
     let obj_val = stack_pop(&mut state.stack)?;
 
+    // null/undefined property set is a TypeError per spec
+    if obj_val.is_null_or_undefined() {
+        let name = get_constant_string_name(state, atom_idx);
+        return Err(JsError::Type(format!(
+            "Cannot set properties of {} (setting '{name}')",
+            if obj_val.is_null() { "null" } else { "undefined" }
+        )));
+    }
+
     if obj_val.is_object() {
         let name = get_constant_string_name(state, atom_idx);
         let obj_ptr = obj_val
@@ -2221,6 +2238,14 @@ fn exec_get_elem(
 ) -> Result<(), JsError> {
     let key = stack_pop(&mut state.stack)?;
     let obj_val = stack_pop(&mut state.stack)?;
+
+    // null/undefined element access is a TypeError per spec
+    if obj_val.is_null_or_undefined() {
+        return Err(JsError::Type(format!(
+            "Cannot read properties of {}",
+            if obj_val.is_null() { "null" } else { "undefined" }
+        )));
+    }
 
     if obj_val.is_object() {
         let obj_ptr = obj_val
