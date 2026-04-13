@@ -1041,8 +1041,19 @@ impl<'src> Parser<'src> {
     fn parse_block(&mut self) -> Result<(), ParseError> {
         self.expect(&Token::LBrace)?;
         self.block_lexical_scopes.push((Vec::new(), Vec::new()));
+        // Save locals length so lexical (let/const) bindings declared
+        // inside this block are removed from scope when the block ends,
+        // while var-scoped bindings (which reuse existing slots) are kept.
+        let saved_locals_len = self.locals.len();
         while self.current != Token::RBrace && self.current != Token::Eof {
             self.parse_statement()?;
+        }
+        // Only truncate if new locals were added (let/const inside block).
+        // Var declarations inside blocks reuse existing local slots via
+        // declare_local(), so they don't increase the locals count beyond
+        // the function-scoped entries.
+        if self.locals.len() > saved_locals_len {
+            self.locals.truncate(saved_locals_len);
         }
         self.block_lexical_scopes.pop();
         self.expect(&Token::RBrace)?;
@@ -1184,11 +1195,27 @@ impl<'src> Parser<'src> {
             // read them via global lookups. Technically top-level let/const
             // live in the script's lexical environment — distinct from the
             // global object — but we approximate by using global bindings.
+            // At script level (function_depth == 0), all declarations
+            // bind globally so that nested functions can read them via
+            // global lookups. Block scoping for top-level let/const is
+            // not yet supported because the closure capture mechanism
+            // relies on globals for cross-function variable access.
             let use_global = self.function_depth == 0;
             let local_idx = if use_global {
                 0
-            } else {
+            } else if is_var {
                 self.declare_local(&name)
+            } else {
+                // For let/const, always allocate a fresh local slot so that
+                // block-scoped variables properly shadow identically-named
+                // variables in outer blocks.
+                let idx = self.next_local;
+                self.locals.push(LocalVar {
+                    name: name.clone(),
+                    index: idx,
+                });
+                self.next_local += 1;
+                idx
             };
 
             if self.eat(&Token::Eq)? {
