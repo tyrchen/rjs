@@ -3927,10 +3927,7 @@ fn call_parsed_function(
         if !state.with_stack.is_empty() {
             state.with_stack.clone()
         } else {
-            restore_captured_with_stack(
-                std::ptr::from_ref(func) as usize,
-                state.globals,
-            )
+            restore_captured_with_stack(std::ptr::from_ref(func) as usize, state.globals)
         }
     } else {
         Vec::new()
@@ -4037,10 +4034,7 @@ fn call_user_function(
         if !state.with_stack.is_empty() {
             state.with_stack.clone()
         } else {
-            restore_captured_with_stack(
-                std::ptr::from_ref(child_func) as usize,
-                state.globals,
-            )
+            restore_captured_with_stack(std::ptr::from_ref(child_func) as usize, state.globals)
         }
     } else {
         Vec::new()
@@ -8422,7 +8416,9 @@ fn dispatch_object_get_own_property_descriptor(
     // user functions) which are not real JsObjects but expose `.name` and
     // `.length` properties per the spec.
     if obj_val.tag() == JsTag::FunctionBytecode as i32 {
-        return Ok(build_function_value_descriptor(obj_val, &prop_name, runtime));
+        return Ok(build_function_value_descriptor(
+            obj_val, &prop_name, runtime,
+        ));
     }
 
     if !obj_val.is_object() {
@@ -8539,10 +8535,7 @@ fn make_data_descriptor(
     desc.set_property_by_name("value".to_owned(), value);
     desc.set_property_by_name("writable".to_owned(), JsValue::new_bool(writable));
     desc.set_property_by_name("enumerable".to_owned(), JsValue::new_bool(enumerable));
-    desc.set_property_by_name(
-        "configurable".to_owned(),
-        JsValue::new_bool(configurable),
-    );
+    desc.set_property_by_name("configurable".to_owned(), JsValue::new_bool(configurable));
     leak_object(runtime, desc)
 }
 
@@ -8552,13 +8545,7 @@ fn is_builtin_constant(builtin_id: usize, prop_name: &str) -> bool {
     if builtin_id == BuiltinFn::Math as usize {
         matches!(
             prop_name,
-            "PI" | "E"
-                | "LN2"
-                | "LN10"
-                | "LOG2E"
-                | "LOG10E"
-                | "SQRT2"
-                | "SQRT1_2"
+            "PI" | "E" | "LN2" | "LN10" | "LOG2E" | "LOG10E" | "SQRT2" | "SQRT1_2"
         )
     } else if builtin_id == BuiltinFn::Number as usize {
         matches!(
