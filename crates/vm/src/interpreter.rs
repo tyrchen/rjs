@@ -3932,6 +3932,26 @@ fn call_parsed_function(
     let globals = unsafe { &mut *state.globals };
     let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
 
+    // Export the caller's locals to globals so inner functions can access
+    // them via GetGlobal. This provides lightweight closure variable capture.
+    let caller_identity = state.func_identity;
+    let caller_local_names: &[String] = if caller_identity >= CLOSURE_PTR_THRESHOLD {
+        let caller_func: &ParsedFunction = unsafe { &*(caller_identity as *const ParsedFunction) };
+        &caller_func.local_names
+    } else {
+        &[]
+    };
+    let mut saved_locals: Vec<(String, Option<JsValue>)> = Vec::new();
+    for (i, name) in caller_local_names.iter().enumerate() {
+        if name.starts_with('.') || name.is_empty() {
+            continue;
+        }
+        if i < state.locals.len() {
+            let old = globals.insert(name.clone(), state.locals[i]);
+            saved_locals.push((name.clone(), old));
+        }
+    }
+
     let inherited_with_pf = if func.needs_with_scope {
         if !state.with_stack.is_empty() {
             state.with_stack.clone()
@@ -3969,7 +3989,33 @@ fn call_parsed_function(
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
 
+    // Sync caller locals back from the child's view — if the child
+    // modified a captured variable via SetGlobal, the parent local must
+    // see the updated value.
+    {
+        let globals_ref = unsafe { &*state.globals };
+        for (i, name) in caller_local_names.iter().enumerate() {
+            if name.starts_with('.') || name.is_empty() {
+                continue;
+            }
+            if i < state.locals.len()
+                && let Some(updated) = globals_ref.get(name)
+            {
+                state.locals[i] = *updated;
+            }
+        }
+    }
+
     let globals = unsafe { &mut *state.globals };
+    // Restore previously saved globals that were shadowed by caller locals.
+    for (name, old_val) in saved_locals {
+        if let Some(prev) = old_val {
+            globals.insert(name, prev);
+        } else {
+            globals.remove(&name);
+        }
+    }
+
     if let Some(prev) = old_arguments {
         globals.insert("arguments".to_owned(), prev);
     } else {
@@ -4028,6 +4074,25 @@ fn call_user_function(
     let globals = unsafe { &mut *state.globals };
     let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
 
+    // Export caller locals to globals for closure variable capture.
+    let caller_id_uf = state.func_identity;
+    let caller_names_uf: &[String] = if caller_id_uf >= CLOSURE_PTR_THRESHOLD {
+        let pf: &ParsedFunction = unsafe { &*(caller_id_uf as *const ParsedFunction) };
+        &pf.local_names
+    } else {
+        &[]
+    };
+    let mut saved_locals_uf: Vec<(String, Option<JsValue>)> = Vec::new();
+    for (i, name) in caller_names_uf.iter().enumerate() {
+        if name.starts_with('.') || name.is_empty() {
+            continue;
+        }
+        if i < state.locals.len() {
+            let old = globals.insert(name.clone(), state.locals[i]);
+            saved_locals_uf.push((name.clone(), old));
+        }
+    }
+
     // When called as obj.method(), pass the receiver as `this`.
     // When called as a bare function, use undefined (non-strict) or
     // inherit the outer this.
@@ -4076,7 +4141,30 @@ fn call_user_function(
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
 
+    // Sync captured locals back to parent.
+    {
+        let g = unsafe { &*state.globals };
+        for (i, name) in caller_names_uf.iter().enumerate() {
+            if name.starts_with('.') || name.is_empty() {
+                continue;
+            }
+            if i < state.locals.len()
+                && let Some(updated) = g.get(name)
+            {
+                state.locals[i] = *updated;
+            }
+        }
+    }
+
     let globals = unsafe { &mut *state.globals };
+    for (name, old_val) in saved_locals_uf {
+        if let Some(prev) = old_val {
+            globals.insert(name, prev);
+        } else {
+            globals.remove(&name);
+        }
+    }
+
     if let Some(prev) = old_arguments {
         globals.insert("arguments".to_owned(), prev);
     } else {
@@ -6238,7 +6326,7 @@ fn dispatch_array_push(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, J
     let mut len = get_array_length(obj);
     for arg in args {
         obj.set_property_by_name(len.to_string(), *arg);
-        len += 1;
+        len = len.saturating_add(1);
     }
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(len));
     Ok(JsValue::new_int(len))
@@ -6492,7 +6580,7 @@ fn dispatch_array_splice(
         obj.set_property_by_name((start + i as i32).to_string(), *item);
     }
 
-    let new_len = len + shift;
+    let new_len = len.saturating_add(shift);
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(new_len));
     Ok(build_array_from_vec(runtime, &deleted))
 }

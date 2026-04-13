@@ -510,6 +510,10 @@ pub struct ParsedFunction {
     /// Whether this function was defined inside a `with` block and needs
     /// to inherit the caller's with-scope chain at call time.
     pub needs_with_scope: bool,
+    /// Local variable names indexed by slot, for closure variable capture.
+    /// Inner functions access outer locals via `GetGlobal(name)`, so we
+    /// need to export the caller's locals to the globals map at call time.
+    pub local_names: Vec<String>,
     /// Template-strings table for tagged template literals. Each entry holds
     /// the cooked and raw strings for one call site, indexed by
     /// `Op::TemplateObject` operands.
@@ -840,6 +844,7 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: false,
             template_entries: std::mem::take(&mut self.template_entries),
+            local_names: self.locals.iter().map(|l| l.name.clone()).collect(),
         })
     }
 
@@ -3094,6 +3099,7 @@ impl<'src> Parser<'src> {
             self.emit_op(ret_op);
         }
 
+        let local_names = self.locals.iter().map(|l| l.name.clone()).collect();
         #[allow(clippy::cast_possible_truncation)]
         let func = ParsedFunction {
             bytecode: std::mem::take(&mut self.bytecode),
@@ -3113,6 +3119,7 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: parent_had_with,
             template_entries: std::mem::take(&mut self.template_entries),
+            local_names,
         };
 
         // Restore outer state
@@ -3358,6 +3365,7 @@ impl<'src> Parser<'src> {
             self.emit_op(Op::Return);
         }
 
+        let local_names_fn = self.locals.iter().map(|l| l.name.clone()).collect();
         #[allow(clippy::cast_possible_truncation)]
         let func = ParsedFunction {
             bytecode: std::mem::take(&mut self.bytecode),
@@ -3377,6 +3385,7 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: parent_had_with_fn,
             template_entries: std::mem::take(&mut self.template_entries),
+            local_names: local_names_fn,
         };
 
         // Restore outer state
@@ -4262,6 +4271,7 @@ impl<'src> Parser<'src> {
             self.emit_op(Op::Return);
         }
 
+        let local_names_cls = self.locals.iter().map(|l| l.name.clone()).collect();
         let func = ParsedFunction {
             bytecode: std::mem::take(&mut self.bytecode),
             constants: std::mem::take(&mut self.constants),
@@ -4280,6 +4290,7 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: false,
             template_entries: std::mem::take(&mut self.template_entries),
+            local_names: local_names_cls,
         };
 
         // Restore outer state
@@ -4336,6 +4347,7 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::LoadUndefined);
         self.emit_op(Op::Return);
 
+        let local_names_init = self.locals.iter().map(|l| l.name.clone()).collect();
         let func = ParsedFunction {
             bytecode: std::mem::take(&mut self.bytecode),
             constants: std::mem::take(&mut self.constants),
@@ -4354,6 +4366,7 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: false,
             template_entries: std::mem::take(&mut self.template_entries),
+            local_names: local_names_init,
         };
 
         // Restore outer state
@@ -4481,6 +4494,7 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::LoadUndefined);
         self.emit_op(Op::Return);
 
+        let local_names_fi = self.locals.iter().map(|l| l.name.clone()).collect();
         let func = ParsedFunction {
             bytecode: std::mem::take(&mut self.bytecode),
             constants: std::mem::take(&mut self.constants),
@@ -4499,6 +4513,7 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: false,
             template_entries: std::mem::take(&mut self.template_entries),
+            local_names: local_names_fi,
         };
 
         self.bytecode = outer_bytecode;
@@ -4623,6 +4638,7 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::LoadUndefined);
         self.emit_op(Op::Return);
 
+        let local_names_si = self.locals.iter().map(|l| l.name.clone()).collect();
         let func = ParsedFunction {
             bytecode: std::mem::take(&mut self.bytecode),
             constants: std::mem::take(&mut self.constants),
@@ -4641,6 +4657,7 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: false,
             template_entries: std::mem::take(&mut self.template_entries),
+            local_names: local_names_si,
         };
 
         self.bytecode = outer_bytecode;
@@ -6481,6 +6498,7 @@ impl<'src> Parser<'src> {
             self.emit_op(ret_op);
         }
 
+        let local_names_arrow = self.locals.iter().map(|l| l.name.clone()).collect();
         #[allow(clippy::cast_possible_truncation)]
         let func = ParsedFunction {
             bytecode: std::mem::take(&mut self.bytecode),
@@ -6500,6 +6518,7 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: parent_had_with_gs,
             template_entries: std::mem::take(&mut self.template_entries),
+            local_names: local_names_arrow,
         };
 
         self.bytecode = outer_bytecode;
