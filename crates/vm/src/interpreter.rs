@@ -2137,7 +2137,12 @@ fn exec_set_prop(
                 state.stack.push(val);
                 return Ok(());
             }
-            // No setter defined - silently fail
+            // No setter defined - throw in strict mode, silently fail otherwise
+            if state.is_strict {
+                return Err(JsError::Type(format!(
+                    "Cannot set property '{name}' which has only a getter"
+                )));
+            }
             state.stack.push(val);
             return Ok(());
         }
