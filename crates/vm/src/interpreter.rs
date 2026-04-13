@@ -14330,9 +14330,15 @@ fn dispatch_reflect_construct(
 ) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let args_list = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    if !is_callable(target) {
+    let new_target = args.get(2).copied().unwrap_or(target);
+    if !is_constructor_value(target) {
         return Err(JsError::Type(
             "Reflect.construct: target is not a constructor".into(),
+        ));
+    }
+    if !is_constructor_value(new_target) {
+        return Err(JsError::Type(
+            "Reflect.construct: newTarget is not a constructor".into(),
         ));
     }
     let call_args = match obj_ref(args_list) {
@@ -14349,6 +14355,40 @@ fn dispatch_reflect_construct(
     } else {
         Ok(this_val)
     }
+}
+
+/// Check if a value is a constructor (can be used with `new`).
+/// Functions and class constructors are constructors; bound methods,
+/// arrow functions, and generator functions are not.
+fn is_constructor_value(val: JsValue) -> bool {
+    if val.tag() == JsTag::FunctionBytecode as i32 {
+        let idx = val.as_ptr().map_or(0, |p| p as usize);
+        // Bound methods are not constructors
+        if (BOUND_METHOD_MARKER..BOUND_METHOD_MARKER + 1024).contains(&idx) {
+            return false;
+        }
+        // Builtin constructors (Object, Array, etc.) are constructors
+        if idx >= BUILTIN_FN_MARKER {
+            let bid = idx - BUILTIN_FN_MARKER;
+            // Namespaces (Math, JSON, Reflect) are not constructors
+            return bid != BuiltinFn::Math as usize
+                && bid != BuiltinFn::Json as usize
+                && bid != BuiltinFn::Reflect as usize;
+        }
+        // User functions are generally constructors (unless they're arrow
+        // functions, but we don't track that separately yet).
+        return true;
+    }
+    if val.is_object() {
+        if let Some(ptr) = val.as_ptr() {
+            let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+            // Class constructors and closure functions are constructors
+            return obj.has_own_property_by_name("$$class_func_ptr")
+                || obj.has_own_property_by_name("$$class_ctor")
+                || obj.has_own_property_by_name("$$closure_func_ptr");
+        }
+    }
+    false
 }
 
 fn dispatch_reflect_define_property(
