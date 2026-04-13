@@ -8572,6 +8572,25 @@ fn is_builtin_constant(builtin_id: usize, prop_name: &str) -> bool {
                 | "NaN"
                 | "EPSILON"
         )
+    } else if builtin_id == BuiltinFn::Symbol as usize {
+        // Well-known symbols are non-writable, non-configurable.
+        matches!(
+            prop_name,
+            "iterator"
+                | "asyncIterator"
+                | "hasInstance"
+                | "toPrimitive"
+                | "toStringTag"
+                | "species"
+                | "isConcatSpreadable"
+                | "match"
+                | "replace"
+                | "search"
+                | "split"
+                | "unscopables"
+                | "dispose"
+                | "asyncDispose"
+        )
     } else {
         false
     }
