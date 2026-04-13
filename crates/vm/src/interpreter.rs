@@ -14379,14 +14379,14 @@ fn is_constructor_value(val: JsValue) -> bool {
         // functions, but we don't track that separately yet).
         return true;
     }
-    if val.is_object() {
-        if let Some(ptr) = val.as_ptr() {
-            let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-            // Class constructors and closure functions are constructors
-            return obj.has_own_property_by_name("$$class_func_ptr")
-                || obj.has_own_property_by_name("$$class_ctor")
-                || obj.has_own_property_by_name("$$closure_func_ptr");
-        }
+    if val.is_object()
+        && let Some(ptr) = val.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        // Class constructors and closure functions are constructors
+        return obj.has_own_property_by_name("$$class_func_ptr")
+            || obj.has_own_property_by_name("$$class_ctor")
+            || obj.has_own_property_by_name("$$closure_func_ptr");
     }
     false
 }
