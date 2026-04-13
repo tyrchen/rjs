@@ -92,11 +92,15 @@ struct DefaultBytecode {
 fn pattern_has_default(pattern: &BindingPattern) -> bool {
     match pattern {
         BindingPattern::Array { elements, .. } => elements.iter().any(|e| {
-            matches!(e, ArrayPatternElement::Element { default: Some(_), .. })
+            matches!(
+                e,
+                ArrayPatternElement::Element {
+                    default: Some(_),
+                    ..
+                }
+            )
         }),
-        BindingPattern::Object { properties, .. } => {
-            properties.iter().any(|p| p.default.is_some())
-        }
+        BindingPattern::Object { properties, .. } => properties.iter().any(|p| p.default.is_some()),
     }
 }
 
@@ -6397,9 +6401,9 @@ impl<'src> Parser<'src> {
         // destructuring-default bytecode references constant indices from the
         // outer scope.  Copy the outer constants into the inner pool so those
         // indices remain valid.
-        let has_destructuring_defaults = params.iter().any(|p| {
-            matches!(p, ParamSpec::Pattern(pat) if pattern_has_default(pat))
-        });
+        let has_destructuring_defaults = params
+            .iter()
+            .any(|p| matches!(p, ParamSpec::Pattern(pat) if pattern_has_default(pat)));
         if has_destructuring_defaults {
             self.constants = outer_constants.clone();
         }

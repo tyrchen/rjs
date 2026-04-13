@@ -3014,9 +3014,8 @@ fn exec_instanceof(state: &mut VmState<'_>) -> Result<(), JsError> {
     if lhs_is_func_tag && !lhs.is_object() {
         let rhs_builtin_id = extract_builtin_id(rhs);
         let lhs_builtin_id = extract_builtin_id(lhs);
-        let lhs_is_namespace = lhs_builtin_id.is_some_and(|id| {
-            id == BuiltinFn::Math as usize || id == BuiltinFn::Json as usize
-        });
+        let lhs_is_namespace = lhs_builtin_id
+            .is_some_and(|id| id == BuiltinFn::Math as usize || id == BuiltinFn::Json as usize);
         let result = match rhs_builtin_id {
             Some(id) if id == BuiltinFn::Object as usize => true,
             Some(id) if id == BuiltinFn::Function as usize => !lhs_is_namespace,
