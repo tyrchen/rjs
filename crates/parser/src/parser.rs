@@ -6364,10 +6364,7 @@ impl<'src> Parser<'src> {
             if depth == 0 {
                 // We just consumed ')' — check if next is '=>' with no
                 // line terminator (spec: [no LineTerminator here] =>).
-                if self.advance().is_ok()
-                    && !self.had_newline
-                    && self.current == Token::Arrow
-                {
+                if self.advance().is_ok() && !self.had_newline && self.current == Token::Arrow {
                     found_arrow = true;
                 }
                 break;
