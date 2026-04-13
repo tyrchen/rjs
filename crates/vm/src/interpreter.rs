@@ -15185,6 +15185,12 @@ fn exec_class_create(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result
     // Store the field init function index (will be set by ClassFieldInit if needed)
     ctor_obj.set_property_by_name("$$field_init".to_owned(), JsValue::new_int(-1));
 
+    // Set the class name from the ParsedFunction's name.
+    let func_name = &state.functions[ctor_func_idx].name;
+    if !func_name.is_empty() {
+        ctor_obj.set_property_by_name("name".to_owned(), make_string_value(func_name));
+    }
+
     // Create the prototype object
     let proto_shape = rjs_core::Shape::new(None);
     let proto_obj = JsObject::new(proto_shape, rjs_core::CLASS_OBJECT);
