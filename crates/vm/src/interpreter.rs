@@ -3125,7 +3125,23 @@ fn exec_typeof(state: &mut VmState<'_>) -> Result<(), JsError> {
         t if t == JsTag::Undefined as i32 => "undefined",
         t if t == JsTag::Null as i32 => "object", // typeof null === "object"
         t if t == JsTag::Bool as i32 => "boolean",
-        t if t == JsTag::FunctionBytecode as i32 => "function",
+        t if t == JsTag::FunctionBytecode as i32 => {
+            // Math, JSON, and Reflect are namespace objects, not functions.
+            let idx = a.as_ptr().map_or(0, |p| p as usize);
+            if idx >= BUILTIN_FN_MARKER {
+                let bid = idx - BUILTIN_FN_MARKER;
+                if bid == BuiltinFn::Math as usize
+                    || bid == BuiltinFn::Json as usize
+                    || bid == BuiltinFn::Reflect as usize
+                {
+                    "object"
+                } else {
+                    "function"
+                }
+            } else {
+                "function"
+            }
+        }
         t if t == JsTag::Int as i32 || t == JsTag::Float64 as i32 => "number",
         t if t == JsTag::String as i32 || t == JsTag::StringRope as i32 => "string",
         t if t == JsTag::Symbol as i32 => "symbol",
