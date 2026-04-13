@@ -1472,6 +1472,8 @@ fn exec_get_prop(
         // String property access: length, charAt, etc.
         if let Some(val) = resolve_string_method(obj_val, &name) {
             state.stack.push(val);
+        } else if name == "constructor" {
+            state.stack.push(make_builtin_fn_value(BuiltinFn::StringFn));
         } else {
             state.stack.push(JsValue::UNDEFINED);
         }
@@ -1503,6 +1505,8 @@ fn exec_get_prop(
         // Number property access (e.g., (42).toString(), (42).toFixed(2))
         if let Some(method_val) = resolve_number_method(&name) {
             state.stack.push(method_val);
+        } else if name == "constructor" {
+            state.stack.push(make_builtin_fn_value(BuiltinFn::Number));
         } else {
             state.stack.push(JsValue::UNDEFINED);
         }
@@ -1516,6 +1520,8 @@ fn exec_get_prop(
             state
                 .stack
                 .push(methods::make_method_value(MethodId::ValueOf));
+        } else if name == "constructor" {
+            state.stack.push(make_builtin_fn_value(BuiltinFn::Boolean));
         } else {
             state.stack.push(JsValue::UNDEFINED);
         }
@@ -11842,6 +11848,16 @@ fn create_error_object(runtime: &mut JsRuntime, error_type_id: usize, args: &[Js
             to_string(*msg)
         };
         obj.set_property_by_name("message".to_owned(), make_string_value(&msg_str));
+    }
+    // InstallErrorCause: if second arg is an object with "cause", set it.
+    if let Some(options) = args.get(1)
+        && options.is_object()
+        && let Some(opt_ptr) = options.as_ptr()
+    {
+        let opt_obj: &JsObject = unsafe { &*opt_ptr.cast::<JsObject>() };
+        if let Some(cause) = opt_obj.get_property_by_name("cause") {
+            obj.set_property_by_name("cause".to_owned(), cause);
+        }
     }
     // Set a stack property (simple string for compatibility)
     let stack_str = if msg_str.is_empty() {
