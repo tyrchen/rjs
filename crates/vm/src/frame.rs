@@ -53,6 +53,30 @@ impl VarRef {
     }
 }
 
+/// Magic number stored at the start of `ClosureState` to distinguish it
+/// from a raw `ParsedFunction` pointer at runtime.
+pub const CLOSURE_STATE_MAGIC: u64 = 0xC105_0BE5_CAFE_F00D;
+
+/// Runtime state for a closure instance. Pairs a `ParsedFunction` pointer
+/// with the VarRef array captured at closure-creation time. Each invocation
+/// of the enclosing function produces a fresh `ClosureState` with its own
+/// VarRef set, ensuring independent closure instances do not share bindings.
+///
+/// Heap-allocated and leaked so that the raw pointer stored in a `JsValue`
+/// remains valid for the lifetime of the runtime.
+#[derive(Debug)]
+#[repr(C)]
+pub struct ClosureState {
+    /// Magic number to identify this as a ClosureState (not a ParsedFunction).
+    /// Read via raw pointer cast in `resolve_closure_func`, not through field access.
+    #[allow(dead_code)]
+    pub magic: u64,
+    /// Pointer to the function definition (immutable, shared across instances).
+    pub func_ptr: usize,
+    /// VarRef cells captured by this closure instance.
+    pub var_refs: Vec<Rc<RefCell<VarRef>>>,
+}
+
 /// What kind of call a frame represents.
 ///
 /// Currently only `Script` and `Function` are ever constructed; the

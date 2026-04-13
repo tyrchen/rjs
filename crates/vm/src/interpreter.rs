@@ -14,7 +14,7 @@ use rjs_parser::{Op, ParsedFunction, Parser};
 use rjs_regexp::{CompiledRegExp, RegExpFlags};
 
 use crate::{
-    frame::{CallFrame, CatchHandler, FrameKind, HandlerKind, VarRef},
+    frame::{CallFrame, CatchHandler, ClosureState, FrameKind, HandlerKind, VarRef},
     methods::{
         self, BOUND_METHOD_MARKER, MethodId, array_join_impl, collect_array_elements,
         extract_method_id, get_array_length, make_method_value, resolve_array_static,
@@ -23,16 +23,6 @@ use crate::{
         resolve_string_method, resolve_string_static, value_to_number, value_to_string,
     },
 };
-
-thread_local! {
-    /// Storage for closure var_refs, keyed by the raw pointer address of the
-    /// `ParsedFunction` used as the closure identity. When `MakeClosure` creates
-    /// a closure with captured variables, the VarRef array is stored here.
-    /// When the closure is called, the var_refs are retrieved and installed on
-    /// the child frame.
-    static CLOSURE_VAR_REFS: RefCell<HashMap<usize, Vec<Rc<RefCell<VarRef>>>>> =
-        RefCell::new(HashMap::new());
-}
 
 /// The bytecode interpreter.
 ///
@@ -2041,8 +2031,8 @@ fn resolve_function_property(name: &str, func_idx: usize, state: &VmState<'_>) -
 /// Resolve the `name` property of a function value.
 fn resolve_function_name(func_idx: usize, state: &VmState<'_>) -> JsValue {
     if func_idx >= CLOSURE_PTR_THRESHOLD {
-        // SAFETY: pointer was produced by reify_func_value from a valid ParsedFunction.
-        let func: &ParsedFunction = unsafe { &*(func_idx as *const ParsedFunction) };
+        // SAFETY: pointer was produced by exec_make_closure/reify_func_value.
+        let func = unsafe { resolve_closure_func(func_idx) };
         if func.name.is_empty() {
             return make_string_value("");
         }
@@ -2072,8 +2062,8 @@ fn resolve_function_name(func_idx: usize, state: &VmState<'_>) -> JsValue {
 /// Resolve the `length` property of a function value.
 fn resolve_function_length(func_idx: usize, state: &VmState<'_>) -> JsValue {
     if func_idx >= CLOSURE_PTR_THRESHOLD {
-        // SAFETY: pointer was produced by reify_func_value from a valid ParsedFunction.
-        let func: &ParsedFunction = unsafe { &*(func_idx as *const ParsedFunction) };
+        // SAFETY: pointer was produced by exec_make_closure/reify_func_value.
+        let func = unsafe { resolve_closure_func(func_idx) };
         return JsValue::new_int(func.arg_count as i32);
     }
     // Bound method values carry their length in method_info.
@@ -3744,9 +3734,20 @@ fn exec_make_closure(state: &mut VmState<'_>) -> Result<(), JsError> {
                 }
             }
         }
-        CLOSURE_VAR_REFS.with(|map| {
-            map.borrow_mut().insert(func_ptr, closure_var_refs);
+        // Create a ClosureState that pairs the function pointer with the
+        // captured VarRefs. Each closure creation gets its own ClosureState,
+        // ensuring independent invocations do not share bindings.
+        let closure_state = Box::new(ClosureState {
+            magic: crate::frame::CLOSURE_STATE_MAGIC,
+            func_ptr,
+            var_refs: closure_var_refs,
         });
+        let cs_ptr = Box::into_raw(closure_state) as usize;
+        debug_assert!(cs_ptr >= CLOSURE_PTR_THRESHOLD);
+        #[allow(clippy::cast_possible_truncation)]
+        let val = JsValue::new_ptr(JsTag::FunctionBytecode, cs_ptr as *mut u8);
+        state.stack.push(val);
+        return Ok(());
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -4061,20 +4062,44 @@ fn call_reified_closure(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    // SAFETY: ptr_val is a pointer to a ParsedFunction that was created by
-    // reify_func_value from a valid function reference.
-    let func: &ParsedFunction = unsafe { &*(ptr_val as *const ParsedFunction) };
+    // Check if this is a ClosureState (with captured VarRefs) or a bare
+    // ParsedFunction pointer by reading the magic number at the start.
+    // SAFETY: ptr_val is either a ClosureState or a ParsedFunction, both
+    // produced by exec_make_closure from valid heap allocations.
+    let maybe_magic = unsafe { *(ptr_val as *const u64) };
+    let (func, var_refs) = if maybe_magic == crate::frame::CLOSURE_STATE_MAGIC {
+        let cs: &ClosureState = unsafe { &*(ptr_val as *const ClosureState) };
+        let func: &ParsedFunction = unsafe { &*(cs.func_ptr as *const ParsedFunction) };
+        (func, Some(cs.var_refs.clone()))
+    } else {
+        let func: &ParsedFunction = unsafe { &*(ptr_val as *const ParsedFunction) };
+        (func, None)
+    };
     // Sync parent frame's locals to any VarRefs before entering the closure.
     // This ensures the closure sees the most recent values of captured variables.
     sync_local_var_refs(state);
-    // Retrieve captured VarRefs for this closure (if any).
-    let var_refs = CLOSURE_VAR_REFS.with(|map| map.borrow().get(&ptr_val).cloned());
     let result =
         call_parsed_function_with_var_refs(func, this_val, args, var_refs, state, ctx, runtime);
     // After the closure returns, sync VarRef values back to parent locals
     // in case the closure mutated a captured variable.
     sync_var_refs_to_locals(state);
     result
+}
+
+/// Resolve a reified closure pointer to a `ParsedFunction` reference.
+/// Handles both bare `ParsedFunction` pointers and `ClosureState` wrappers.
+///
+/// # Safety
+///
+/// `ptr_val` must be a valid pointer produced by `exec_make_closure`.
+unsafe fn resolve_closure_func(ptr_val: usize) -> &'static ParsedFunction {
+    let maybe_magic = unsafe { *(ptr_val as *const u64) };
+    if maybe_magic == crate::frame::CLOSURE_STATE_MAGIC {
+        let cs: &ClosureState = unsafe { &*(ptr_val as *const ClosureState) };
+        unsafe { &*(cs.func_ptr as *const ParsedFunction) }
+    } else {
+        unsafe { &*(ptr_val as *const ParsedFunction) }
+    }
 }
 
 /// Call a `ParsedFunction` with optional captured VarRefs from a closure.
@@ -15557,9 +15582,9 @@ fn call_constructor_with_this(
         // Reified absolute pointer — always safe to call, regardless of the
         // caller's function table.
         if func_idx >= CLOSURE_PTR_THRESHOLD {
-            // SAFETY: the pointer was produced by `reify_func_value` and
-            // references a `ParsedFunction` that outlives this call.
-            let func: &ParsedFunction = unsafe { &*(func_idx as *const ParsedFunction) };
+            // SAFETY: the pointer was produced by `exec_make_closure` and
+            // references either a `ParsedFunction` or a `ClosureState`.
+            let func = unsafe { resolve_closure_func(func_idx) };
             return call_parsed_function_with_this(func, this_val, args, state, ctx, runtime);
         }
         if func_idx < state.functions.len() {
