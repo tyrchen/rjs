@@ -9871,7 +9871,7 @@ fn call_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<
         }
         id if id == BuiltinFn::Array as usize => {
             // Array() as function behaves identically to new Array()
-            Ok(construct_array(runtime, args))
+            construct_array(runtime, args)
         }
         id if id == BuiltinFn::Function as usize => new_function_constructor(runtime, args),
         id if id == BuiltinFn::RegExp as usize => construct_regexp(runtime, args),
@@ -10222,7 +10222,7 @@ fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<J
             let obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
             Ok(leak_object(runtime, obj))
         }
-        id if id == BuiltinFn::Array as usize => Ok(construct_array(runtime, args)),
+        id if id == BuiltinFn::Array as usize => construct_array(runtime, args),
         id if id == BuiltinFn::Boolean as usize => {
             // new Boolean(val) creates a wrapper object
             let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
@@ -11993,9 +11993,9 @@ fn parse_float_prefix_len(s: &str) -> usize {
 /// - `Array()` -> empty array
 /// - `Array(n)` where n is a number -> array with length n (no elements)
 /// - `Array(a, b, c)` -> array `[a, b, c]`
-fn construct_array(runtime: &mut JsRuntime, args: &[JsValue]) -> JsValue {
+fn construct_array(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
     if args.is_empty() {
-        return create_empty_array(runtime);
+        return Ok(create_empty_array(runtime));
     }
     if args.len() == 1 {
         let arg = args[0];
@@ -12006,21 +12006,20 @@ fn construct_array(runtime: &mut JsRuntime, args: &[JsValue]) -> JsValue {
             let len = n as u32;
             // Check for valid array length
             if f64::from(len) != n || n < 0.0 {
-                // RangeError for invalid array length - just create empty for now
-                return create_empty_array(runtime);
+                return Err(JsError::Range("Invalid array length".into()));
             }
             let shape = rjs_core::Shape::new(None);
             let data = rjs_core::ObjectData::Array { length: len };
             let mut obj = rjs_core::JsObject::with_data(shape, rjs_core::CLASS_ARRAY, data);
             #[allow(clippy::cast_possible_wrap)]
             obj.set_property_by_name("length".to_owned(), JsValue::new_int(len as i32));
-            return leak_object(runtime, obj);
+            return Ok(leak_object(runtime, obj));
         }
         // Single non-number argument: create array with that element
-        return build_array_from_vec(runtime, args);
+        return Ok(build_array_from_vec(runtime, args));
     }
     // Multiple arguments: create array with those elements
-    build_array_from_vec(runtime, args)
+    Ok(build_array_from_vec(runtime, args))
 }
 
 /// Create an empty JavaScript array object.
