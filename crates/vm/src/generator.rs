@@ -210,6 +210,8 @@ pub fn resume_generator(
         pending_abrupt_jump: None,
         template_entries: saved.template_entries,
         func_identity: saved.func_identity,
+        var_refs: Vec::new(),
+        local_var_refs: Vec::new(),
     };
 
     let result = crate::interpreter::run_vm_loop(&mut frame, ctx, runtime);
@@ -317,6 +319,8 @@ pub fn resume_generator_abrupt(
         pending_abrupt_jump: None,
         template_entries: saved.template_entries,
         func_identity: saved.func_identity,
+        var_refs: Vec::new(),
+        local_var_refs: Vec::new(),
     };
 
     let result = crate::interpreter::run_vm_loop(&mut frame, ctx, runtime);

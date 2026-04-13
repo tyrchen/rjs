@@ -17,10 +17,41 @@
 //! (~line 17800) — a single giant function whose locals are conceptually
 //! this struct.
 
-use std::collections::HashMap;
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use rjs_core::JsValue;
 use rjs_parser::{ParsedFunction, TemplateEntry};
+
+/// Indirection cell for a captured variable.
+///
+/// While the declaring scope is live, the VarRef holds the value directly.
+/// Multiple closures can share the same `VarRef` via `Rc<RefCell<VarRef>>`,
+/// ensuring mutations are visible across all closures that captured the
+/// same binding.
+///
+/// QuickJS reference: `JSVarRef` in `quickjs.h`.
+#[derive(Debug, Clone)]
+pub struct VarRef {
+    /// The current value of the captured variable.
+    pub value: JsValue,
+}
+
+impl VarRef {
+    /// Create a new VarRef with the given initial value.
+    pub fn new(value: JsValue) -> Self {
+        Self { value }
+    }
+
+    /// Read the current value.
+    pub fn get(&self) -> JsValue {
+        self.value
+    }
+
+    /// Write a new value.
+    pub fn set(&mut self, val: JsValue) {
+        self.value = val;
+    }
+}
 
 /// What kind of call a frame represents.
 ///
@@ -134,4 +165,12 @@ pub struct CallFrame<'a> {
     /// the template object cache key. Set to the pointer address of the
     /// `ParsedFunction` that owns this frame's bytecode.
     pub func_identity: usize,
+    /// VarRef cells for this closure. Populated by `MakeClosure` from the
+    /// parent frame's locals or the parent closure's own `var_refs`. Each
+    /// entry corresponds to a `ClosureVarDesc` in the `ParsedFunction`.
+    pub var_refs: Vec<Rc<RefCell<VarRef>>>,
+    /// VarRef cells created for captured locals in this frame. Indexed by
+    /// local slot index. `None` if that local is not (yet) captured.
+    /// Lazily populated when `MakeClosure` creates a VarRef for a local.
+    pub local_var_refs: Vec<Option<Rc<RefCell<VarRef>>>>,
 }

@@ -456,6 +456,17 @@ pub enum Op {
     /// globals). 5 bytes: `[op] [u32 atom]`.
     WithPutVar = 161,
 
+    /// Load a closure variable (VarRef): `GetVarRef <u16 index>`.
+    /// The index refers to the closure's `closure_vars` array. At runtime
+    /// this reads through the VarRef indirection cell.
+    GetVarRef = 170,
+    /// Store into a closure variable (VarRef): `SetVarRef <u16 index>`.
+    /// Pops value from the stack, writes through the VarRef cell, and
+    /// pushes the value back (like `SetLocal`).
+    SetVarRef = 171,
+    /// Store into a closure variable without keeping on stack: `PutVarRef <u16 index>`.
+    PutVarRef = 172,
+
     /// Halt execution (end of script).
     Halt = 255,
 }
@@ -469,6 +480,23 @@ pub struct TemplateEntry {
     pub cooked: Vec<Option<String>>,
     /// The raw strings (escape text preserved literally).
     pub raw: Vec<String>,
+}
+
+/// Describes how a closure variable is captured from an enclosing scope.
+///
+/// Each entry in a function's `closure_vars` array represents one variable
+/// that the function accesses from an outer scope. At runtime, these are
+/// resolved into `VarRef` indirection cells.
+#[derive(Debug, Clone)]
+pub struct ClosureVarDesc {
+    /// The variable name (for debugging/error messages).
+    pub name: String,
+    /// Whether this variable comes from the immediate parent's locals
+    /// (`true`) or from the parent's own closure vars (`false`, transitive).
+    pub is_local: bool,
+    /// For `is_local=true`: the local slot index in the parent function.
+    /// For `is_local=false`: the `closure_vars` index in the parent function.
+    pub parent_idx: u16,
 }
 
 /// Output of parsing a function or script.
@@ -514,6 +542,13 @@ pub struct ParsedFunction {
     /// the cooked and raw strings for one call site, indexed by
     /// `Op::TemplateObject` operands.
     pub template_entries: Vec<TemplateEntry>,
+    /// Closure variable descriptors for variables captured from enclosing scopes.
+    /// Each entry describes one captured variable and how to resolve it at runtime.
+    pub closure_vars: Vec<ClosureVarDesc>,
+    /// Bitmap indicating which local slots are captured by at least one inner
+    /// function. Indexed by local slot index; `true` means the local needs a
+    /// VarRef indirection cell at runtime.
+    pub captured_locals: Vec<bool>,
 }
 
 /// Information about a declared local variable.
@@ -840,6 +875,8 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: false,
             template_entries: std::mem::take(&mut self.template_entries),
+            closure_vars: Vec::new(),
+            captured_locals: Vec::new(),
         })
     }
 
@@ -3139,6 +3176,8 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: parent_had_with,
             template_entries: std::mem::take(&mut self.template_entries),
+            closure_vars: Vec::new(),
+            captured_locals: Vec::new(),
         };
 
         // Restore outer state
@@ -3403,6 +3442,8 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: parent_had_with_fn,
             template_entries: std::mem::take(&mut self.template_entries),
+            closure_vars: Vec::new(),
+            captured_locals: Vec::new(),
         };
 
         // Restore outer state
@@ -4308,6 +4349,8 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: false,
             template_entries: std::mem::take(&mut self.template_entries),
+            closure_vars: Vec::new(),
+            captured_locals: Vec::new(),
         };
 
         // Restore outer state
@@ -4382,6 +4425,8 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: false,
             template_entries: std::mem::take(&mut self.template_entries),
+            closure_vars: Vec::new(),
+            captured_locals: Vec::new(),
         };
 
         // Restore outer state
@@ -4527,6 +4572,8 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: false,
             template_entries: std::mem::take(&mut self.template_entries),
+            closure_vars: Vec::new(),
+            captured_locals: Vec::new(),
         };
 
         self.bytecode = outer_bytecode;
@@ -4669,6 +4716,8 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: false,
             template_entries: std::mem::take(&mut self.template_entries),
+            closure_vars: Vec::new(),
+            captured_locals: Vec::new(),
         };
 
         self.bytecode = outer_bytecode;
@@ -6529,6 +6578,8 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: parent_had_with_gs,
             template_entries: std::mem::take(&mut self.template_entries),
+            closure_vars: Vec::new(),
+            captured_locals: Vec::new(),
         };
 
         self.bytecode = outer_bytecode;
@@ -6734,6 +6785,25 @@ impl<'src> Parser<'src> {
             // Recover the property name from the constant we just emitted
             accessor.to_string()
         };
+        // Validate getter has no params, setter has exactly one param.
+        if accessor == "get" {
+            // Peek: expect ( )
+            if self.check(&Token::LParen) {
+                let saved_pos = self.lexer.save_pos();
+                let saved_current = self.current.clone();
+                let saved_prev = self.previous.clone();
+                let saved_nl = self.had_newline;
+                self.advance()?; // skip (
+                if !self.check(&Token::RParen) {
+                    return Err(self.error("getter must have zero parameters"));
+                }
+                // Restore and let parse_method_body handle normal parsing
+                self.lexer.restore_pos(saved_pos);
+                self.current = saved_current;
+                self.previous = saved_prev;
+                self.had_newline = saved_nl;
+            }
+        }
         let func = self.parse_method_body(&func_name, false, false)?;
         let func_idx = self.functions.len();
         self.functions.push(func);

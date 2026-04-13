@@ -279,6 +279,8 @@ impl Interpreter {
             pending_abrupt_jump: None,
             template_entries: &func.template_entries,
             func_identity: std::ptr::from_ref(func) as usize,
+            var_refs: Vec::new(),
+            local_var_refs: Vec::new(),
         };
 
         let result = run_vm_loop(&mut state, ctx, runtime);
@@ -642,6 +644,13 @@ fn dispatch_op(
         Some(Op::Regexp) => exec_regexp(state, runtime)?,
         Some(Op::WithGetVar) => exec_with_get_var(state, ctx, runtime)?,
         Some(Op::WithPutVar) => exec_with_put_var(state, ctx, runtime)?,
+        // VarRef opcodes are reserved for future closure-variable support.
+        // They should not be emitted by the parser yet.
+        Some(Op::GetVarRef) | Some(Op::SetVarRef) | Some(Op::PutVarRef) => {
+            return Err(JsError::Internal(
+                "VarRef opcodes are not yet implemented".into(),
+            ));
+        }
         None => {
             return Err(JsError::Internal(format!(
                 "unknown opcode: {op_byte} at pc {}",
@@ -768,6 +777,9 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         152 => Some(Op::ForInKeys),
         160 => Some(Op::WithGetVar),
         161 => Some(Op::WithPutVar),
+        170 => Some(Op::GetVarRef),
+        171 => Some(Op::SetVarRef),
+        172 => Some(Op::PutVarRef),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -2543,6 +2555,8 @@ fn call_user_function_with_this(
         pending_abrupt_jump: None,
         template_entries: &child_func.template_entries,
         func_identity: std::ptr::from_ref(child_func) as usize,
+        var_refs: Vec::new(),
+        local_var_refs: Vec::new(),
     };
 
     run_vm_loop(&mut child_state, ctx, runtime)
@@ -3991,6 +4005,8 @@ fn call_parsed_function(
         pending_abrupt_jump: None,
         template_entries: &func.template_entries,
         func_identity: std::ptr::from_ref(func) as usize,
+        var_refs: Vec::new(),
+        local_var_refs: Vec::new(),
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -4098,6 +4114,8 @@ fn call_user_function(
         pending_abrupt_jump: None,
         template_entries: &child_func.template_entries,
         func_identity: std::ptr::from_ref(child_func) as usize,
+        var_refs: Vec::new(),
+        local_var_refs: Vec::new(),
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -9784,6 +9802,8 @@ fn call_eval(
         pending_abrupt_jump: None,
         template_entries: &func.template_entries,
         func_identity: std::ptr::from_ref(&func) as usize,
+        var_refs: Vec::new(),
+        local_var_refs: Vec::new(),
     };
 
     run_vm_loop(&mut eval_state, ctx, runtime)
@@ -12117,6 +12137,8 @@ fn exec_call_new(
             pending_abrupt_jump: None,
             template_entries: &child_func.template_entries,
             func_identity: std::ptr::from_ref(child_func) as usize,
+            var_refs: Vec::new(),
+            local_var_refs: Vec::new(),
         };
 
         let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -12291,6 +12313,8 @@ fn exec_call_new_spread(
             pending_abrupt_jump: None,
             template_entries: &child_func.template_entries,
             func_identity: std::ptr::from_ref(child_func) as usize,
+            var_refs: Vec::new(),
+            local_var_refs: Vec::new(),
         };
         let result = run_vm_loop(&mut child_state, ctx, runtime);
         let globals = unsafe { &mut *state.globals };
@@ -15450,6 +15474,8 @@ fn call_parsed_function_with_this(
         pending_abrupt_jump: None,
         template_entries: &func.template_entries,
         func_identity: std::ptr::from_ref(func) as usize,
+        var_refs: Vec::new(),
+        local_var_refs: Vec::new(),
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -15762,6 +15788,8 @@ fn exec_class_field_init(
             pending_abrupt_jump: None,
             template_entries: &init_func.template_entries,
             func_identity: std::ptr::from_ref(init_func) as usize,
+            var_refs: Vec::new(),
+            local_var_refs: Vec::new(),
         };
         let _ = run_vm_loop(&mut init_state, ctx, runtime);
     }
