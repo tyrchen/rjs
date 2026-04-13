@@ -1991,6 +1991,12 @@ fn resolve_function_name(func_idx: usize, state: &VmState<'_>) -> JsValue {
         }
         return make_string_value(&func.name);
     }
+    // Builtin constructors/namespaces (e.g., TypeError, Array, Object).
+    if func_idx >= BUILTIN_FN_MARKER {
+        let builtin_id = func_idx - BUILTIN_FN_MARKER;
+        let name = builtin_constructor_name(builtin_id);
+        return make_string_value(name);
+    }
     // Bound method values carry their name in method_info.
     if let Some(mid) = extract_method_id_from_idx(func_idx) {
         let (name, _) = methods::method_info(mid);
@@ -3615,10 +3621,13 @@ fn exec_make_closure(state: &mut VmState<'_>) -> Result<(), JsError> {
         globals.insert(count_key, JsValue::new_int(state.with_stack.len() as i32));
     }
 
-    // Encode the function index using the FunctionBytecode tag so the
-    // interpreter can look it up on Call.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let val = JsValue::new_ptr(JsTag::FunctionBytecode, func_idx as usize as *mut u8);
+    // Reify the function as a direct pointer to the ParsedFunction so it
+    // can be called from any scope (not just the defining scope).
+    // This is critical for closures passed across function boundaries.
+    let func_ptr = std::ptr::from_ref(&state.functions[func_idx as usize]) as usize;
+    debug_assert!(func_ptr >= CLOSURE_PTR_THRESHOLD);
+    #[allow(clippy::cast_possible_truncation)]
+    let val = JsValue::new_ptr(JsTag::FunctionBytecode, func_ptr as *mut u8);
     state.stack.push(val);
     Ok(())
 }
@@ -10928,6 +10937,11 @@ fn dispatch_ta_for_each(
 ) -> Result<JsValue, JsError> {
     let (obj, _kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(callback) {
+        return Err(JsError::Type(
+            "TypedArray.prototype.forEach callback is not a function".into(),
+        ));
+    }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in 0..length {
         let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
@@ -10950,6 +10964,11 @@ fn dispatch_ta_map(
 ) -> Result<JsValue, JsError> {
     let (obj, kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(callback) {
+        return Err(JsError::Type(
+            "TypedArray.prototype.map callback is not a function".into(),
+        ));
+    }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let byte_len = length * kind.element_size();
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -10977,6 +10996,11 @@ fn dispatch_ta_filter(
 ) -> Result<JsValue, JsError> {
     let (obj, kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(callback) {
+        return Err(JsError::Type(
+            "TypedArray.prototype.filter callback is not a function".into(),
+        ));
+    }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let mut kept = Vec::new();
     for i in 0..length {
@@ -11010,6 +11034,11 @@ fn dispatch_ta_reduce(
 ) -> Result<JsValue, JsError> {
     let (obj, _kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(callback) {
+        return Err(JsError::Type(
+            "TypedArray.prototype.reduce callback is not a function".into(),
+        ));
+    }
     let has_initial = args.len() >= 2;
     let mut acc;
     let start;
@@ -11053,6 +11082,11 @@ fn dispatch_ta_reduce_right(
 ) -> Result<JsValue, JsError> {
     let (obj, _kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(callback) {
+        return Err(JsError::Type(
+            "TypedArray.prototype.reduceRight callback is not a function".into(),
+        ));
+    }
     let has_initial = args.len() >= 2;
     let mut acc;
     let start;
@@ -11096,6 +11130,9 @@ fn dispatch_ta_every(
 ) -> Result<JsValue, JsError> {
     let (obj, _kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(callback) {
+        return Err(JsError::Type("callback is not a function".into()));
+    }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in 0..length {
         let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
@@ -11121,6 +11158,9 @@ fn dispatch_ta_some(
 ) -> Result<JsValue, JsError> {
     let (obj, _kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(callback) {
+        return Err(JsError::Type("callback is not a function".into()));
+    }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in 0..length {
         let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
@@ -11146,6 +11186,9 @@ fn dispatch_ta_find(
 ) -> Result<JsValue, JsError> {
     let (obj, _kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(callback) {
+        return Err(JsError::Type("callback is not a function".into()));
+    }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in 0..length {
         let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
@@ -11171,6 +11214,9 @@ fn dispatch_ta_find_index(
 ) -> Result<JsValue, JsError> {
     let (obj, _kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(callback) {
+        return Err(JsError::Type("callback is not a function".into()));
+    }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in 0..length {
         let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
@@ -11196,6 +11242,9 @@ fn dispatch_ta_find_last(
 ) -> Result<JsValue, JsError> {
     let (obj, _kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(callback) {
+        return Err(JsError::Type("callback is not a function".into()));
+    }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in (0..length).rev() {
         let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
@@ -11221,6 +11270,9 @@ fn dispatch_ta_find_last_index(
 ) -> Result<JsValue, JsError> {
     let (obj, _kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(callback) {
+        return Err(JsError::Type("callback is not a function".into()));
+    }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in (0..length).rev() {
         let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
@@ -11754,6 +11806,12 @@ fn create_error_object(runtime: &mut JsRuntime, error_type_id: usize, args: &[Js
     // Set the name property
     let name = error_builtin_name(error_type_id);
     obj.set_property_by_name("name".to_owned(), make_string_value(name));
+    // Set constructor to the builtin error constructor so that
+    // `(new TypeError()).constructor === TypeError` holds.
+    let marker = BUILTIN_FN_MARKER + error_type_id;
+    #[allow(clippy::cast_possible_truncation)]
+    let ctor = JsValue::new_ptr(JsTag::FunctionBytecode, marker as *mut u8);
+    obj.set_property_by_name("constructor".to_owned(), ctor);
     let mut msg_str = String::new();
     if let Some(msg) = args.first()
         && !msg.is_undefined()

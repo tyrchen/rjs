@@ -26,6 +26,32 @@ const MINIMAL_HARNESS: &str = concat!(
     "function Test262Error(message) { this.message = message; }\n",
     "function assert(condition, message) { if (!condition) { throw new Test262Error(message || \
      \"assertion failed\"); } }\n",
+    "assert._isSameValue = function(a, b) { if (a === b) { return a !== 0 || 1 / a === 1 / b; } \
+     return a !== a && b !== b; };\n",
+    "assert._toString = function(value) { try { return String(value); } catch(e) { return \
+     Object.prototype.toString.call(value); } };\n",
+    "assert.sameValue = function(actual, expected, message) { if (assert._isSameValue(actual, \
+     expected)) return; if (message === undefined) message = ''; else message += ' '; message += \
+     'Expected SameValue(\\xab' + assert._toString(actual) + '\\xbb, \\xab' + \
+     assert._toString(expected) + '\\xbb) to be true'; throw new Test262Error(message); };\n",
+    "assert.notSameValue = function(actual, unexpected, message) { if \
+     (!assert._isSameValue(actual, unexpected)) return; if (message === undefined) message = ''; \
+     else message += ' '; message += 'Expected not SameValue'; throw new Test262Error(message); \
+     };\n",
+    "assert.throws = function(expectedErrorConstructor, func, message) { if (typeof func !== \
+     'function') { throw new Test262Error('assert.throws requires two arguments'); } if (message \
+     === undefined) message = ''; else message += ' '; try { func(); } catch(thrown) { if (typeof \
+     thrown !== 'object' || thrown === null) { message += 'Thrown value was not an object!'; \
+     throw new Test262Error(message); } else if (thrown.constructor !== expectedErrorConstructor) \
+     { message += 'Expected a ' + expectedErrorConstructor.name + ' but got a ' + \
+     thrown.constructor.name; throw new Test262Error(message); } return; } message += 'Expected a \
+     ' + expectedErrorConstructor.name + ' to be thrown but no exception was thrown at all'; \
+     throw new Test262Error(message); };\n",
+    "assert.compareArray = function(actual, expected, message) { if (actual.length !== \
+     expected.length) { throw new Test262Error((message || '') + ' array lengths differ: ' + \
+     actual.length + ' vs ' + expected.length); } for (var i = 0; i < actual.length; i++) { if \
+     (!assert._isSameValue(actual[i], expected[i])) { throw new Test262Error((message || '') + ' \
+     array element ' + i + ' differs'); } } };\n",
     "function $ERROR(message) { throw new Test262Error(message); }\n",
     "var $$test262_failed = undefined;\n",
     "function $DONE(err) { if (err !== undefined) { $$test262_failed = err; } }\n",
@@ -137,6 +163,7 @@ fn build_harness(includes: &[String], cache: &HashMap<String, String>) -> String
     /// Harness files whose functionality is already provided by `MINIMAL_HARNESS`.
     const COVERED_BY_MINIMAL: &[&str] = &[
         "sta.js",
+        "assert.js",
         "propertyHelper.js",
         "compareArray.js",
         "testTypedArray.js",
