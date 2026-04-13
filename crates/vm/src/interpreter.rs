@@ -3948,7 +3948,7 @@ fn dispatch_any_callable(
         let result = call_user_function(func_idx, &args, state, ctx, runtime)?;
         state.stack.push(result);
     } else {
-        state.stack.push(JsValue::UNDEFINED);
+        return Err(JsError::Type("not a function".into()));
     }
     Ok(())
 }
@@ -4046,8 +4046,8 @@ fn exec_call(
         let result = call_user_function(func_idx, &args, state, ctx, runtime)?;
         state.stack.push(result);
     } else {
-        // Not a callable value: push undefined (lenient for now)
-        state.stack.push(JsValue::UNDEFINED);
+        // Not a callable value: throw TypeError per spec
+        return Err(JsError::Type("not a function".into()));
     }
     Ok(())
 }
@@ -13211,7 +13211,7 @@ fn invoke_callable(
         }
         return call_user_function_with_this(func_idx, args, this_val, state, ctx, runtime);
     }
-    Ok(JsValue::UNDEFINED)
+    Err(JsError::Type("not a function".into()))
 }
 
 fn dispatch_promise_then(
