@@ -197,4 +197,6 @@ pub struct CallFrame<'a> {
     /// local slot index. `None` if that local is not (yet) captured.
     /// Lazily populated when `MakeClosure` creates a VarRef for a local.
     pub local_var_refs: Vec<Option<Rc<RefCell<VarRef>>>>,
+    /// Whether this frame is executing in strict mode.
+    pub is_strict: bool,
 }

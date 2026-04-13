@@ -63,6 +63,8 @@ pub struct SavedGeneratorFrame {
     /// Saved `arguments` object for this generator call. Set up at creation
     /// time and installed into globals on each resume.
     pub arguments_obj: JsValue,
+    /// Whether this generator was defined in strict mode.
+    pub is_strict: bool,
 }
 
 impl SavedGeneratorFrame {
@@ -102,6 +104,7 @@ impl SavedGeneratorFrame {
             },
             func_identity: std::ptr::from_ref(func) as usize,
             arguments_obj,
+            is_strict: func.is_strict,
         }
     }
 }
@@ -212,6 +215,7 @@ pub fn resume_generator(
         func_identity: saved.func_identity,
         var_refs: Vec::new(),
         local_var_refs: Vec::new(),
+        is_strict: saved.is_strict,
     };
 
     let result = crate::interpreter::run_vm_loop(&mut frame, ctx, runtime);
@@ -321,6 +325,7 @@ pub fn resume_generator_abrupt(
         func_identity: saved.func_identity,
         var_refs: Vec::new(),
         local_var_refs: Vec::new(),
+        is_strict: saved.is_strict,
     };
 
     let result = crate::interpreter::run_vm_loop(&mut frame, ctx, runtime);

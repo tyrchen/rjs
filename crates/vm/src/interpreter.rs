@@ -281,6 +281,7 @@ impl Interpreter {
             func_identity: std::ptr::from_ref(func) as usize,
             var_refs: Vec::new(),
             local_var_refs: Vec::new(),
+            is_strict: func.is_strict,
         };
 
         let result = run_vm_loop(&mut state, ctx, runtime);
@@ -2116,22 +2117,35 @@ fn exec_set_prop(
             return Ok(());
         }
         let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
-        // Check writability: if the property exists and is non-writable, skip
+        // Check writability: if the property exists and is non-writable, fail
         if obj.has_own_property_by_name(&name) {
             let flags = obj.get_property_flags(&name);
             if !flags.contains(PropertyFlags::WRITABLE) && !flags.contains(PropertyFlags::GETSET) {
-                // Silently fail in non-strict mode
+                if state.is_strict {
+                    return Err(JsError::Type(format!(
+                        "Cannot assign to read only property '{name}'"
+                    )));
+                }
                 state.stack.push(val);
                 return Ok(());
             }
         } else if !obj.is_extensible() {
-            // Non-extensible: cannot add new properties (silently fail)
+            if state.is_strict {
+                return Err(JsError::Type(format!(
+                    "Cannot add property '{name}', object is not extensible"
+                )));
+            }
             state.stack.push(val);
             return Ok(());
         } else {
             // Check prototype chain for non-writable properties
             let proto_non_writable = check_proto_non_writable(obj, &name);
             if proto_non_writable {
+                if state.is_strict {
+                    return Err(JsError::Type(format!(
+                        "Cannot assign to read only property '{name}'"
+                    )));
+                }
                 state.stack.push(val);
                 return Ok(());
             }
@@ -2586,6 +2600,7 @@ fn call_user_function_with_this(
         func_identity: std::ptr::from_ref(child_func) as usize,
         var_refs: Vec::new(),
         local_var_refs: Vec::new(),
+        is_strict: child_func.is_strict,
     };
 
     run_vm_loop(&mut child_state, ctx, runtime)
@@ -4167,6 +4182,7 @@ fn call_parsed_function_with_var_refs(
         func_identity: std::ptr::from_ref(func) as usize,
         var_refs: var_refs.unwrap_or_default(),
         local_var_refs: Vec::new(),
+        is_strict: func.is_strict,
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -4281,6 +4297,7 @@ fn call_user_function(
         func_identity: std::ptr::from_ref(child_func) as usize,
         var_refs: Vec::new(),
         local_var_refs: Vec::new(),
+        is_strict: child_func.is_strict,
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -9969,6 +9986,7 @@ fn call_eval(
         func_identity: std::ptr::from_ref(&func) as usize,
         var_refs: Vec::new(),
         local_var_refs: Vec::new(),
+        is_strict: func.is_strict,
     };
 
     run_vm_loop(&mut eval_state, ctx, runtime)
@@ -12304,6 +12322,7 @@ fn exec_call_new(
             func_identity: std::ptr::from_ref(child_func) as usize,
             var_refs: Vec::new(),
             local_var_refs: Vec::new(),
+            is_strict: child_func.is_strict,
         };
 
         let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -12480,6 +12499,7 @@ fn exec_call_new_spread(
             func_identity: std::ptr::from_ref(child_func) as usize,
             var_refs: Vec::new(),
             local_var_refs: Vec::new(),
+            is_strict: child_func.is_strict,
         };
         let result = run_vm_loop(&mut child_state, ctx, runtime);
         let globals = unsafe { &mut *state.globals };
@@ -15641,6 +15661,7 @@ fn call_parsed_function_with_this(
         func_identity: std::ptr::from_ref(func) as usize,
         var_refs: Vec::new(),
         local_var_refs: Vec::new(),
+        is_strict: func.is_strict,
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -15955,6 +15976,7 @@ fn exec_class_field_init(
             func_identity: std::ptr::from_ref(init_func) as usize,
             var_refs: Vec::new(),
             local_var_refs: Vec::new(),
+            is_strict: init_func.is_strict,
         };
         let _ = run_vm_loop(&mut init_state, ctx, runtime);
     }

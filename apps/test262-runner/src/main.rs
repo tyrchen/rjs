@@ -538,7 +538,7 @@ fn run_positive_test(source: &str, meta: &TestMetadata, harness: &str) -> TestRe
 
     let is_strict = meta.flags.iter().any(|f| f == "onlyStrict");
     let combined = if is_strict {
-        format!("{harness}\"use strict\";\n{source}")
+        format!("\"use strict\";\n{harness}{source}")
     } else {
         format!("{harness}{source}")
     };
