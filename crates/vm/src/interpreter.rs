@@ -1492,7 +1492,11 @@ fn exec_get_prop(
     if obj_val.is_null_or_undefined() {
         return Err(JsError::Type(format!(
             "Cannot read properties of {} (reading '{name}')",
-            if obj_val.is_null() { "null" } else { "undefined" }
+            if obj_val.is_null() {
+                "null"
+            } else {
+                "undefined"
+            }
         )));
     }
 
@@ -2112,7 +2116,11 @@ fn exec_set_prop(
         let name = get_constant_string_name(state, atom_idx);
         return Err(JsError::Type(format!(
             "Cannot set properties of {} (setting '{name}')",
-            if obj_val.is_null() { "null" } else { "undefined" }
+            if obj_val.is_null() {
+                "null"
+            } else {
+                "undefined"
+            }
         )));
     }
 
@@ -2243,7 +2251,11 @@ fn exec_get_elem(
     if obj_val.is_null_or_undefined() {
         return Err(JsError::Type(format!(
             "Cannot read properties of {}",
-            if obj_val.is_null() { "null" } else { "undefined" }
+            if obj_val.is_null() {
+                "null"
+            } else {
+                "undefined"
+            }
         )));
     }
 

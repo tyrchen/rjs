@@ -33,26 +33,27 @@ const MINIMAL_HARNESS: &str = concat!(
      Object.prototype.toString.call(value); } };\n",
     "assert.sameValue = function(actual, expected, message) { try { if \
      (assert._isSameValue(actual, expected)) { return; } } catch(error) { throw new \
-     Test262Error((message || '') + ' (_isSameValue operation threw) ' + error); } if (message === \
-     undefined) { message = ''; } else { message += ' '; } message += 'Expected SameValue(' + \
+     Test262Error((message || '') + ' (_isSameValue operation threw) ' + error); } if (message \
+     === undefined) { message = ''; } else { message += ' '; } message += 'Expected SameValue(' + \
      assert._toString(actual) + ', ' + assert._toString(expected) + ') to be true'; throw new \
      Test262Error(message); };\n",
     "assert.notSameValue = function(actual, unexpected, message) { if \
-     (!assert._isSameValue(actual, unexpected)) { return; } if (message === undefined) { message = \
-     ''; } else { message += ' '; } message += 'Expected SameValue(' + assert._toString(actual) + \
-     ', ' + assert._toString(unexpected) + ') to be false'; throw new Test262Error(message); };\n",
+     (!assert._isSameValue(actual, unexpected)) { return; } if (message === undefined) { message \
+     = ''; } else { message += ' '; } message += 'Expected SameValue(' + assert._toString(actual) \
+     + ', ' + assert._toString(unexpected) + ') to be false'; throw new Test262Error(message); \
+     };\n",
     "assert.throws = function(expectedErrorConstructor, func, message) { if (typeof func !== \
      'function') { throw new Test262Error('assert.throws requires two arguments: the error \
      constructor and a function to run'); } if (message === undefined) { message = ''; } else { \
-     message += ' '; } try { func(); } catch(thrown) { if (typeof thrown !== 'object' || thrown === \
-     null) { message += 'Thrown value was not an object!'; throw new Test262Error(message); } else \
-     if (thrown.constructor !== expectedErrorConstructor) { var expectedName = \
-     expectedErrorConstructor.name; var actualName = thrown.constructor.name; if (expectedName === \
-     actualName) { message += 'Expected a ' + expectedName + ' but got a different error \
-     constructor with the same name'; } else { message += 'Expected a ' + expectedName + ' but got \
-     a ' + actualName; } throw new Test262Error(message); } return; } message += 'Expected a ' + \
-     expectedErrorConstructor.name + ' to be thrown but no exception was thrown at all'; throw new \
-     Test262Error(message); };\n",
+     message += ' '; } try { func(); } catch(thrown) { if (typeof thrown !== 'object' || thrown \
+     === null) { message += 'Thrown value was not an object!'; throw new Test262Error(message); } \
+     else if (thrown.constructor !== expectedErrorConstructor) { var expectedName = \
+     expectedErrorConstructor.name; var actualName = thrown.constructor.name; if (expectedName \
+     === actualName) { message += 'Expected a ' + expectedName + ' but got a different error \
+     constructor with the same name'; } else { message += 'Expected a ' + expectedName + ' but \
+     got a ' + actualName; } throw new Test262Error(message); } return; } message += 'Expected a \
+     ' + expectedErrorConstructor.name + ' to be thrown but no exception was thrown at all'; \
+     throw new Test262Error(message); };\n",
     "function $ERROR(message) { throw new Test262Error(message); }\n",
     "var $$test262_failed = undefined;\n",
     "function $DONE(err) { if (err !== undefined) { $$test262_failed = err; } }\n",
