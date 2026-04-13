@@ -1198,6 +1198,21 @@ impl<'src> Lexer<'src> {
         // Consume first character (may be a Unicode escape)
         if self.source[self.pos] == b'\\' {
             let ch = self.scan_unicode_escape_in_ident()?;
+            // The decoded character must be a valid ID_Start character per spec.
+            if !ch.is_ascii_alphanumeric()
+                && ch != '_'
+                && ch != '$'
+                && !rjs_unicode::is_id_start(ch)
+            {
+                return Err(LexError::Syntax {
+                    line: self.line,
+                    col: self.col,
+                    message: format!(
+                        "unicode escape \\u{:04X} is not a valid identifier start character",
+                        ch as u32
+                    ),
+                });
+            }
             decoded.push(ch);
             has_escape = true;
         } else if self.source[self.pos] >= 0x80 {
@@ -1217,6 +1232,21 @@ impl<'src> Lexer<'src> {
             if ch == b'\\' && self.pos + 1 < self.source.len() && self.source[self.pos + 1] == b'u'
             {
                 let c = self.scan_unicode_escape_in_ident()?;
+                // The decoded character must be a valid ID_Continue character per spec.
+                if !c.is_ascii_alphanumeric()
+                    && c != '_'
+                    && c != '$'
+                    && !rjs_unicode::is_id_continue(c)
+                {
+                    return Err(LexError::Syntax {
+                        line: self.line,
+                        col: self.col,
+                        message: format!(
+                            "unicode escape \\u{:04X} is not a valid identifier character",
+                            c as u32
+                        ),
+                    });
+                }
                 decoded.push(c);
                 has_escape = true;
             } else if ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'$' {
