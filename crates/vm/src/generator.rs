@@ -412,3 +412,41 @@ pub fn make_generator_object(
     obj.set_property_by_name("__is_generator__".to_owned(), JsValue::TRUE);
     crate::interpreter::leak_object(runtime, obj)
 }
+
+/// Construct an async generator object for a call to `async function*`.
+///
+/// The returned object is tagged with `__is_async_generator__` so that the
+/// method dispatch can wrap results in Promises.
+pub fn make_async_generator_object(
+    runtime: &mut JsRuntime,
+    func: &ParsedFunction,
+    locals: Vec<JsValue>,
+    this_val: JsValue,
+) -> JsValue {
+    let arg_count = func.arg_count as usize;
+    let args: Vec<JsValue> = locals.iter().take(arg_count).copied().collect();
+    let arguments_obj = crate::interpreter::create_arguments_object(runtime, &args);
+    let saved = Box::new(SavedGeneratorFrame::new_initial(
+        func,
+        locals,
+        this_val,
+        arguments_obj,
+    ));
+    let mut gen_state = GeneratorState {
+        status: GenStatus::SuspendedStart,
+        inner: std::ptr::null_mut(),
+    };
+    install_saved_frame(&mut gen_state, saved);
+
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = rjs_core::JsObject::with_data(
+        shape,
+        rjs_core::CLASS_OBJECT,
+        ObjectData::Generator(Box::new(gen_state)),
+    );
+    // Tag as async generator (distinct from sync generator).
+    obj.set_property_by_name("__is_async_generator__".to_owned(), JsValue::TRUE);
+    // Also tag as generator for get_generator_state to work.
+    obj.set_property_by_name("__is_generator__".to_owned(), JsValue::TRUE);
+    crate::interpreter::leak_object(runtime, obj)
+}

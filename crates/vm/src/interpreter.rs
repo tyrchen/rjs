@@ -4185,6 +4185,14 @@ fn call_parsed_function_with_var_refs(
         return Ok(gen_obj);
     }
 
+    // Async generator functions return an async generator object whose
+    // `.next()` / `.return()` / `.throw()` methods return promises.
+    if func.is_generator && func.is_async {
+        let gen_obj =
+            crate::generator::make_async_generator_object(runtime, func, child_locals, this_val);
+        return Ok(gen_obj);
+    }
+
     let arguments_obj = create_arguments_object(runtime, args);
     let globals = unsafe { &mut *state.globals };
     let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
@@ -4281,6 +4289,18 @@ fn call_user_function(
     // `InitialYield` opcode emitted at the start of the body.
     if child_func.is_generator && !child_func.is_async {
         let gen_obj = crate::generator::make_generator_object(
+            runtime,
+            child_func,
+            child_locals,
+            JsValue::UNDEFINED,
+        );
+        return Ok(gen_obj);
+    }
+
+    // Async generators also return a suspended generator-like object,
+    // but its `.next()` / `.return()` / `.throw()` return Promises.
+    if child_func.is_generator && child_func.is_async {
+        let gen_obj = crate::generator::make_async_generator_object(
             runtime,
             child_func,
             child_locals,
@@ -13865,6 +13885,18 @@ fn make_iter_result(runtime: &mut JsRuntime, value: JsValue, done: bool) -> JsVa
 
 /// Extract a mutable reference to the [`GeneratorState`] stored inside a
 /// generator object, returning `None` if the receiver is not a generator.
+/// Check if the receiver is an async generator object.
+fn is_async_generator(receiver: JsValue) -> bool {
+    if let Some(ptr) = receiver.as_ptr()
+        && receiver.is_object()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        obj.has_own_property_by_name("__is_async_generator__")
+    } else {
+        false
+    }
+}
+
 fn get_generator_state(receiver: JsValue) -> Option<&'static mut rjs_core::GeneratorState> {
     let obj = obj_mut(receiver)?;
     if let ObjectData::Generator(state) = obj.data_mut() {
@@ -13881,15 +13913,34 @@ fn dispatch_generator_next(
     receiver: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, JsError> {
+    let is_async = is_async_generator(receiver);
     let Some(gen_state) = get_generator_state(receiver) else {
         return Err(JsError::Type(
             "Generator.prototype.next called on non-generator".to_owned(),
         ));
     };
     let sent = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    match crate::generator::resume_generator(gen_state, sent, state.globals, ctx, runtime)? {
-        crate::generator::ResumeOutcome::Yielded(v) => Ok(make_iter_result(runtime, v, false)),
-        crate::generator::ResumeOutcome::Done(v) => Ok(make_iter_result(runtime, v, true)),
+    let result = crate::generator::resume_generator(gen_state, sent, state.globals, ctx, runtime);
+    if is_async {
+        match result {
+            Ok(crate::generator::ResumeOutcome::Yielded(v)) => {
+                let ir = make_iter_result(runtime, v, false);
+                Ok(promise_create_resolved(runtime, ir))
+            }
+            Ok(crate::generator::ResumeOutcome::Done(v)) => {
+                let ir = make_iter_result(runtime, v, true);
+                Ok(promise_create_resolved(runtime, ir))
+            }
+            Err(_) => {
+                let reason = ctx.clear_exception().unwrap_or(JsValue::UNDEFINED);
+                Ok(promise_create_rejected(runtime, reason))
+            }
+        }
+    } else {
+        match result? {
+            crate::generator::ResumeOutcome::Yielded(v) => Ok(make_iter_result(runtime, v, false)),
+            crate::generator::ResumeOutcome::Done(v) => Ok(make_iter_result(runtime, v, true)),
+        }
     }
 }
 
@@ -13900,6 +13951,7 @@ fn dispatch_generator_return(
     receiver: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, JsError> {
+    let is_async = is_async_generator(receiver);
     let Some(gen_state) = get_generator_state(receiver) else {
         return Err(JsError::Type(
             "Generator.prototype.return called on non-generator".to_owned(),
@@ -13914,21 +13966,44 @@ fn dispatch_generator_return(
     ) {
         crate::generator::drop_saved_frame(gen_state);
         gen_state.status = rjs_core::GenStatus::Completed;
-        return Ok(make_iter_result(runtime, value, true));
+        let result = make_iter_result(runtime, value, true);
+        return if is_async {
+            Ok(promise_create_resolved(runtime, result))
+        } else {
+            Ok(result)
+        };
     }
     // Resume the suspended frame with a pending abrupt-return signal so
     // any in-flight `finally` blocks execute before the generator
     // completes. If a finally runs another `yield`, that overrides the
     // return and we re-suspend.
-    match crate::generator::resume_generator_abrupt(
+    let result = crate::generator::resume_generator_abrupt(
         gen_state,
         AbruptKind::Return(value),
         state.globals,
         ctx,
         runtime,
-    )? {
-        crate::generator::ResumeOutcome::Yielded(v) => Ok(make_iter_result(runtime, v, false)),
-        crate::generator::ResumeOutcome::Done(v) => Ok(make_iter_result(runtime, v, true)),
+    );
+    if is_async {
+        match result {
+            Ok(crate::generator::ResumeOutcome::Yielded(v)) => {
+                let ir = make_iter_result(runtime, v, false);
+                Ok(promise_create_resolved(runtime, ir))
+            }
+            Ok(crate::generator::ResumeOutcome::Done(v)) => {
+                let ir = make_iter_result(runtime, v, true);
+                Ok(promise_create_resolved(runtime, ir))
+            }
+            Err(_) => {
+                let reason = ctx.clear_exception().unwrap_or(JsValue::UNDEFINED);
+                Ok(promise_create_rejected(runtime, reason))
+            }
+        }
+    } else {
+        match result? {
+            crate::generator::ResumeOutcome::Yielded(v) => Ok(make_iter_result(runtime, v, false)),
+            crate::generator::ResumeOutcome::Done(v) => Ok(make_iter_result(runtime, v, true)),
+        }
     }
 }
 
@@ -13939,6 +14014,7 @@ fn dispatch_generator_throw(
     receiver: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, JsError> {
+    let is_async = is_async_generator(receiver);
     let Some(gen_state) = get_generator_state(receiver) else {
         return Err(JsError::Type(
             "Generator.prototype.throw called on non-generator".to_owned(),
@@ -13951,22 +14027,39 @@ fn dispatch_generator_throw(
     ) {
         crate::generator::drop_saved_frame(gen_state);
         gen_state.status = rjs_core::GenStatus::Completed;
+        if is_async {
+            return Ok(promise_create_rejected(runtime, err_val));
+        }
         ctx.throw_exception(err_val);
         return Err(JsError::Exception);
     }
-    // Resume the frame with the thrown value pending as if it had been
-    // raised at the yield site. The frame's own `catch_stack` then handles
-    // it — a surrounding try/catch in the generator body catches it and
-    // execution continues.
-    match crate::generator::resume_generator_abrupt(
+    let result = crate::generator::resume_generator_abrupt(
         gen_state,
         AbruptKind::Throw(err_val),
         state.globals,
         ctx,
         runtime,
-    )? {
-        crate::generator::ResumeOutcome::Yielded(v) => Ok(make_iter_result(runtime, v, false)),
-        crate::generator::ResumeOutcome::Done(v) => Ok(make_iter_result(runtime, v, true)),
+    );
+    if is_async {
+        match result {
+            Ok(crate::generator::ResumeOutcome::Yielded(v)) => {
+                let ir = make_iter_result(runtime, v, false);
+                Ok(promise_create_resolved(runtime, ir))
+            }
+            Ok(crate::generator::ResumeOutcome::Done(v)) => {
+                let ir = make_iter_result(runtime, v, true);
+                Ok(promise_create_resolved(runtime, ir))
+            }
+            Err(_) => {
+                let reason = ctx.clear_exception().unwrap_or(JsValue::UNDEFINED);
+                Ok(promise_create_rejected(runtime, reason))
+            }
+        }
+    } else {
+        match result? {
+            crate::generator::ResumeOutcome::Yielded(v) => Ok(make_iter_result(runtime, v, false)),
+            crate::generator::ResumeOutcome::Done(v) => Ok(make_iter_result(runtime, v, true)),
+        }
     }
 }
 
