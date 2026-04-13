@@ -2428,7 +2428,15 @@ impl<'src> Parser<'src> {
                     self.compile_destructuring(&pattern, temp_slot)?;
                 } else {
                     let name = self.expect_identifier()?;
-                    let local_idx = self.declare_local(&name);
+                    // Always allocate a fresh local for the catch binding so
+                    // it does not shadow an identically-named outer catch
+                    // variable in the same slot.
+                    let local_idx = self.next_local;
+                    self.locals.push(LocalVar {
+                        name: name.clone(),
+                        index: local_idx,
+                    });
+                    self.next_local += 1;
                     self.expect(&Token::RParen)?;
                     self.emit_op(Op::GetException);
                     self.emit_op(Op::SetLocal);
