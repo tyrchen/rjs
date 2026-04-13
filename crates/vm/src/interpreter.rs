@@ -1805,6 +1805,11 @@ fn resolve_function_name(func_idx: usize, state: &VmState<'_>) -> JsValue {
         }
         return make_string_value(&func.name);
     }
+    // Bound method values carry their name in method_info.
+    if let Some(mid) = extract_method_id_from_idx(func_idx) {
+        let (name, _) = methods::method_info(mid);
+        return make_string_value(name);
+    }
     if func_idx < state.functions.len() {
         let func = &state.functions[func_idx];
         if func.name.is_empty() {
@@ -1822,11 +1827,27 @@ fn resolve_function_length(func_idx: usize, state: &VmState<'_>) -> JsValue {
         let func: &ParsedFunction = unsafe { &*(func_idx as *const ParsedFunction) };
         return JsValue::new_int(func.arg_count as i32);
     }
+    // Bound method values carry their length in method_info.
+    if let Some(mid) = extract_method_id_from_idx(func_idx) {
+        let (_, len) = methods::method_info(mid);
+        return JsValue::new_int(i32::from(len));
+    }
     if func_idx < state.functions.len() {
         let func = &state.functions[func_idx];
         return JsValue::new_int(func.arg_count as i32);
     }
     JsValue::new_int(0)
+}
+
+/// Try to extract a `MethodId` from a raw function-index pointer value.
+fn extract_method_id_from_idx(func_idx: usize) -> Option<MethodId> {
+    if (BOUND_METHOD_MARKER..BOUND_METHOD_MARKER + 1024).contains(&func_idx) {
+        let id = func_idx - BOUND_METHOD_MARKER;
+        #[allow(clippy::cast_possible_truncation)]
+        methods::method_id_from_u16(id as u16)
+    } else {
+        None
+    }
 }
 
 fn exec_set_prop(
@@ -8120,6 +8141,13 @@ fn dispatch_object_get_own_property_descriptor(
         .copied()
         .map_or_else(|| "undefined".to_owned(), js_value_to_property_key);
 
+    // Handle function-bytecode values (bound methods, builtin functions,
+    // user functions) which are not real JsObjects but expose `.name` and
+    // `.length` properties per the spec.
+    if obj_val.tag() == JsTag::FunctionBytecode as i32 {
+        return Ok(build_function_value_descriptor(obj_val, &prop_name, runtime));
+    }
+
     if !obj_val.is_object() {
         // Per spec, should call ToObject first — for non-object primitives
         // and function references that aren't real JsObjects, return undefined.
@@ -8136,6 +8164,218 @@ fn dispatch_object_get_own_property_descriptor(
     }
 
     Ok(build_property_descriptor(runtime, obj, &prop_name))
+}
+
+/// Synthesise a property descriptor for properties on a function-bytecode
+/// tagged value (bound method, builtin constructor/namespace, or user function
+/// reference).
+fn build_function_value_descriptor(
+    func_val: JsValue,
+    prop_name: &str,
+    runtime: &mut JsRuntime,
+) -> JsValue {
+    let func_idx = func_val.as_ptr().map_or(0, |p| p as usize);
+
+    // --- Bound method: only `.length` and `.name` ---
+    if let Some(mid) = extract_method_id_from_idx(func_idx) {
+        return match prop_name {
+            "length" => {
+                let (_, len) = methods::method_info(mid);
+                make_data_descriptor(
+                    JsValue::new_int(i32::from(len)),
+                    false,
+                    false,
+                    true,
+                    runtime,
+                )
+            }
+            "name" => {
+                let (name, _) = methods::method_info(mid);
+                make_data_descriptor(make_string_value(name), false, false, true, runtime)
+            }
+            _ => JsValue::UNDEFINED,
+        };
+    }
+
+    // --- Builtin constructor / namespace ---
+    if func_idx >= BUILTIN_FN_MARKER {
+        let builtin_id = func_idx - BUILTIN_FN_MARKER;
+        return match prop_name {
+            "length" => make_data_descriptor(
+                builtin_constructor_length(builtin_id),
+                false,
+                false,
+                true,
+                runtime,
+            ),
+            "name" => make_data_descriptor(
+                make_string_value(builtin_constructor_name(builtin_id)),
+                false,
+                false,
+                true,
+                runtime,
+            ),
+            _ => {
+                // Try to resolve the property on the builtin, and if found,
+                // synthesise a descriptor. Methods on namespaces (Math, JSON,
+                // Reflect) are writable+configurable, not enumerable. Constants
+                // on Math are non-writable, non-enumerable, non-configurable.
+                if let Some(val) = resolve_builtin_object_prop(builtin_id, prop_name) {
+                    let is_constant = is_builtin_constant(builtin_id, prop_name);
+                    make_data_descriptor(
+                        val,
+                        !is_constant, // writable
+                        false,        // enumerable
+                        !is_constant, // configurable
+                        runtime,
+                    )
+                } else {
+                    JsValue::UNDEFINED
+                }
+            }
+        };
+    }
+
+    // --- User functions / reified closures ---
+    match prop_name {
+        "length" | "name" => {
+            // We don't have easy access to VmState here, so return UNDEFINED.
+            // The full resolution path for user functions is handled by
+            // resolve_function_property which has state access.
+            JsValue::UNDEFINED
+        }
+        _ => JsValue::UNDEFINED,
+    }
+}
+
+/// Build a data property descriptor object
+/// `{value, writable, enumerable, configurable}`.
+fn make_data_descriptor(
+    value: JsValue,
+    writable: bool,
+    enumerable: bool,
+    configurable: bool,
+    runtime: &mut JsRuntime,
+) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut desc = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    desc.set_property_by_name("value".to_owned(), value);
+    desc.set_property_by_name("writable".to_owned(), JsValue::new_bool(writable));
+    desc.set_property_by_name("enumerable".to_owned(), JsValue::new_bool(enumerable));
+    desc.set_property_by_name(
+        "configurable".to_owned(),
+        JsValue::new_bool(configurable),
+    );
+    leak_object(runtime, desc)
+}
+
+/// Check if a property on a builtin namespace is a constant (non-writable,
+/// non-configurable). Math constants like `PI`, `E`, `LN2` etc. are constants.
+fn is_builtin_constant(builtin_id: usize, prop_name: &str) -> bool {
+    if builtin_id == BuiltinFn::Math as usize {
+        matches!(
+            prop_name,
+            "PI" | "E"
+                | "LN2"
+                | "LN10"
+                | "LOG2E"
+                | "LOG10E"
+                | "SQRT2"
+                | "SQRT1_2"
+        )
+    } else if builtin_id == BuiltinFn::Number as usize {
+        matches!(
+            prop_name,
+            "MAX_VALUE"
+                | "MIN_VALUE"
+                | "MAX_SAFE_INTEGER"
+                | "MIN_SAFE_INTEGER"
+                | "POSITIVE_INFINITY"
+                | "NEGATIVE_INFINITY"
+                | "NaN"
+                | "EPSILON"
+        )
+    } else {
+        false
+    }
+}
+
+/// Return the expected `.length` for a builtin constructor/namespace.
+fn builtin_constructor_length(builtin_id: usize) -> JsValue {
+    let len: i32 = match builtin_id {
+        id if id == BuiltinFn::Object as usize => 1,
+        id if id == BuiltinFn::Array as usize => 1,
+        id if id == BuiltinFn::Number as usize => 1,
+        id if id == BuiltinFn::StringFn as usize => 1,
+        id if id == BuiltinFn::Boolean as usize => 1,
+        id if id == BuiltinFn::Function as usize => 1,
+        id if id == BuiltinFn::Symbol as usize => 0,
+        id if id == BuiltinFn::BigInt as usize => 1,
+        id if id == BuiltinFn::Promise as usize => 1,
+        id if id == BuiltinFn::Date as usize => 7,
+        id if id == BuiltinFn::Map as usize => 0,
+        id if id == BuiltinFn::Set as usize => 0,
+        id if id == BuiltinFn::WeakMap as usize => 0,
+        id if id == BuiltinFn::WeakSet as usize => 0,
+        id if id == BuiltinFn::RegExp as usize => 2,
+        id if id == BuiltinFn::Error as usize => 1,
+        id if id == BuiltinFn::TypeError as usize => 1,
+        id if id == BuiltinFn::ReferenceError as usize => 1,
+        id if id == BuiltinFn::SyntaxError as usize => 1,
+        id if id == BuiltinFn::RangeError as usize => 1,
+        id if id == BuiltinFn::URIError as usize => 1,
+        id if id == BuiltinFn::EvalError as usize => 1,
+        id if id == BuiltinFn::AggregateError as usize => 2,
+        id if id == BuiltinFn::ArrayBuffer as usize => 1,
+        id if id == BuiltinFn::DataView as usize => 1,
+        id if id == BuiltinFn::IsNaN as usize => 1,
+        id if id == BuiltinFn::IsFinite as usize => 1,
+        id if id == BuiltinFn::ParseInt as usize => 2,
+        id if id == BuiltinFn::ParseFloat as usize => 1,
+        id if id == BuiltinFn::Eval as usize => 1,
+        _ => 0,
+    };
+    JsValue::new_int(len)
+}
+
+/// Return the JS name for a builtin constructor/namespace.
+fn builtin_constructor_name(builtin_id: usize) -> &'static str {
+    match builtin_id {
+        id if id == BuiltinFn::Object as usize => "Object",
+        id if id == BuiltinFn::Array as usize => "Array",
+        id if id == BuiltinFn::Number as usize => "Number",
+        id if id == BuiltinFn::StringFn as usize => "String",
+        id if id == BuiltinFn::Boolean as usize => "Boolean",
+        id if id == BuiltinFn::Function as usize => "Function",
+        id if id == BuiltinFn::Symbol as usize => "Symbol",
+        id if id == BuiltinFn::BigInt as usize => "BigInt",
+        id if id == BuiltinFn::Promise as usize => "Promise",
+        id if id == BuiltinFn::Date as usize => "Date",
+        id if id == BuiltinFn::Map as usize => "Map",
+        id if id == BuiltinFn::Set as usize => "Set",
+        id if id == BuiltinFn::WeakMap as usize => "WeakMap",
+        id if id == BuiltinFn::WeakSet as usize => "WeakSet",
+        id if id == BuiltinFn::RegExp as usize => "RegExp",
+        id if id == BuiltinFn::Error as usize => "Error",
+        id if id == BuiltinFn::TypeError as usize => "TypeError",
+        id if id == BuiltinFn::ReferenceError as usize => "ReferenceError",
+        id if id == BuiltinFn::SyntaxError as usize => "SyntaxError",
+        id if id == BuiltinFn::RangeError as usize => "RangeError",
+        id if id == BuiltinFn::URIError as usize => "URIError",
+        id if id == BuiltinFn::EvalError as usize => "EvalError",
+        id if id == BuiltinFn::AggregateError as usize => "AggregateError",
+        id if id == BuiltinFn::Math as usize => "Math",
+        id if id == BuiltinFn::Json as usize => "JSON",
+        id if id == BuiltinFn::Reflect as usize => "Reflect",
+        id if id == BuiltinFn::ArrayBuffer as usize => "ArrayBuffer",
+        id if id == BuiltinFn::DataView as usize => "DataView",
+        id if id == BuiltinFn::IsNaN as usize => "isNaN",
+        id if id == BuiltinFn::IsFinite as usize => "isFinite",
+        id if id == BuiltinFn::ParseInt as usize => "parseInt",
+        id if id == BuiltinFn::ParseFloat as usize => "parseFloat",
+        id if id == BuiltinFn::Eval as usize => "eval",
+        _ => "",
+    }
 }
 
 /// Build a JS descriptor object for a named property of `obj`.
