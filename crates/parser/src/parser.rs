@@ -21,6 +21,8 @@ enum LhsTarget {
     Local(u16),
     /// A global variable with the given constant-pool index.
     Global(u32),
+    /// A closure variable (VarRef) at the given closure_vars index.
+    VarRef(u16),
     /// A property access: the bytecode before the trailing GetProp pushes the
     /// object, and `atom_idx` is the constant-pool index of the property name.
     /// `obj_end` is the byte offset where the GetProp opcode begins (so we can
@@ -558,6 +560,19 @@ struct LocalVar {
     index: u16,
 }
 
+/// Snapshot of an enclosing function's scope, used for closure capture analysis.
+/// When an inner function references a variable that is not local to it, the
+/// parser walks this stack to find which enclosing scope owns the variable.
+#[derive(Debug, Clone)]
+struct ParentScope {
+    /// The locals of the enclosing function.
+    locals: Vec<LocalVar>,
+    /// The closure_vars of the enclosing function (for transitive captures).
+    closure_vars: Vec<ClosureVarDesc>,
+    /// Bitmap of which locals in this scope are already marked as captured.
+    captured_locals: Vec<bool>,
+}
+
 /// A loop/switch context for break/continue label resolution.
 #[derive(Debug, Clone)]
 struct LoopContext {
@@ -766,6 +781,17 @@ pub struct Parser<'src> {
     /// accesses must use `WithGetVar`/`WithPutVar` opcodes that consult the
     /// runtime with-scope chain before falling through to globals.
     with_depth: u32,
+    /// Stack of enclosing function scopes for closure capture analysis.
+    /// When parsing an inner function, the parent's scope is pushed here
+    /// so variable resolution can detect cross-scope references.
+    parent_scopes: Vec<ParentScope>,
+    /// Closure variable descriptors being collected for the function currently
+    /// being compiled. Moved into `ParsedFunction::closure_vars` when the
+    /// function body finishes.
+    current_closure_vars: Vec<ClosureVarDesc>,
+    /// Bitmap of captured locals for the function currently being compiled.
+    /// Moved into `ParsedFunction::captured_locals` when done.
+    current_captured_locals: Vec<bool>,
 }
 
 impl<'src> Parser<'src> {
@@ -810,6 +836,9 @@ impl<'src> Parser<'src> {
             block_lexical_scopes: Vec::new(),
             finally_scope_stack: Vec::new(),
             with_depth: 0,
+            parent_scopes: Vec::new(),
+            current_closure_vars: Vec::new(),
+            current_captured_locals: Vec::new(),
         })
     }
 
@@ -3115,6 +3144,16 @@ impl<'src> Parser<'src> {
         let outer_loop_stack = std::mem::take(&mut self.loop_stack);
         let outer_function_depth = self.function_depth;
         let outer_with_depth = self.with_depth;
+        let mut outer_closure_vars = std::mem::take(&mut self.current_closure_vars);
+        let mut outer_captured_locals = std::mem::take(&mut self.current_captured_locals);
+
+        if self.function_depth > 0 {
+            self.parent_scopes.push(ParentScope {
+                locals: outer_locals.clone(),
+                closure_vars: outer_closure_vars.clone(),
+                captured_locals: outer_captured_locals.clone(),
+            });
+        }
 
         self.bytecode = Vec::with_capacity(64);
         self.constants = Vec::new();
@@ -3125,6 +3164,8 @@ impl<'src> Parser<'src> {
         self.functions = Vec::new();
         self.loop_stack = Vec::new();
         self.function_depth += 1;
+        self.current_closure_vars = Vec::new();
+        self.current_captured_locals = Vec::new();
         // If the parent had a `with` scope, keep with_depth at 1 so that
         // non-local variable accesses inside the inner function use
         // `WithGetVar`/`WithPutVar`. The function will inherit the
@@ -3176,9 +3217,15 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: parent_had_with,
             template_entries: std::mem::take(&mut self.template_entries),
-            closure_vars: Vec::new(),
-            captured_locals: Vec::new(),
+            closure_vars: std::mem::take(&mut self.current_closure_vars),
+            captured_locals: std::mem::take(&mut self.current_captured_locals),
         };
+
+        self.pop_parent_scope(
+            outer_function_depth,
+            &mut outer_captured_locals,
+            &mut outer_closure_vars,
+        );
 
         // Restore outer state
         self.bytecode = outer_bytecode;
@@ -3191,6 +3238,8 @@ impl<'src> Parser<'src> {
         self.loop_stack = outer_loop_stack;
         self.function_depth = outer_function_depth;
         self.with_depth = outer_with_depth;
+        self.current_closure_vars = outer_closure_vars;
+        self.current_captured_locals = outer_captured_locals;
 
         let func_idx = outer_functions.len();
         self.functions = outer_functions;
@@ -3245,8 +3294,21 @@ impl<'src> Parser<'src> {
         let outer_in_generator = self.in_generator;
         let outer_in_async = self.in_async;
         let outer_with_depth = self.with_depth;
+        let mut outer_closure_vars = std::mem::take(&mut self.current_closure_vars);
+        let mut outer_captured_locals = std::mem::take(&mut self.current_captured_locals);
         self.in_generator = is_generator;
         self.in_async = is_async;
+
+        // Push parent scope for closure capture analysis. Only push if we
+        // are inside a function (function_depth > 0), because top-level
+        // script variables are accessed via globals, not VarRefs.
+        if self.function_depth > 0 {
+            self.parent_scopes.push(ParentScope {
+                locals: outer_locals.clone(),
+                closure_vars: outer_closure_vars.clone(),
+                captured_locals: outer_captured_locals.clone(),
+            });
+        }
 
         self.bytecode = Vec::with_capacity(64);
         self.constants = Vec::new();
@@ -3257,6 +3319,8 @@ impl<'src> Parser<'src> {
         self.functions = Vec::new();
         self.loop_stack = Vec::new();
         self.function_depth += 1;
+        self.current_closure_vars = Vec::new();
+        self.current_captured_locals = Vec::new();
         let parent_had_with_fn = outer_with_depth > 0;
         self.with_depth = if parent_had_with_fn { 1 } else { 0 };
 
@@ -3442,9 +3506,17 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: parent_had_with_fn,
             template_entries: std::mem::take(&mut self.template_entries),
-            closure_vars: Vec::new(),
-            captured_locals: Vec::new(),
+            closure_vars: std::mem::take(&mut self.current_closure_vars),
+            captured_locals: std::mem::take(&mut self.current_captured_locals),
         };
+
+        // Pop the parent scope we pushed when entering this function and
+        // propagate captured_locals back to the outer scope.
+        self.pop_parent_scope(
+            outer_function_depth,
+            &mut outer_captured_locals,
+            &mut outer_closure_vars,
+        );
 
         // Restore outer state
         self.bytecode = outer_bytecode;
@@ -3462,6 +3534,8 @@ impl<'src> Parser<'src> {
         self.in_async = outer_in_async;
         self.strict_mode = outer_strict;
         self.lexer.strict_mode = outer_strict;
+        self.current_closure_vars = outer_closure_vars;
+        self.current_captured_locals = outer_captured_locals;
 
         Ok(func)
     }
@@ -4386,6 +4460,16 @@ impl<'src> Parser<'src> {
         let outer_loop_stack = std::mem::take(&mut self.loop_stack);
         let outer_function_depth = self.function_depth;
         let outer_with_depth = self.with_depth;
+        let mut outer_closure_vars = std::mem::take(&mut self.current_closure_vars);
+        let mut outer_captured_locals = std::mem::take(&mut self.current_captured_locals);
+
+        if self.function_depth > 0 {
+            self.parent_scopes.push(ParentScope {
+                locals: outer_locals.clone(),
+                closure_vars: outer_closure_vars.clone(),
+                captured_locals: outer_captured_locals.clone(),
+            });
+        }
 
         self.bytecode = Vec::with_capacity(64);
         self.constants = Vec::new();
@@ -4396,6 +4480,8 @@ impl<'src> Parser<'src> {
         self.functions = Vec::new();
         self.loop_stack = Vec::new();
         self.function_depth += 1;
+        self.current_closure_vars = Vec::new();
+        self.current_captured_locals = Vec::new();
         self.with_depth = 0;
 
         self.expect(&Token::LBrace)?;
@@ -4425,9 +4511,15 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: false,
             template_entries: std::mem::take(&mut self.template_entries),
-            closure_vars: Vec::new(),
-            captured_locals: Vec::new(),
+            closure_vars: std::mem::take(&mut self.current_closure_vars),
+            captured_locals: std::mem::take(&mut self.current_captured_locals),
         };
+
+        self.pop_parent_scope(
+            outer_function_depth,
+            &mut outer_captured_locals,
+            &mut outer_closure_vars,
+        );
 
         // Restore outer state
         self.bytecode = outer_bytecode;
@@ -4441,6 +4533,8 @@ impl<'src> Parser<'src> {
         self.loop_stack = outer_loop_stack;
         self.function_depth = outer_function_depth;
         self.with_depth = outer_with_depth;
+        self.current_closure_vars = outer_closure_vars;
+        self.current_captured_locals = outer_captured_locals;
 
         Ok(func)
     }
@@ -4984,6 +5078,27 @@ impl<'src> Parser<'src> {
                     self.emit_op(Op::SetLocal);
                     self.emit_u16(idx);
                 }
+                LhsTarget::VarRef(idx) => {
+                    if op == Token::Eq {
+                        self.bytecode.truncate(bc_start);
+                        self.parse_assignment_expr()?;
+                    } else if is_logical_assign {
+                        let end_label = self.emit_label();
+                        self.emit_op(Op::Dup);
+                        self.emit_logical_assign_jump(&op, end_label);
+                        self.emit_op(Op::Pop);
+                        self.parse_assignment_expr()?;
+                        self.emit_op(Op::SetVarRef);
+                        self.emit_u16(idx);
+                        self.patch_label(end_label);
+                        return Ok(());
+                    } else {
+                        self.parse_assignment_expr()?;
+                        self.emit_compound_op(&op);
+                    }
+                    self.emit_op(Op::SetVarRef);
+                    self.emit_u16(idx);
+                }
                 LhsTarget::Global(const_idx) => {
                     if op == Token::Eq {
                         self.bytecode.truncate(bc_start);
@@ -5130,6 +5245,9 @@ impl<'src> Parser<'src> {
         if bc.len() == 3 && bc[0] == Op::GetLocal as u8 {
             let idx = u16::from_le_bytes([bc[1], bc[2]]);
             LhsTarget::Local(idx)
+        } else if bc.len() == 3 && bc[0] == Op::GetVarRef as u8 {
+            let idx = u16::from_le_bytes([bc[1], bc[2]]);
+            LhsTarget::VarRef(idx)
         } else if bc.len() == 5 && (bc[0] == Op::GetGlobal as u8 || bc[0] == Op::WithGetVar as u8) {
             let idx = u32::from_le_bytes([bc[1], bc[2], bc[3], bc[4]]);
             LhsTarget::Global(idx)
@@ -5174,6 +5292,17 @@ impl<'src> Parser<'src> {
                 }
                 self.emit_op(Op::Dup);
                 self.emit_op(Op::SetLocal);
+                self.emit_u16(idx);
+                self.emit_op(Op::Pop);
+            }
+            LhsTarget::VarRef(idx) => {
+                if increment {
+                    self.emit_op(Op::Inc);
+                } else {
+                    self.emit_op(Op::Dec);
+                }
+                self.emit_op(Op::Dup);
+                self.emit_op(Op::SetVarRef);
                 self.emit_u16(idx);
                 self.emit_op(Op::Pop);
             }
@@ -5241,6 +5370,18 @@ impl<'src> Parser<'src> {
                 self.emit_u16(idx);
                 self.emit_op(Op::Pop);
                 // Stack: old_value (as number)
+            }
+            LhsTarget::VarRef(idx) => {
+                self.emit_op(Op::Pos);
+                self.emit_op(Op::Dup);
+                if increment {
+                    self.emit_op(Op::Inc);
+                } else {
+                    self.emit_op(Op::Dec);
+                }
+                self.emit_op(Op::SetVarRef);
+                self.emit_u16(idx);
+                self.emit_op(Op::Pop);
             }
             LhsTarget::Global(atom_idx) => {
                 self.emit_op(Op::Pos);
@@ -5574,7 +5715,9 @@ impl<'src> Parser<'src> {
                         self.bytecode.truncate(elem_start);
                         self.emit_op(Op::DeleteProp);
                     }
-                    LhsTarget::Local(_) | LhsTarget::Global(_) if self.strict_mode => {
+                    LhsTarget::Local(_) | LhsTarget::Global(_) | LhsTarget::VarRef(_)
+                        if self.strict_mode =>
+                    {
                         return Err(self.error(
                             "deleting a variable identifier is not allowed in strict mode",
                         ));
@@ -5586,7 +5729,7 @@ impl<'src> Parser<'src> {
                         self.bytecode.truncate(bc_start);
                         self.emit_op(Op::LoadTrue);
                     }
-                    LhsTarget::Local(_) => {
+                    LhsTarget::Local(_) | LhsTarget::VarRef(_) => {
                         // delete localVar → always false (local bindings are not deletable)
                         self.bytecode.truncate(bc_start);
                         self.emit_op(Op::LoadFalse);
@@ -6462,6 +6605,16 @@ impl<'src> Parser<'src> {
         let outer_loop_stack = std::mem::take(&mut self.loop_stack);
         let outer_function_depth = self.function_depth;
         let outer_with_depth_gs = self.with_depth;
+        let mut outer_closure_vars_gs = std::mem::take(&mut self.current_closure_vars);
+        let mut outer_captured_locals_gs = std::mem::take(&mut self.current_captured_locals);
+
+        if self.function_depth > 0 {
+            self.parent_scopes.push(ParentScope {
+                locals: outer_locals.clone(),
+                closure_vars: outer_closure_vars_gs.clone(),
+                captured_locals: outer_captured_locals_gs.clone(),
+            });
+        }
 
         self.bytecode = Vec::with_capacity(64);
         self.constants = Vec::new();
@@ -6472,6 +6625,8 @@ impl<'src> Parser<'src> {
         self.functions = Vec::new();
         self.loop_stack = Vec::new();
         self.function_depth += 1;
+        self.current_closure_vars = Vec::new();
+        self.current_captured_locals = Vec::new();
         let parent_had_with_gs = outer_with_depth_gs > 0;
         self.with_depth = if parent_had_with_gs { 1 } else { 0 };
 
@@ -6578,9 +6733,15 @@ impl<'src> Parser<'src> {
             has_super_access: false,
             needs_with_scope: parent_had_with_gs,
             template_entries: std::mem::take(&mut self.template_entries),
-            closure_vars: Vec::new(),
-            captured_locals: Vec::new(),
+            closure_vars: std::mem::take(&mut self.current_closure_vars),
+            captured_locals: std::mem::take(&mut self.current_captured_locals),
         };
+
+        self.pop_parent_scope(
+            outer_function_depth,
+            &mut outer_captured_locals_gs,
+            &mut outer_closure_vars_gs,
+        );
 
         self.bytecode = outer_bytecode;
         self.constants = outer_constants;
@@ -6592,6 +6753,8 @@ impl<'src> Parser<'src> {
         self.loop_stack = outer_loop_stack;
         self.function_depth = outer_function_depth;
         self.with_depth = outer_with_depth_gs;
+        self.current_closure_vars = outer_closure_vars_gs;
+        self.current_captured_locals = outer_captured_locals_gs;
 
         let func_idx = outer_functions.len();
         self.functions = outer_functions;
@@ -7391,6 +7554,15 @@ impl<'src> Parser<'src> {
             if let Some(idx) = self.resolve_local(&name) {
                 self.emit_op(Op::GetLocal);
                 self.emit_u16(idx);
+            } else if self.function_depth > 0 {
+                if let Some(cv_idx) = self.resolve_closure_var(&name) {
+                    self.emit_op(Op::GetVarRef);
+                    self.emit_u16(cv_idx);
+                } else {
+                    let atom = self.add_string_constant(&name);
+                    self.emit_op(Op::GetGlobal);
+                    self.emit_u32(atom);
+                }
             } else {
                 let atom = self.add_string_constant(&name);
                 self.emit_op(Op::GetGlobal);
@@ -7504,6 +7676,15 @@ impl<'src> Parser<'src> {
                     self.emit_op(Op::SetLocal);
                     self.emit_u16(idx);
                     self.emit_op(Op::Pop);
+                } else if self.function_depth > 0 {
+                    if let Some(cv_idx) = self.resolve_closure_var(name) {
+                        self.emit_op(Op::SetVarRef);
+                        self.emit_u16(cv_idx);
+                        self.emit_op(Op::Pop);
+                    } else {
+                        self.emit_set_global(name);
+                        self.emit_op(Op::Pop);
+                    }
                 } else {
                     self.emit_set_global(name);
                     self.emit_op(Op::Pop);
@@ -8152,6 +8333,35 @@ impl<'src> Parser<'src> {
         idx
     }
 
+    /// Pop the parent scope snapshot pushed when entering a nested function
+    /// and propagate captured_locals and transitive closure_vars back to the
+    /// outer scope's state vectors.
+    #[allow(clippy::ptr_arg)]
+    fn pop_parent_scope(
+        &mut self,
+        outer_function_depth: u32,
+        outer_captured_locals: &mut Vec<bool>,
+        outer_closure_vars: &mut Vec<ClosureVarDesc>,
+    ) {
+        if outer_function_depth > 0
+            && let Some(popped) = self.parent_scopes.pop()
+        {
+            for (i, &captured) in popped.captured_locals.iter().enumerate() {
+                if captured && i < outer_captured_locals.len() {
+                    outer_captured_locals[i] = true;
+                }
+            }
+            for cv in popped.closure_vars {
+                if !outer_closure_vars
+                    .iter()
+                    .any(|existing| existing.name == cv.name)
+                {
+                    outer_closure_vars.push(cv);
+                }
+            }
+        }
+    }
+
     fn resolve_local(&self, name: &str) -> Option<u16> {
         for local in self.locals.iter().rev() {
             if local.name == name {
@@ -8161,10 +8371,160 @@ impl<'src> Parser<'src> {
         None
     }
 
+    /// Try to resolve a variable name through parent scopes for closure capture.
+    ///
+    /// If the name is found in an enclosing function's locals (or closure_vars),
+    /// this creates the necessary `ClosureVarDesc` entries in both the current
+    /// function and any intermediate functions (transitive capture), marks the
+    /// originating local as captured, and returns the closure_var index in the
+    /// current function.
+    fn resolve_closure_var(&mut self, name: &str) -> Option<u16> {
+        if self.parent_scopes.is_empty() {
+            return None;
+        }
+
+        // Check if already resolved as a closure var in the current function.
+        for (i, cv) in self.current_closure_vars.iter().enumerate() {
+            if cv.name == name {
+                #[allow(clippy::cast_possible_truncation)]
+                return Some(i as u16);
+            }
+        }
+
+        // Search parent scopes from innermost to outermost.
+        let depth = self.parent_scopes.len();
+        let mut found_depth = None;
+        let mut found_local_idx = 0u16;
+        let mut found_in_closure_vars = false;
+        let mut found_cv_idx = 0u16;
+
+        for i in (0..depth).rev() {
+            // Check the parent's locals.
+            for local in self.parent_scopes[i].locals.iter().rev() {
+                if local.name == name {
+                    found_depth = Some(i);
+                    found_local_idx = local.index;
+                    found_in_closure_vars = false;
+                    break;
+                }
+            }
+            if found_depth.is_some() {
+                break;
+            }
+            // Check the parent's own closure_vars (transitive capture).
+            for (cv_i, cv) in self.parent_scopes[i].closure_vars.iter().enumerate() {
+                if cv.name == name {
+                    found_depth = Some(i);
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        found_cv_idx = cv_i as u16;
+                    }
+                    found_in_closure_vars = true;
+                    break;
+                }
+            }
+            if found_depth.is_some() {
+                break;
+            }
+        }
+
+        let found_depth = found_depth?;
+
+        // Mark the originating local as captured.
+        if !found_in_closure_vars {
+            let cap = &mut self.parent_scopes[found_depth].captured_locals;
+            let idx = found_local_idx as usize;
+            if idx >= cap.len() {
+                cap.resize(idx + 1, false);
+            }
+            cap[idx] = true;
+        }
+
+        // Build the chain of ClosureVarDesc entries from the found scope
+        // up to the current function. Each intermediate scope needs its own
+        // closure_var entry for transitive capture.
+        let immediate_parent = depth - 1;
+
+        if found_depth == immediate_parent {
+            // Direct capture from immediate parent.
+            let cv = ClosureVarDesc {
+                name: name.to_owned(),
+                is_local: !found_in_closure_vars,
+                parent_idx: if found_in_closure_vars {
+                    found_cv_idx
+                } else {
+                    found_local_idx
+                },
+            };
+            self.current_closure_vars.push(cv);
+            #[allow(clippy::cast_possible_truncation)]
+            Some((self.current_closure_vars.len() - 1) as u16)
+        } else {
+            // Transitive capture: must add closure_var entries to each
+            // intermediate scope in the parent_scopes stack.
+            let mut prev_is_local = !found_in_closure_vars;
+            let mut prev_idx = if found_in_closure_vars {
+                found_cv_idx
+            } else {
+                found_local_idx
+            };
+
+            for scope_i in (found_depth + 1)..depth {
+                // Check if this intermediate scope already has it.
+                let existing = self.parent_scopes[scope_i]
+                    .closure_vars
+                    .iter()
+                    .position(|cv| cv.name == name);
+                if let Some(pos) = existing {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        prev_idx = pos as u16;
+                    }
+                    prev_is_local = false;
+                } else {
+                    let cv = ClosureVarDesc {
+                        name: name.to_owned(),
+                        is_local: prev_is_local,
+                        parent_idx: prev_idx,
+                    };
+                    self.parent_scopes[scope_i].closure_vars.push(cv);
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        prev_idx = (self.parent_scopes[scope_i].closure_vars.len() - 1) as u16;
+                    }
+                    prev_is_local = false;
+                }
+            }
+
+            // Finally add to the current function's closure vars.
+            let cv = ClosureVarDesc {
+                name: name.to_owned(),
+                is_local: prev_is_local,
+                parent_idx: prev_idx,
+            };
+            self.current_closure_vars.push(cv);
+            #[allow(clippy::cast_possible_truncation)]
+            Some((self.current_closure_vars.len() - 1) as u16)
+        }
+    }
+
     fn emit_load_name(&mut self, name: &str) {
         if let Some(idx) = self.resolve_local(name) {
             self.emit_op(Op::GetLocal);
             self.emit_u16(idx);
+        } else if self.function_depth > 0 {
+            if let Some(cv_idx) = self.resolve_closure_var(name) {
+                self.emit_op(Op::GetVarRef);
+                self.emit_u16(cv_idx);
+            } else {
+                let atom_idx = self.add_string_constant(name);
+                if self.with_depth > 0 {
+                    self.emit_op(Op::WithGetVar);
+                } else {
+                    self.emit_op(Op::GetGlobal);
+                }
+                self.emit_u32(atom_idx);
+            }
         } else {
             let atom_idx = self.add_string_constant(name);
             if self.with_depth > 0 {

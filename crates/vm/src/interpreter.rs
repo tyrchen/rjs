@@ -4,7 +4,7 @@
 //! using a stack-based virtual machine. It handles arithmetic, comparisons,
 //! control flow, variable access, and basic object operations.
 
-use std::{collections::HashMap, fmt::Write};
+use std::{cell::RefCell, collections::HashMap, fmt::Write, rc::Rc};
 
 use rjs_core::{
     Job, JsBigInt, JsContext, JsError, JsObject, JsRuntime, JsString, JsSymbol, JsTag, JsValue,
@@ -14,7 +14,7 @@ use rjs_parser::{Op, ParsedFunction, Parser};
 use rjs_regexp::{CompiledRegExp, RegExpFlags};
 
 use crate::{
-    frame::{CallFrame, CatchHandler, FrameKind, HandlerKind},
+    frame::{CallFrame, CatchHandler, FrameKind, HandlerKind, VarRef},
     methods::{
         self, BOUND_METHOD_MARKER, MethodId, array_join_impl, collect_array_elements,
         extract_method_id, get_array_length, make_method_value, resolve_array_static,
@@ -23,6 +23,16 @@ use crate::{
         resolve_string_method, resolve_string_static, value_to_number, value_to_string,
     },
 };
+
+thread_local! {
+    /// Storage for closure var_refs, keyed by the raw pointer address of the
+    /// `ParsedFunction` used as the closure identity. When `MakeClosure` creates
+    /// a closure with captured variables, the VarRef array is stored here.
+    /// When the closure is called, the var_refs are retrieved and installed on
+    /// the child frame.
+    static CLOSURE_VAR_REFS: RefCell<HashMap<usize, Vec<Rc<RefCell<VarRef>>>>> =
+        RefCell::new(HashMap::new());
+}
 
 /// The bytecode interpreter.
 ///
@@ -644,12 +654,41 @@ fn dispatch_op(
         Some(Op::Regexp) => exec_regexp(state, runtime)?,
         Some(Op::WithGetVar) => exec_with_get_var(state, ctx, runtime)?,
         Some(Op::WithPutVar) => exec_with_put_var(state, ctx, runtime)?,
-        // VarRef opcodes are reserved for future closure-variable support.
-        // They should not be emitted by the parser yet.
-        Some(Op::GetVarRef) | Some(Op::SetVarRef) | Some(Op::PutVarRef) => {
-            return Err(JsError::Internal(
-                "VarRef opcodes are not yet implemented".into(),
-            ));
+        Some(Op::GetVarRef) => {
+            let idx = read_u16(state)? as usize;
+            if idx >= state.var_refs.len() {
+                return Err(JsError::Internal(format!(
+                    "GetVarRef index {idx} out of bounds (len {})",
+                    state.var_refs.len()
+                )));
+            }
+            let val = state.var_refs[idx].borrow().get();
+            state.stack.push(val);
+        }
+        Some(Op::SetVarRef) => {
+            let idx = read_u16(state)? as usize;
+            if idx >= state.var_refs.len() {
+                return Err(JsError::Internal(format!(
+                    "SetVarRef index {idx} out of bounds (len {})",
+                    state.var_refs.len()
+                )));
+            }
+            let val = *state
+                .stack
+                .last()
+                .ok_or_else(|| JsError::Internal("SetVarRef: empty stack".into()))?;
+            state.var_refs[idx].borrow_mut().set(val);
+        }
+        Some(Op::PutVarRef) => {
+            let idx = read_u16(state)? as usize;
+            if idx >= state.var_refs.len() {
+                return Err(JsError::Internal(format!(
+                    "PutVarRef index {idx} out of bounds (len {})",
+                    state.var_refs.len()
+                )));
+            }
+            let val = stack_pop(&mut state.stack)?;
+            state.var_refs[idx].borrow_mut().set(val);
         }
         None => {
             return Err(JsError::Internal(format!(
@@ -3664,8 +3703,52 @@ fn exec_make_closure(state: &mut VmState<'_>) -> Result<(), JsError> {
     // Reify the function as a direct pointer to the ParsedFunction so it
     // can be called from any scope (not just the defining scope).
     // This is critical for closures passed across function boundaries.
-    let func_ptr = std::ptr::from_ref(&state.functions[func_idx as usize]) as usize;
+    let func = &state.functions[func_idx as usize];
+    let func_ptr = std::ptr::from_ref(func) as usize;
     debug_assert!(func_ptr >= CLOSURE_PTR_THRESHOLD);
+
+    // Build VarRef array for closures that capture variables.
+    if !func.closure_vars.is_empty() {
+        let mut closure_var_refs = Vec::with_capacity(func.closure_vars.len());
+        for cv in &func.closure_vars {
+            if cv.is_local {
+                // Direct capture from parent's local slot. Reuse existing
+                // VarRef if one was already created for this slot (shared
+                // mutable binding), otherwise create a new one.
+                let local_idx = cv.parent_idx as usize;
+                // Ensure local_var_refs is large enough.
+                if state.local_var_refs.len() <= local_idx {
+                    state.local_var_refs.resize(local_idx + 1, None);
+                }
+                let vr = if let Some(existing) = &state.local_var_refs[local_idx] {
+                    existing.clone()
+                } else {
+                    let val = if local_idx < state.locals.len() {
+                        state.locals[local_idx]
+                    } else {
+                        JsValue::UNDEFINED
+                    };
+                    let new_vr = Rc::new(RefCell::new(VarRef::new(val)));
+                    state.local_var_refs[local_idx] = Some(new_vr.clone());
+                    new_vr
+                };
+                closure_var_refs.push(vr);
+            } else {
+                // Transitive capture: reuse parent's VarRef.
+                let parent_cv_idx = cv.parent_idx as usize;
+                if parent_cv_idx < state.var_refs.len() {
+                    closure_var_refs.push(state.var_refs[parent_cv_idx].clone());
+                } else {
+                    // Fallback: create a fresh undefined VarRef.
+                    closure_var_refs.push(Rc::new(RefCell::new(VarRef::new(JsValue::UNDEFINED))));
+                }
+            }
+        }
+        CLOSURE_VAR_REFS.with(|map| {
+            map.borrow_mut().insert(func_ptr, closure_var_refs);
+        });
+    }
+
     #[allow(clippy::cast_possible_truncation)]
     let val = JsValue::new_ptr(JsTag::FunctionBytecode, func_ptr as *mut u8);
     state.stack.push(val);
@@ -3696,6 +3779,49 @@ fn restore_captured_with_stack(
         }
     }
     result
+}
+
+/// Sync the current frame's local values into any VarRefs that were created
+/// for those locals. Called before entering a closure call so the closure
+/// sees the most recent values of captured variables.
+fn sync_local_var_refs(state: &mut VmState<'_>) {
+    for (i, slot) in state.local_var_refs.iter().enumerate() {
+        if let Some(vr) = slot
+            && i < state.locals.len()
+        {
+            vr.borrow_mut().set(state.locals[i]);
+        }
+    }
+}
+
+/// Sync VarRef values back into the current frame's locals. Called after
+/// a closure returns, in case the closure mutated a captured variable.
+fn sync_var_refs_to_locals(state: &mut VmState<'_>) {
+    for (i, slot) in state.local_var_refs.iter().enumerate() {
+        if let Some(vr) = slot
+            && i < state.locals.len()
+        {
+            state.locals[i] = vr.borrow().get();
+        }
+    }
+}
+
+/// Close (detach) all VarRef cells that were created for captured locals
+/// in this frame. This copies the current local value into the VarRef's
+/// own storage so that closures retain access after the frame is destroyed.
+///
+/// QuickJS reference: `close_var_refs` in quickjs.c.
+fn close_local_var_refs(state: &mut VmState<'_>) {
+    for (i, slot) in state.local_var_refs.iter().enumerate() {
+        if let Some(vr) = slot {
+            let current_val = if i < state.locals.len() {
+                state.locals[i]
+            } else {
+                JsValue::UNDEFINED
+            };
+            vr.borrow_mut().set(current_val);
+        }
+    }
 }
 
 /// Method-call variant of `Op::Call`. The stack layout produced by the
@@ -3938,16 +4064,25 @@ fn call_reified_closure(
     // SAFETY: ptr_val is a pointer to a ParsedFunction that was created by
     // reify_func_value from a valid function reference.
     let func: &ParsedFunction = unsafe { &*(ptr_val as *const ParsedFunction) };
-    call_parsed_function(func, this_val, args, state, ctx, runtime)
+    // Sync parent frame's locals to any VarRefs before entering the closure.
+    // This ensures the closure sees the most recent values of captured variables.
+    sync_local_var_refs(state);
+    // Retrieve captured VarRefs for this closure (if any).
+    let var_refs = CLOSURE_VAR_REFS.with(|map| map.borrow().get(&ptr_val).cloned());
+    let result =
+        call_parsed_function_with_var_refs(func, this_val, args, var_refs, state, ctx, runtime);
+    // After the closure returns, sync VarRef values back to parent locals
+    // in case the closure mutated a captured variable.
+    sync_var_refs_to_locals(state);
+    result
 }
 
-/// Call a `ParsedFunction` with the given `this` and args, returning the
-/// function's return value directly (unlike `call_parsed_function_with_this`
-/// which is designed for constructor calls).
-fn call_parsed_function(
+/// Call a `ParsedFunction` with optional captured VarRefs from a closure.
+fn call_parsed_function_with_var_refs(
     func: &ParsedFunction,
     this_val: JsValue,
     args: &[JsValue],
+    var_refs: Option<Vec<Rc<RefCell<VarRef>>>>,
     state: &mut VmState<'_>,
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
@@ -4005,11 +4140,16 @@ fn call_parsed_function(
         pending_abrupt_jump: None,
         template_entries: &func.template_entries,
         func_identity: std::ptr::from_ref(func) as usize,
-        var_refs: Vec::new(),
+        var_refs: var_refs.unwrap_or_default(),
         local_var_refs: Vec::new(),
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
+
+    // Detach any VarRefs pointing to locals in this frame before it is
+    // destroyed. This copies the current local values into the VarRef's
+    // own storage so closures can still access them after the frame exits.
+    close_local_var_refs(&mut child_state);
 
     let globals = unsafe { &mut *state.globals };
     if let Some(prev) = old_arguments {
