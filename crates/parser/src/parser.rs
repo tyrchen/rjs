@@ -92,15 +92,11 @@ struct DefaultBytecode {
 fn pattern_has_default(pattern: &BindingPattern) -> bool {
     match pattern {
         BindingPattern::Array { elements, .. } => elements.iter().any(|e| {
-            matches!(
-                e,
-                ArrayPatternElement::Element {
-                    default: Some(_),
-                    ..
-                }
-            )
+            matches!(e, ArrayPatternElement::Element { default: Some(_), .. })
         }),
-        BindingPattern::Object { properties, .. } => properties.iter().any(|p| p.default.is_some()),
+        BindingPattern::Object { properties, .. } => {
+            properties.iter().any(|p| p.default.is_some())
+        }
     }
 }
 
@@ -510,13 +506,6 @@ pub struct ParsedFunction {
     /// Whether this function was defined inside a `with` block and needs
     /// to inherit the caller's with-scope chain at call time.
     pub needs_with_scope: bool,
-    /// Whether this function is an arrow function (inherits `this` from
-    /// the enclosing lexical scope rather than having its own `this`).
-    pub is_arrow: bool,
-    /// Local variable names indexed by slot, for closure variable capture.
-    /// Inner functions access outer locals via `GetGlobal(name)`, so we
-    /// need to export the caller's locals to the globals map at call time.
-    pub local_names: Vec<String>,
     /// Template-strings table for tagged template literals. Each entry holds
     /// the cooked and raw strings for one call site, indexed by
     /// `Op::TemplateObject` operands.
@@ -846,9 +835,7 @@ impl<'src> Parser<'src> {
             is_derived_ctor: false,
             has_super_access: false,
             needs_with_scope: false,
-            is_arrow: false,
             template_entries: std::mem::take(&mut self.template_entries),
-            local_names: self.locals.iter().map(|l| l.name.clone()).collect(),
         })
     }
 
@@ -1045,19 +1032,8 @@ impl<'src> Parser<'src> {
     fn parse_block(&mut self) -> Result<(), ParseError> {
         self.expect(&Token::LBrace)?;
         self.block_lexical_scopes.push((Vec::new(), Vec::new()));
-        // Save locals length so lexical (let/const) bindings declared
-        // inside this block are removed from scope when the block ends,
-        // while var-scoped bindings (which reuse existing slots) are kept.
-        let saved_locals_len = self.locals.len();
         while self.current != Token::RBrace && self.current != Token::Eof {
             self.parse_statement()?;
-        }
-        // Only truncate if new locals were added (let/const inside block).
-        // Var declarations inside blocks reuse existing local slots via
-        // declare_local(), so they don't increase the locals count beyond
-        // the function-scoped entries.
-        if self.locals.len() > saved_locals_len {
-            self.locals.truncate(saved_locals_len);
         }
         self.block_lexical_scopes.pop();
         self.expect(&Token::RBrace)?;
@@ -1199,27 +1175,11 @@ impl<'src> Parser<'src> {
             // read them via global lookups. Technically top-level let/const
             // live in the script's lexical environment — distinct from the
             // global object — but we approximate by using global bindings.
-            // At script level (function_depth == 0), all declarations
-            // bind globally so that nested functions can read them via
-            // global lookups. Block scoping for top-level let/const is
-            // not yet supported because the closure capture mechanism
-            // relies on globals for cross-function variable access.
             let use_global = self.function_depth == 0;
             let local_idx = if use_global {
                 0
-            } else if is_var {
-                self.declare_local(&name)
             } else {
-                // For let/const, always allocate a fresh local slot so that
-                // block-scoped variables properly shadow identically-named
-                // variables in outer blocks.
-                let idx = self.next_local;
-                self.locals.push(LocalVar {
-                    name: name.clone(),
-                    index: idx,
-                });
-                self.next_local += 1;
-                idx
+                self.declare_local(&name)
             };
 
             if self.eat(&Token::Eq)? {
@@ -2459,15 +2419,7 @@ impl<'src> Parser<'src> {
                     self.compile_destructuring(&pattern, temp_slot)?;
                 } else {
                     let name = self.expect_identifier()?;
-                    // Always allocate a fresh local for the catch binding so
-                    // it does not shadow an identically-named outer catch
-                    // variable in the same slot.
-                    let local_idx = self.next_local;
-                    self.locals.push(LocalVar {
-                        name: name.clone(),
-                        index: local_idx,
-                    });
-                    self.next_local += 1;
+                    let local_idx = self.declare_local(&name);
                     self.expect(&Token::RParen)?;
                     self.emit_op(Op::GetException);
                     self.emit_op(Op::SetLocal);
@@ -3138,7 +3090,6 @@ impl<'src> Parser<'src> {
             self.emit_op(ret_op);
         }
 
-        let local_names = self.locals.iter().map(|l| l.name.clone()).collect();
         #[allow(clippy::cast_possible_truncation)]
         let func = ParsedFunction {
             bytecode: std::mem::take(&mut self.bytecode),
@@ -3157,9 +3108,7 @@ impl<'src> Parser<'src> {
             is_derived_ctor: false,
             has_super_access: false,
             needs_with_scope: parent_had_with,
-            is_arrow: false,
             template_entries: std::mem::take(&mut self.template_entries),
-            local_names,
         };
 
         // Restore outer state
@@ -3405,7 +3354,6 @@ impl<'src> Parser<'src> {
             self.emit_op(Op::Return);
         }
 
-        let local_names_fn = self.locals.iter().map(|l| l.name.clone()).collect();
         #[allow(clippy::cast_possible_truncation)]
         let func = ParsedFunction {
             bytecode: std::mem::take(&mut self.bytecode),
@@ -3424,9 +3372,7 @@ impl<'src> Parser<'src> {
             is_derived_ctor: false,
             has_super_access: false,
             needs_with_scope: parent_had_with_fn,
-            is_arrow: false,
             template_entries: std::mem::take(&mut self.template_entries),
-            local_names: local_names_fn,
         };
 
         // Restore outer state
@@ -3555,12 +3501,10 @@ impl<'src> Parser<'src> {
             self.synthesize_default_ctor(name, has_extends, &elements)?
         };
 
-        // Mark the constructor function appropriately and set its name to
-        // the class name so that `ClassName.name` returns the correct value.
+        // Mark the constructor function appropriately
         if let Some(f) = self.functions.get_mut(ctor_func_idx) {
             f.is_class_ctor = true;
             f.is_derived_ctor = has_extends;
-            f.name = name.to_owned();
         }
 
         // Emit: ClassCreate <ctor_func_idx>
@@ -4314,7 +4258,6 @@ impl<'src> Parser<'src> {
             self.emit_op(Op::Return);
         }
 
-        let local_names_cls = self.locals.iter().map(|l| l.name.clone()).collect();
         let func = ParsedFunction {
             bytecode: std::mem::take(&mut self.bytecode),
             constants: std::mem::take(&mut self.constants),
@@ -4332,9 +4275,7 @@ impl<'src> Parser<'src> {
             is_derived_ctor: is_derived,
             has_super_access: false,
             needs_with_scope: false,
-            is_arrow: false,
             template_entries: std::mem::take(&mut self.template_entries),
-            local_names: local_names_cls,
         };
 
         // Restore outer state
@@ -4391,7 +4332,6 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::LoadUndefined);
         self.emit_op(Op::Return);
 
-        let local_names_init = self.locals.iter().map(|l| l.name.clone()).collect();
         let func = ParsedFunction {
             bytecode: std::mem::take(&mut self.bytecode),
             constants: std::mem::take(&mut self.constants),
@@ -4409,9 +4349,7 @@ impl<'src> Parser<'src> {
             is_derived_ctor: false,
             has_super_access: false,
             needs_with_scope: false,
-            is_arrow: false,
             template_entries: std::mem::take(&mut self.template_entries),
-            local_names: local_names_init,
         };
 
         // Restore outer state
@@ -4539,7 +4477,6 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::LoadUndefined);
         self.emit_op(Op::Return);
 
-        let local_names_fi = self.locals.iter().map(|l| l.name.clone()).collect();
         let func = ParsedFunction {
             bytecode: std::mem::take(&mut self.bytecode),
             constants: std::mem::take(&mut self.constants),
@@ -4557,9 +4494,7 @@ impl<'src> Parser<'src> {
             is_derived_ctor: false,
             has_super_access: false,
             needs_with_scope: false,
-            is_arrow: false,
             template_entries: std::mem::take(&mut self.template_entries),
-            local_names: local_names_fi,
         };
 
         self.bytecode = outer_bytecode;
@@ -4684,7 +4619,6 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::LoadUndefined);
         self.emit_op(Op::Return);
 
-        let local_names_si = self.locals.iter().map(|l| l.name.clone()).collect();
         let func = ParsedFunction {
             bytecode: std::mem::take(&mut self.bytecode),
             constants: std::mem::take(&mut self.constants),
@@ -4702,9 +4636,7 @@ impl<'src> Parser<'src> {
             is_derived_ctor: false,
             has_super_access: false,
             needs_with_scope: false,
-            is_arrow: false,
             template_entries: std::mem::take(&mut self.template_entries),
-            local_names: local_names_si,
         };
 
         self.bytecode = outer_bytecode;
@@ -6465,9 +6397,9 @@ impl<'src> Parser<'src> {
         // destructuring-default bytecode references constant indices from the
         // outer scope.  Copy the outer constants into the inner pool so those
         // indices remain valid.
-        let has_destructuring_defaults = params
-            .iter()
-            .any(|p| matches!(p, ParamSpec::Pattern(pat) if pattern_has_default(pat)));
+        let has_destructuring_defaults = params.iter().any(|p| {
+            matches!(p, ParamSpec::Pattern(pat) if pattern_has_default(pat))
+        });
         if has_destructuring_defaults {
             self.constants = outer_constants.clone();
         }
@@ -6545,7 +6477,6 @@ impl<'src> Parser<'src> {
             self.emit_op(ret_op);
         }
 
-        let local_names_arrow = self.locals.iter().map(|l| l.name.clone()).collect();
         #[allow(clippy::cast_possible_truncation)]
         let func = ParsedFunction {
             bytecode: std::mem::take(&mut self.bytecode),
@@ -6564,9 +6495,7 @@ impl<'src> Parser<'src> {
             is_derived_ctor: false,
             has_super_access: false,
             needs_with_scope: parent_had_with_gs,
-            is_arrow: true,
             template_entries: std::mem::take(&mut self.template_entries),
-            local_names: local_names_arrow,
         };
 
         self.bytecode = outer_bytecode;

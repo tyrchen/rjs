@@ -1991,12 +1991,6 @@ fn resolve_function_name(func_idx: usize, state: &VmState<'_>) -> JsValue {
         }
         return make_string_value(&func.name);
     }
-    // Builtin constructors/namespaces (e.g., TypeError, Array, Object).
-    if func_idx >= BUILTIN_FN_MARKER {
-        let builtin_id = func_idx - BUILTIN_FN_MARKER;
-        let name = builtin_constructor_name(builtin_id);
-        return make_string_value(name);
-    }
     // Bound method values carry their name in method_info.
     if let Some(mid) = extract_method_id_from_idx(func_idx) {
         let (name, _) = methods::method_info(mid);
@@ -3621,13 +3615,10 @@ fn exec_make_closure(state: &mut VmState<'_>) -> Result<(), JsError> {
         globals.insert(count_key, JsValue::new_int(state.with_stack.len() as i32));
     }
 
-    // Reify the function as a direct pointer to the ParsedFunction so it
-    // can be called from any scope (not just the defining scope).
-    // This is critical for closures passed across function boundaries.
-    let func_ptr = std::ptr::from_ref(&state.functions[func_idx as usize]) as usize;
-    debug_assert!(func_ptr >= CLOSURE_PTR_THRESHOLD);
-    #[allow(clippy::cast_possible_truncation)]
-    let val = JsValue::new_ptr(JsTag::FunctionBytecode, func_ptr as *mut u8);
+    // Encode the function index using the FunctionBytecode tag so the
+    // interpreter can look it up on Call.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let val = JsValue::new_ptr(JsTag::FunctionBytecode, func_idx as usize as *mut u8);
     state.stack.push(val);
     Ok(())
 }
@@ -3912,12 +3903,6 @@ fn call_parsed_function(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    // Arrow functions inherit `this` from the enclosing lexical scope.
-    let this_val = if func.is_arrow {
-        state.this_val
-    } else {
-        this_val
-    };
     let mut child_locals = vec![JsValue::UNDEFINED; func.var_count as usize];
     for (i, arg) in args.iter().enumerate() {
         if i < child_locals.len() {
@@ -3937,26 +3922,6 @@ fn call_parsed_function(
     let arguments_obj = create_arguments_object(runtime, args);
     let globals = unsafe { &mut *state.globals };
     let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
-
-    // Export the caller's locals to globals so inner functions can access
-    // them via GetGlobal. This provides lightweight closure variable capture.
-    let caller_identity = state.func_identity;
-    let caller_local_names: &[String] = if caller_identity >= CLOSURE_PTR_THRESHOLD {
-        let caller_func: &ParsedFunction = unsafe { &*(caller_identity as *const ParsedFunction) };
-        &caller_func.local_names
-    } else {
-        &[]
-    };
-    let mut saved_locals: Vec<(String, Option<JsValue>)> = Vec::new();
-    for (i, name) in caller_local_names.iter().enumerate() {
-        if name.starts_with('.') || name.is_empty() {
-            continue;
-        }
-        if i < state.locals.len() {
-            let old = globals.insert(name.clone(), state.locals[i]);
-            saved_locals.push((name.clone(), old));
-        }
-    }
 
     let inherited_with_pf = if func.needs_with_scope {
         if !state.with_stack.is_empty() {
@@ -3995,33 +3960,7 @@ fn call_parsed_function(
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
 
-    // Sync caller locals back from the child's view — if the child
-    // modified a captured variable via SetGlobal, the parent local must
-    // see the updated value.
-    {
-        let globals_ref = unsafe { &*state.globals };
-        for (i, name) in caller_local_names.iter().enumerate() {
-            if name.starts_with('.') || name.is_empty() {
-                continue;
-            }
-            if i < state.locals.len()
-                && let Some(updated) = globals_ref.get(name)
-            {
-                state.locals[i] = *updated;
-            }
-        }
-    }
-
     let globals = unsafe { &mut *state.globals };
-    // Restore previously saved globals that were shadowed by caller locals.
-    for (name, old_val) in saved_locals {
-        if let Some(prev) = old_val {
-            globals.insert(name, prev);
-        } else {
-            globals.remove(&name);
-        }
-    }
-
     if let Some(prev) = old_arguments {
         globals.insert("arguments".to_owned(), prev);
     } else {
@@ -4080,25 +4019,6 @@ fn call_user_function(
     let globals = unsafe { &mut *state.globals };
     let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
 
-    // Export caller locals to globals for closure variable capture.
-    let caller_id_uf = state.func_identity;
-    let caller_names_uf: &[String] = if caller_id_uf >= CLOSURE_PTR_THRESHOLD {
-        let pf: &ParsedFunction = unsafe { &*(caller_id_uf as *const ParsedFunction) };
-        &pf.local_names
-    } else {
-        &[]
-    };
-    let mut saved_locals_uf: Vec<(String, Option<JsValue>)> = Vec::new();
-    for (i, name) in caller_names_uf.iter().enumerate() {
-        if name.starts_with('.') || name.is_empty() {
-            continue;
-        }
-        if i < state.locals.len() {
-            let old = globals.insert(name.clone(), state.locals[i]);
-            saved_locals_uf.push((name.clone(), old));
-        }
-    }
-
     // When called as obj.method(), pass the receiver as `this`.
     // When called as a bare function, use undefined (non-strict) or
     // inherit the outer this.
@@ -4147,30 +4067,7 @@ fn call_user_function(
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
 
-    // Sync captured locals back to parent.
-    {
-        let g = unsafe { &*state.globals };
-        for (i, name) in caller_names_uf.iter().enumerate() {
-            if name.starts_with('.') || name.is_empty() {
-                continue;
-            }
-            if i < state.locals.len()
-                && let Some(updated) = g.get(name)
-            {
-                state.locals[i] = *updated;
-            }
-        }
-    }
-
     let globals = unsafe { &mut *state.globals };
-    for (name, old_val) in saved_locals_uf {
-        if let Some(prev) = old_val {
-            globals.insert(name, prev);
-        } else {
-            globals.remove(&name);
-        }
-    }
-
     if let Some(prev) = old_arguments {
         globals.insert("arguments".to_owned(), prev);
     } else {
@@ -6332,7 +6229,7 @@ fn dispatch_array_push(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, J
     let mut len = get_array_length(obj);
     for arg in args {
         obj.set_property_by_name(len.to_string(), *arg);
-        len = len.saturating_add(1);
+        len += 1;
     }
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(len));
     Ok(JsValue::new_int(len))
@@ -6586,7 +6483,7 @@ fn dispatch_array_splice(
         obj.set_property_by_name((start + i as i32).to_string(), *item);
     }
 
-    let new_len = len.saturating_add(shift);
+    let new_len = len + shift;
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(new_len));
     Ok(build_array_from_vec(runtime, &deleted))
 }
@@ -11031,11 +10928,6 @@ fn dispatch_ta_for_each(
 ) -> Result<JsValue, JsError> {
     let (obj, _kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !is_callable(callback) {
-        return Err(JsError::Type(
-            "TypedArray.prototype.forEach callback is not a function".into(),
-        ));
-    }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in 0..length {
         let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
@@ -11058,11 +10950,6 @@ fn dispatch_ta_map(
 ) -> Result<JsValue, JsError> {
     let (obj, kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !is_callable(callback) {
-        return Err(JsError::Type(
-            "TypedArray.prototype.map callback is not a function".into(),
-        ));
-    }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let byte_len = length * kind.element_size();
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -11090,11 +10977,6 @@ fn dispatch_ta_filter(
 ) -> Result<JsValue, JsError> {
     let (obj, kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !is_callable(callback) {
-        return Err(JsError::Type(
-            "TypedArray.prototype.filter callback is not a function".into(),
-        ));
-    }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let mut kept = Vec::new();
     for i in 0..length {
@@ -11128,11 +11010,6 @@ fn dispatch_ta_reduce(
 ) -> Result<JsValue, JsError> {
     let (obj, _kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !is_callable(callback) {
-        return Err(JsError::Type(
-            "TypedArray.prototype.reduce callback is not a function".into(),
-        ));
-    }
     let has_initial = args.len() >= 2;
     let mut acc;
     let start;
@@ -11176,11 +11053,6 @@ fn dispatch_ta_reduce_right(
 ) -> Result<JsValue, JsError> {
     let (obj, _kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !is_callable(callback) {
-        return Err(JsError::Type(
-            "TypedArray.prototype.reduceRight callback is not a function".into(),
-        ));
-    }
     let has_initial = args.len() >= 2;
     let mut acc;
     let start;
@@ -11224,9 +11096,6 @@ fn dispatch_ta_every(
 ) -> Result<JsValue, JsError> {
     let (obj, _kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !is_callable(callback) {
-        return Err(JsError::Type("callback is not a function".into()));
-    }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in 0..length {
         let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
@@ -11252,9 +11121,6 @@ fn dispatch_ta_some(
 ) -> Result<JsValue, JsError> {
     let (obj, _kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !is_callable(callback) {
-        return Err(JsError::Type("callback is not a function".into()));
-    }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in 0..length {
         let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
@@ -11280,9 +11146,6 @@ fn dispatch_ta_find(
 ) -> Result<JsValue, JsError> {
     let (obj, _kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !is_callable(callback) {
-        return Err(JsError::Type("callback is not a function".into()));
-    }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in 0..length {
         let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
@@ -11308,9 +11171,6 @@ fn dispatch_ta_find_index(
 ) -> Result<JsValue, JsError> {
     let (obj, _kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !is_callable(callback) {
-        return Err(JsError::Type("callback is not a function".into()));
-    }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in 0..length {
         let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
@@ -11336,9 +11196,6 @@ fn dispatch_ta_find_last(
 ) -> Result<JsValue, JsError> {
     let (obj, _kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !is_callable(callback) {
-        return Err(JsError::Type("callback is not a function".into()));
-    }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in (0..length).rev() {
         let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
@@ -11364,9 +11221,6 @@ fn dispatch_ta_find_last_index(
 ) -> Result<JsValue, JsError> {
     let (obj, _kind, length) = ta_info(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !is_callable(callback) {
-        return Err(JsError::Type("callback is not a function".into()));
-    }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     for i in (0..length).rev() {
         let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
@@ -11900,12 +11754,6 @@ fn create_error_object(runtime: &mut JsRuntime, error_type_id: usize, args: &[Js
     // Set the name property
     let name = error_builtin_name(error_type_id);
     obj.set_property_by_name("name".to_owned(), make_string_value(name));
-    // Set constructor to the builtin error constructor so that
-    // `(new TypeError()).constructor === TypeError` holds.
-    let marker = BUILTIN_FN_MARKER + error_type_id;
-    #[allow(clippy::cast_possible_truncation)]
-    let ctor = JsValue::new_ptr(JsTag::FunctionBytecode, marker as *mut u8);
-    obj.set_property_by_name("constructor".to_owned(), ctor);
     let mut msg_str = String::new();
     if let Some(msg) = args.first()
         && !msg.is_undefined()
@@ -14531,14 +14379,14 @@ fn is_constructor_value(val: JsValue) -> bool {
         // functions, but we don't track that separately yet).
         return true;
     }
-    if val.is_object()
-        && let Some(ptr) = val.as_ptr()
-    {
-        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-        // Class constructors and closure functions are constructors
-        return obj.has_own_property_by_name("$$class_func_ptr")
-            || obj.has_own_property_by_name("$$class_ctor")
-            || obj.has_own_property_by_name("$$closure_func_ptr");
+    if val.is_object() {
+        if let Some(ptr) = val.as_ptr() {
+            let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+            // Class constructors and closure functions are constructors
+            return obj.has_own_property_by_name("$$class_func_ptr")
+                || obj.has_own_property_by_name("$$class_ctor")
+                || obj.has_own_property_by_name("$$closure_func_ptr");
+        }
     }
     false
 }
@@ -15190,12 +15038,6 @@ fn exec_class_create(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result
     ctor_obj.set_property_by_name("$$class_func_ptr".to_owned(), ptr_val);
     // Store the field init function index (will be set by ClassFieldInit if needed)
     ctor_obj.set_property_by_name("$$field_init".to_owned(), JsValue::new_int(-1));
-
-    // Set the class name from the ParsedFunction's name.
-    let func_name = &state.functions[ctor_func_idx].name;
-    if !func_name.is_empty() {
-        ctor_obj.set_property_by_name("name".to_owned(), make_string_value(func_name));
-    }
 
     // Create the prototype object
     let proto_shape = rjs_core::Shape::new(None);
