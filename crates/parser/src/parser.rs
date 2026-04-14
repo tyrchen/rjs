@@ -64,6 +64,8 @@ enum ParamSpec {
     Pattern(BindingPattern),
     /// A destructuring parameter with a default expression (e.g. `([x] = [])`).
     PatternDefault(BindingPattern, DefaultExprRange),
+    /// A rest parameter (`...name`). Treated as a non-simple parameter.
+    Rest(String),
 }
 
 /// Compute ES spec `[[FunctionLength]]`: count of parameters before the first
@@ -73,7 +75,7 @@ fn compute_fn_length(params: &[ParamSpec]) -> u16 {
     for p in params {
         match p {
             ParamSpec::Ident(_) | ParamSpec::Pattern(_) => count += 1,
-            ParamSpec::IdentDefault(_, _) | ParamSpec::PatternDefault(_, _) => break,
+            ParamSpec::IdentDefault(_, _) | ParamSpec::PatternDefault(_, _) | ParamSpec::Rest(_) => break,
         }
     }
     count
@@ -3464,7 +3466,7 @@ impl<'src> Parser<'src> {
         let mut default_ops: Vec<(u16, DefaultExprRange)> = Vec::new();
         for param in &params {
             match param {
-                ParamSpec::Ident(name) => {
+                ParamSpec::Ident(name) | ParamSpec::Rest(name) => {
                     self.declare_local(name);
                 }
                 ParamSpec::IdentDefault(name, range) => {
@@ -3533,7 +3535,7 @@ impl<'src> Parser<'src> {
             let mut names: Vec<&str> = Vec::new();
             for p in &params {
                 let n_opt = match p {
-                    ParamSpec::Ident(n) | ParamSpec::IdentDefault(n, _) => Some(n),
+                    ParamSpec::Ident(n) | ParamSpec::IdentDefault(n, _) | ParamSpec::Rest(n) => Some(n),
                     ParamSpec::Pattern(_) | ParamSpec::PatternDefault(_, _) => None,
                 };
                 if let Some(n) = n_opt {
@@ -5027,7 +5029,7 @@ impl<'src> Parser<'src> {
                 // Rest parameter
                 if self.eat(&Token::DotDotDot)? {
                     let name = self.expect_identifier()?;
-                    params.push(ParamSpec::Ident(name));
+                    params.push(ParamSpec::Rest(name));
                     break;
                 }
                 // Destructuring parameter
@@ -5489,6 +5491,17 @@ impl<'src> Parser<'src> {
         if matches!(target, LhsTarget::Unknown) {
             return Err(self.error("invalid left-hand side expression in prefix operation"));
         }
+        // In strict mode, ++eval / ++arguments / --eval / --arguments are SyntaxErrors.
+        if self.strict_mode {
+            if let LhsTarget::Global(atom_idx) = target {
+                let name = self.get_constant_string(atom_idx);
+                if name == "eval" || name == "arguments" {
+                    return Err(self.error(&format!(
+                        "'++' / '--' may not be used on '{name}' in strict mode"
+                    )));
+                }
+            }
+        }
         match target {
             LhsTarget::Local(idx) => {
                 if increment {
@@ -5559,6 +5572,17 @@ impl<'src> Parser<'src> {
         let target = self.extract_lhs_target(bc_start);
         if matches!(target, LhsTarget::Unknown) {
             return Err(self.error("invalid left-hand side expression in postfix operation"));
+        }
+        // In strict mode, eval++ / arguments++ / eval-- / arguments-- are SyntaxErrors.
+        if self.strict_mode {
+            if let LhsTarget::Global(atom_idx) = target {
+                let name = self.get_constant_string(atom_idx);
+                if name == "eval" || name == "arguments" {
+                    return Err(self.error(&format!(
+                        "'++' / '--' may not be used on '{name}' in strict mode"
+                    )));
+                }
+            }
         }
         match target {
             LhsTarget::Local(idx) => {
@@ -6853,7 +6877,7 @@ impl<'src> Parser<'src> {
         let mut default_ops: Vec<(u16, DefaultExprRange)> = Vec::new();
         for param in &params {
             match param {
-                ParamSpec::Ident(name) => {
+                ParamSpec::Ident(name) | ParamSpec::Rest(name) => {
                     self.declare_local(name);
                 }
                 ParamSpec::IdentDefault(name, range) => {
