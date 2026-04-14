@@ -12877,6 +12877,21 @@ fn exec_define_property(state: &mut VmState<'_>) -> Result<(), JsError> {
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+
+        // ES2015 B.3.1: `__proto__: value` in object literal sets the prototype
+        // instead of creating a data property.
+        if name == "__proto__" {
+            if value.is_object() {
+                if let Some(proto_ptr) = value.as_ptr() {
+                    obj.set_proto(proto_ptr.cast::<JsObject>());
+                }
+            } else if value.is_null() {
+                obj.clear_proto();
+            }
+            // Non-object, non-null values are ignored (spec step 6b).
+            return Ok(());
+        }
+
         // Reify function-index values into direct pointers so the stored
         // closure can be invoked from any frame (e.g. a generator body with
         // its own `functions` slice).
