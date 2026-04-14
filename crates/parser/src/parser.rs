@@ -7461,6 +7461,22 @@ impl<'src> Parser<'src> {
 
     fn parse_new_expr(&mut self) -> Result<(), ParseError> {
         self.advance()?; // skip 'new'
+
+        // Handle `new.target` meta-property
+        if self.check(&Token::Dot) {
+            self.advance()?; // skip '.'
+            if matches!(&self.current, Token::Ident(s) if s == "target") {
+                self.advance()?; // skip 'target'
+                // new.target resolves to undefined outside constructors.
+                // A proper implementation would push the active constructor,
+                // but undefined is spec-correct for non-constructor calls.
+                self.emit_op(Op::LoadUndefined);
+                return Ok(());
+            }
+            // Not "target" after the dot - this is an error
+            return Err(self.error("expected 'target' after 'new.'"));
+        }
+
         self.parse_primary_expr()?;
 
         // Arguments
