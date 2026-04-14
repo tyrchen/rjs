@@ -1196,12 +1196,13 @@ impl<'src> Parser<'src> {
             Token::Ident(_) => {
                 // Check for labeled statement: `ident : statement`
                 if self.peek_is_colon() {
-                    // In iteration bodies, `label: function f() {}` is forbidden
-                    // (IsLabelledFunction). Check recursively through labels.
-                    if forbid_func_decl && self.is_labelled_function() {
+                    // Per ECMA-262, IsLabelledFunction(Statement) must be false
+                    // for if/with/iteration statement bodies. When allow_lexical
+                    // is false, we're in a single-statement context where
+                    // labelled function declarations are forbidden.
+                    if !allow_lexical && self.is_labelled_function() {
                         return Err(self.error(
-                            "labelled function declarations are not allowed as the body of an \
-                             iteration statement",
+                            "labelled function declarations are not allowed in this context",
                         ));
                     }
                     return self.parse_labeled_statement();
