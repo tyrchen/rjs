@@ -708,6 +708,12 @@ fn dispatch_op(
             let globals = unsafe { &mut *state.globals };
             globals.entry(name).or_insert(JsValue::UNDEFINED);
         }
+        Some(Op::SilentPop) => {
+            // Pop the top of the stack without updating `last_pop`.
+            // Used by var/let/const declarations whose completion value is
+            // `empty` per spec.
+            stack_pop(&mut state.stack)?;
+        }
         None => {
             return Err(JsError::Internal(format!(
                 "unknown opcode: {op_byte} at pc {}",
@@ -841,6 +847,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         171 => Some(Op::SetVarRef),
         172 => Some(Op::PutVarRef),
         173 => Some(Op::DeclareGlobalVar),
+        174 => Some(Op::SilentPop),
         255 => Some(Op::Halt),
         _ => None,
     }

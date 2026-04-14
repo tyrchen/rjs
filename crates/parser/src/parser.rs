@@ -507,6 +507,11 @@ pub enum Op {
     /// Operand: `[u32 atom]`. Stack: unchanged.
     DeclareGlobalVar = 173,
 
+    /// Pop the top of the stack without updating the completion value
+    /// (`last_pop`). Used by `var`/`let`/`const` declarations whose
+    /// completion value is `empty` per spec.
+    SilentPop = 174,
+
     /// Halt execution (end of script).
     Halt = 255,
 }
@@ -1323,7 +1328,8 @@ impl<'src> Parser<'src> {
                     self.emit_op(Op::SetLocal);
                     self.emit_u16(local_idx);
                 }
-                self.emit_op(Op::Pop);
+                // Use SilentPop: var/let/const completion value is `empty`.
+                self.emit_op(Op::SilentPop);
             } else if require_init {
                 return Err(self.error("missing initializer in const declaration"));
             } else {
@@ -1339,7 +1345,8 @@ impl<'src> Parser<'src> {
                     self.emit_op(Op::SetLocal);
                     self.emit_u16(local_idx);
                 }
-                self.emit_op(Op::Pop);
+                // Use SilentPop: var/let/const completion value is `empty`.
+                self.emit_op(Op::SilentPop);
             }
 
             if !self.eat(&Token::Comma)? {
@@ -1501,6 +1508,9 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::JumpIfFalse);
         self.emit_jump_placeholder(else_label);
 
+        // Reset completion value to undefined so that empty bodies produce
+        // `undefined` rather than leaking the previous statement's value.
+        self.emit_completion_reset();
         self.parse_non_lexical_statement()?;
 
         if self.eat(&Token::Else)? {
@@ -1508,10 +1518,19 @@ impl<'src> Parser<'src> {
             self.emit_op(Op::Jump);
             self.emit_jump_placeholder(end_label);
             self.patch_label(else_label);
+            self.emit_completion_reset();
             self.parse_non_lexical_statement()?;
             self.patch_label(end_label);
         } else {
+            // No else: when condition is false, spec says return
+            // NormalCompletion(undefined). Emit a completion reset on the
+            // false path (skip it when condition is true via a jump).
+            let end_label = self.emit_label();
+            self.emit_op(Op::Jump);
+            self.emit_jump_placeholder(end_label);
             self.patch_label(else_label);
+            self.emit_completion_reset();
+            self.patch_label(end_label);
         }
         Ok(())
     }
@@ -1642,6 +1661,8 @@ impl<'src> Parser<'src> {
 
     fn parse_while_statement(&mut self) -> Result<(), ParseError> {
         self.advance()?; // skip 'while'
+        // Reset completion value to undefined before loop (spec: V = undefined).
+        self.emit_completion_reset();
         let loop_start = self.bytecode.len();
         self.expect(&Token::LParen)?;
         self.parse_expression()?;
@@ -1677,6 +1698,8 @@ impl<'src> Parser<'src> {
 
     fn parse_do_while_statement(&mut self) -> Result<(), ParseError> {
         self.advance()?; // skip 'do'
+        // Reset completion value to undefined before loop (spec: V = undefined).
+        self.emit_completion_reset();
         let loop_start = self.bytecode.len();
         let break_label = self.emit_label();
         let continue_label = self.emit_label();
@@ -1712,6 +1735,8 @@ impl<'src> Parser<'src> {
 
     fn parse_for_statement(&mut self) -> Result<(), ParseError> {
         self.advance()?; // skip 'for'
+        // Reset completion value to undefined before loop (spec: V = undefined).
+        self.emit_completion_reset();
         // Optional `await` keyword for `for await ... of`. Only allowed
         // inside async functions. We accept and then treat the rest as a
         // normal `for-of` since the runtime already awaits in the body;
@@ -1741,7 +1766,8 @@ impl<'src> Parser<'src> {
                 return Ok(());
             }
             self.parse_expression()?;
-            self.emit_op(Op::Pop);
+            // For-init expressions should not affect completion value.
+            self.emit_op(Op::SilentPop);
         } else if self.check(&Token::Ident(String::new()))
             || self.is_contextual_keyword_as_identifier()
         {
@@ -1750,10 +1776,12 @@ impl<'src> Parser<'src> {
                 return Ok(());
             }
             self.parse_expression()?;
-            self.emit_op(Op::Pop);
+            // For-init expressions should not affect completion value.
+            self.emit_op(Op::SilentPop);
         } else if !self.check(&Token::Semicolon) {
             self.parse_expression()?;
-            self.emit_op(Op::Pop);
+            // For-init expressions should not affect completion value.
+            self.emit_op(Op::SilentPop);
         }
         self.expect(&Token::Semicolon)?;
 
@@ -1776,7 +1804,9 @@ impl<'src> Parser<'src> {
         let mut update_bytes = Vec::new();
         if has_update {
             self.parse_expression()?;
-            self.emit_op(Op::Pop);
+            // Use SilentPop: for-loop update expressions should not
+            // alter the statement completion value.
+            self.emit_op(Op::SilentPop);
             // Extract the update bytecode to move after body
             update_bytes = self.bytecode[update_start..].to_vec();
             self.bytecode.truncate(update_start);
@@ -2607,6 +2637,8 @@ impl<'src> Parser<'src> {
 
     fn parse_switch_statement(&mut self) -> Result<(), ParseError> {
         self.advance()?; // skip 'switch'
+        // Reset completion value to undefined (spec: V = undefined for switch).
+        self.emit_completion_reset();
         self.expect(&Token::LParen)?;
         self.parse_expression()?;
         self.expect(&Token::RParen)?;
@@ -9213,6 +9245,14 @@ impl<'src> Parser<'src> {
     }
 
     // -- Bytecode emission helpers --
+
+    /// Emit `LoadUndefined; Pop` to reset the completion value to `undefined`.
+    /// Used at the start of control flow statement bodies so that empty bodies
+    /// produce `undefined` as the statement completion value (per ES2015+).
+    fn emit_completion_reset(&mut self) {
+        self.emit_op(Op::LoadUndefined);
+        self.emit_op(Op::Pop);
+    }
 
     fn emit_op(&mut self, op: Op) {
         self.bytecode.push(op as u8);
