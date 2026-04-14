@@ -772,6 +772,8 @@ pub struct Parser<'src> {
     in_derived_ctor: bool,
     /// Whether we are inside a class method body (enables `super.prop` access).
     in_class_method: bool,
+    /// Whether we are inside a class field initializer (forbids `arguments`).
+    in_class_field_init: bool,
     /// Whether the enclosing class (at parse time) has a heritage clause.
     /// Used to know whether a constructor method body should be compiled
     /// with `in_derived_ctor = true`.
@@ -851,6 +853,7 @@ impl<'src> Parser<'src> {
             in_class_ctor: false,
             in_derived_ctor: false,
             in_class_method: false,
+            in_class_field_init: false,
             current_class_is_derived: false,
             private_name_scopes: Vec::new(),
             template_entries: Vec::new(),
@@ -4403,7 +4406,10 @@ impl<'src> Parser<'src> {
                 self.constants = Vec::new();
                 self.functions = Vec::new();
 
+                let outer_in_class_field = self.in_class_field_init;
+                self.in_class_field_init = true;
                 self.parse_assignment_expr()?;
+                self.in_class_field_init = outer_in_class_field;
 
                 let init_bc = std::mem::take(&mut self.bytecode);
                 let init_consts = std::mem::take(&mut self.constants);
@@ -6549,7 +6555,7 @@ impl<'src> Parser<'src> {
                 if !self.had_newline && self.check(&Token::Arrow) {
                     return self.parse_arrow_function(vec![name]);
                 }
-                self.emit_load_name(&name);
+                self.emit_load_name(&name)?;
                 Ok(())
             }
             Token::Ident(name) => {
@@ -6570,7 +6576,7 @@ impl<'src> Parser<'src> {
                 if !self.had_newline && self.check(&Token::Arrow) {
                     return self.parse_arrow_function(vec![name]);
                 }
-                self.emit_load_name(&name);
+                self.emit_load_name(&name)?;
                 Ok(())
             }
             // Contextual keywords used as variable references
@@ -6588,7 +6594,7 @@ impl<'src> Parser<'src> {
                 if !self.had_newline && self.check(&Token::Arrow) {
                     return self.parse_arrow_function(vec![name]);
                 }
-                self.emit_load_name(&name);
+                self.emit_load_name(&name)?;
                 Ok(())
             }
             Token::LParen => {
@@ -6641,12 +6647,12 @@ impl<'src> Parser<'src> {
                         return r;
                     }
                     self.in_async = outer_in_async;
-                    self.emit_load_name(&name);
+                    self.emit_load_name(&name)?;
                     return Ok(());
                 }
                 // Bare `async` used as an identifier
                 self.in_async = outer_in_async;
-                self.emit_load_name("async");
+                self.emit_load_name("async")?;
                 Ok(())
             }
             Token::Class => self.parse_class_expression(),
@@ -6666,12 +6672,12 @@ impl<'src> Parser<'src> {
             // outside generators/async functions.
             Token::Yield if !self.in_generator && !self.strict_mode => {
                 self.advance()?;
-                self.emit_load_name("yield");
+                self.emit_load_name("yield")?;
                 Ok(())
             }
             Token::Await if !self.in_async && !self.strict_mode => {
                 self.advance()?;
-                self.emit_load_name("await");
+                self.emit_load_name("await")?;
                 Ok(())
             }
             // Regex literal: `/` in expression-start position means regex, not division.
@@ -7157,7 +7163,7 @@ impl<'src> Parser<'src> {
             let idx = self.add_string_constant(&key);
             self.emit_op(Op::LoadConst);
             self.emit_u32(idx);
-            self.emit_load_name(&key);
+            self.emit_load_name(&key)?;
             self.emit_op(Op::DefineProperty);
         }
         Ok(())
@@ -8961,7 +8967,13 @@ impl<'src> Parser<'src> {
         }
     }
 
-    fn emit_load_name(&mut self, name: &str) {
+    fn emit_load_name(&mut self, name: &str) -> Result<(), ParseError> {
+        // Class field initializers may not reference `arguments` (ES2024 §15.7).
+        if self.in_class_field_init && name == "arguments" {
+            return Err(
+                self.error("'arguments' is not allowed in class field initializers"),
+            );
+        }
         if let Some(idx) = self.resolve_local(name) {
             self.emit_op(Op::GetLocal);
             self.emit_u16(idx);
@@ -8987,6 +8999,7 @@ impl<'src> Parser<'src> {
             }
             self.emit_u32(atom_idx);
         }
+        Ok(())
     }
 
     /// Emit a global variable store, using `WithPutVar` when inside a `with`
