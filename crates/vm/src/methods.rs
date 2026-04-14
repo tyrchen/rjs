@@ -1153,6 +1153,12 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
     {
         return Some(v);
     }
+    // Arguments objects are array-like: expose Symbol.iterator (@@symbol_1)
+    // and other Array.prototype methods so that arguments[Symbol.iterator]
+    // returns the same function as [][Symbol.iterator].
+    if obj.has_own_property_by_name("$$is_arguments") && name == "@@symbol_1" {
+        return Some(make_method_value(MethodId::ArrayValues));
+    }
     // Array.prototype proxy (returned from `Array.prototype` static access)
     if obj.has_own_property_by_name("$$array_proto_proxy")
         && let Some(v) = resolve_array_prototype_method(name)
