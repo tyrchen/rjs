@@ -8385,6 +8385,39 @@ impl<'src> Parser<'src> {
                 if func_idx < self.functions.len() && self.functions[func_idx].name.is_empty() {
                     self.functions[func_idx].name = name.to_string();
                 }
+                return;
+            }
+        }
+        // For anonymous class expressions: scan backwards through the
+        // bytecode emitted for the class to find `ClassCreate <u32>` and
+        // set the constructor function's name.
+        if self.functions.len() > func_count_before {
+            self.try_set_class_name(name, func_count_before);
+        }
+    }
+
+    /// Scan backward through recently emitted bytecode to find a `ClassCreate`
+    /// opcode and set the constructor function's name for anonymous classes.
+    fn try_set_class_name(&mut self, name: &str, func_count_before: usize) {
+        let bc = &self.bytecode;
+        if bc.len() < 5 {
+            return;
+        }
+        // Search backwards for ClassCreate opcode (limited scan to avoid
+        // accidentally matching opcodes from much earlier code).
+        let search_start = bc.len().saturating_sub(512);
+        for pos in (search_start..bc.len().saturating_sub(4)).rev() {
+            if bc[pos] == Op::ClassCreate as u8 {
+                let func_idx =
+                    u32::from_le_bytes([bc[pos + 1], bc[pos + 2], bc[pos + 3], bc[pos + 4]])
+                        as usize;
+                if func_idx >= func_count_before
+                    && func_idx < self.functions.len()
+                    && self.functions[func_idx].name.is_empty()
+                {
+                    self.functions[func_idx].name = name.to_string();
+                }
+                return;
             }
         }
     }
