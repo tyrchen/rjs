@@ -14,5 +14,6 @@ homepage.workspace = true
 [dependencies]
 thiserror.workspace = true
 tracing.workspace = true
+indexmap.workspace = true
 
 [dev-dependencies]

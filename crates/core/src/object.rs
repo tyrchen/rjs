@@ -14,6 +14,8 @@
 
 use std::{collections::HashMap, fmt};
 
+use indexmap::IndexMap;
+
 use crate::{
     atom::Atom,
     gc::{GcHeader, GcObjType, GcThing},
@@ -582,14 +584,14 @@ pub struct JsObject {
     /// Simple string-keyed property map used by the interpreter for runtime
     /// property access before the full atom-based property system is wired
     /// through the entire pipeline.
-    simple_props: HashMap<String, JsValue>,
+    simple_props: IndexMap<String, JsValue>,
     /// Per-property attribute flags for `simple_props`. Properties not present
     /// in this map default to `PropertyFlags::DEFAULT_DATA` (configurable,
     /// enumerable, writable).
     simple_prop_flags: HashMap<String, PropertyFlags>,
     /// Accessor (getter/setter) property map. Entries store `(getter, setter)`
     /// pairs where either may be `JsValue::UNDEFINED` if not defined.
-    accessors: HashMap<String, (JsValue, JsValue)>,
+    accessors: IndexMap<String, (JsValue, JsValue)>,
     /// Prototype chain link. Points to the prototype object, if any.
     /// Uses a raw pointer because the GC manages object lifetimes.
     proto: Option<*mut JsObject>,
@@ -611,9 +613,9 @@ impl JsObject {
             class_id,
             extensible: true,
             data: ObjectData::None,
-            simple_props: HashMap::new(),
+            simple_props: IndexMap::new(),
             simple_prop_flags: HashMap::new(),
-            accessors: HashMap::new(),
+            accessors: IndexMap::new(),
             proto: None,
             buffer_bytes: None,
         }
@@ -629,9 +631,9 @@ impl JsObject {
             class_id,
             extensible: true,
             data,
-            simple_props: HashMap::new(),
+            simple_props: IndexMap::new(),
             simple_prop_flags: HashMap::new(),
-            accessors: HashMap::new(),
+            accessors: IndexMap::new(),
             proto: None,
             buffer_bytes: None,
         }
@@ -864,21 +866,21 @@ impl JsObject {
     /// Remove a data property by name (from simple_props and simple_prop_flags).
     /// Used when converting a data property to an accessor.
     pub fn remove_data_property(&mut self, name: &str) {
-        self.simple_props.remove(name);
+        self.simple_props.shift_remove(name);
         // Keep the flags since they may carry enumerable/configurable state
     }
 
     /// Remove an accessor property by name.
     /// Used when converting an accessor property to a data property.
     pub fn remove_accessor_property(&mut self, name: &str) {
-        self.accessors.remove(name);
+        self.accessors.shift_remove(name);
         // Keep the flags since they may carry enumerable/configurable state
     }
 
     /// Define a getter for the given property name.
     pub fn define_getter(&mut self, name: String, getter: JsValue) {
         // Remove any data property with the same name (accessor replaces data)
-        self.simple_props.remove(&name);
+        self.simple_props.shift_remove(&name);
         let entry = self
             .accessors
             .entry(name)
@@ -889,7 +891,7 @@ impl JsObject {
     /// Define a setter for the given property name.
     pub fn define_setter(&mut self, name: String, setter: JsValue) {
         // Remove any data property with the same name (accessor replaces data)
-        self.simple_props.remove(&name);
+        self.simple_props.shift_remove(&name);
         let entry = self
             .accessors
             .entry(name)
@@ -899,7 +901,7 @@ impl JsObject {
 
     /// Get a reference to the simple properties map.
     #[inline]
-    pub fn simple_props(&self) -> &HashMap<String, JsValue> {
+    pub fn simple_props(&self) -> &IndexMap<String, JsValue> {
         &self.simple_props
     }
 
@@ -953,9 +955,9 @@ impl JsObject {
         {
             return false;
         }
-        self.simple_props.remove(name);
+        self.simple_props.shift_remove(name);
         self.simple_prop_flags.remove(name);
-        self.accessors.remove(name);
+        self.accessors.shift_remove(name);
         true
     }
 
