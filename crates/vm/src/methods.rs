@@ -1136,6 +1136,8 @@ pub fn resolve_array_prototype_method(name: &str) -> Option<JsValue> {
         "keys" => Some(make_method_value(MethodId::ArrayKeys)),
         "values" => Some(make_method_value(MethodId::ArrayValues)),
         "entries" => Some(make_method_value(MethodId::ArrayEntries)),
+        // Symbol.iterator => Array.prototype.values
+        "@@symbol_1" => Some(make_method_value(MethodId::ArrayValues)),
         _ => None,
     }
 }

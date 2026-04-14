@@ -2008,6 +2008,34 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
     for (name, method_id) in methods {
         obj.set_property_by_name(name.to_string(), make_method_value(*method_id));
     }
+    // Set @@iterator (Symbol.iterator) for Array, Set, and Map prototypes.
+    // This allows `arr[Symbol.iterator]()` to work and makes these types
+    // properly iterable via user-visible Symbol.iterator access.
+    let iterator_key = format!("@@symbol_{SYM_ITERATOR}");
+    if builtin_id == BuiltinFn::Array as usize {
+        obj.set_property_by_name(
+            iterator_key,
+            make_method_value(methods::MethodId::ArrayValues),
+        );
+    } else if builtin_id == BuiltinFn::Set as usize {
+        obj.set_property_by_name(
+            iterator_key,
+            make_method_value(methods::MethodId::SetValues),
+        );
+    } else if builtin_id == BuiltinFn::Map as usize {
+        obj.set_property_by_name(
+            iterator_key,
+            make_method_value(methods::MethodId::MapEntries),
+        );
+    } else if builtin_id == BuiltinFn::StringFn as usize {
+        // String.prototype[Symbol.iterator] produces a string character iterator.
+        // Use ArrayValues as a proxy since string iteration is handled by
+        // get_iterator directly.
+        obj.set_property_by_name(
+            iterator_key,
+            make_method_value(methods::MethodId::ArrayValues),
+        );
+    }
 }
 
 /// Resolve a property access on a built-in function (e.g., `Object.keys`).
@@ -2304,6 +2332,9 @@ fn exec_get_elem(
     let key = stack_pop(&mut state.stack)?;
     let obj_val = stack_pop(&mut state.stack)?;
 
+    // Store receiver for potential method calls (e.g., arr[Symbol.iterator]())
+    state.last_prop_receiver = obj_val;
+
     // null/undefined element access is a TypeError per spec
     if obj_val.is_null_or_undefined() {
         return Err(JsError::Type(format!(
@@ -2352,6 +2383,9 @@ fn exec_get_elem(
             }
         } else if let Some(val) = obj.get_property_by_name(&name) {
             state.stack.push(val);
+        } else if let Some(method_val) = resolve_object_method(obj, &name) {
+            // Fall back to built-in method dispatch (e.g. Symbol.iterator on arrays)
+            state.stack.push(method_val);
         } else {
             state.stack.push(JsValue::UNDEFINED);
         }
