@@ -7256,7 +7256,28 @@ impl<'src> Parser<'src> {
         };
 
         if self.check(&Token::LBrace) {
-            self.parse_block()?;
+            self.expect(&Token::LBrace)?;
+            // Check for "use strict" directive in arrow body with non-simple params
+            if let Token::String(ref s) = self.current
+                && s == "use strict"
+            {
+                let is_simple = params.iter().all(|p| matches!(p, ParamSpec::Ident(_)));
+                if !is_simple {
+                    return Err(self.error(
+                        "illegal 'use strict' directive in function with non-simple parameter list",
+                    ));
+                }
+            }
+            self.block_lexical_scopes.push((Vec::new(), Vec::new()));
+            while self.current != Token::RBrace && self.current != Token::Eof {
+                self.parse_statement()?;
+            }
+            if let Some((_lexical, var_names)) = self.block_lexical_scopes.pop()
+                && let Some(parent) = self.block_lexical_scopes.last_mut()
+            {
+                parent.1.extend(var_names);
+            }
+            self.expect(&Token::RBrace)?;
             self.emit_op(Op::LoadUndefined);
             self.emit_op(ret_op);
         } else {
