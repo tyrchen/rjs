@@ -5391,7 +5391,13 @@ impl<'src> Parser<'src> {
                     if op == Token::Eq {
                         // Simple assignment: discard the GetLocal, emit RHS, then SetLocal.
                         self.bytecode.truncate(bc_start);
+                        let func_count = self.functions.len();
+                        let rhs_start = self.bytecode.len();
                         self.parse_assignment_expr()?;
+                        // Infer function name from assignment target (NamedEvaluation).
+                        if let Some(name) = self.local_name_at(idx) {
+                            self.try_set_function_name(&name, func_count, rhs_start);
+                        }
                     } else if is_logical_assign {
                         // Short-circuit: read current value, dup, check, maybe skip RHS+store.
                         // Stack after GetLocal: [old_val]
@@ -5437,7 +5443,11 @@ impl<'src> Parser<'src> {
                 LhsTarget::Global(const_idx) | LhsTarget::WithVar(const_idx) => {
                     if op == Token::Eq {
                         self.bytecode.truncate(bc_start);
+                        let func_count = self.functions.len();
+                        let rhs_start = self.bytecode.len();
                         self.parse_assignment_expr()?;
+                        let name = self.get_constant_string(const_idx);
+                        self.try_set_function_name(&name, func_count, rhs_start);
                     } else if is_logical_assign {
                         let end_label = self.emit_label();
                         self.emit_op(Op::Dup);
@@ -9093,6 +9103,14 @@ impl<'src> Parser<'src> {
             }
         }
         None
+    }
+
+    /// Get the name of a local variable by its slot index (reverse lookup).
+    fn local_name_at(&self, idx: u16) -> Option<String> {
+        self.locals
+            .iter()
+            .find(|l| l.index == idx)
+            .map(|l| l.name.clone())
     }
 
     /// Try to resolve a variable name through parent scopes for closure capture.
