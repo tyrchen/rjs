@@ -616,10 +616,11 @@ fn dispatch_op(
         Some(Op::GetIterator) => exec_get_iterator(state, ctx, runtime)?,
         Some(Op::IteratorNext) => exec_iterator_next(state, ctx, runtime)?,
         Some(Op::InitialYield) => {
-            // No-op: generator suspension already happens at generator-object
-            // creation time (the body does not run until the first `next()`).
-            // On that first resume, execution should proceed straight into
-            // the function body, not suspend again with an undefined value.
+            // Suspend the generator after parameter initialization (including
+            // destructuring and default values). The `prime_generator` call
+            // runs up to this point during the function call; the first user
+            // `.next()` resumes execution into the actual function body.
+            state.yielded = Some(JsValue::UNDEFINED);
         }
         Some(Op::Yield) => {
             let v = stack_pop(&mut state.stack)?;
@@ -2847,10 +2848,13 @@ fn call_user_function_with_this(
         }
     }
 
-    // Generator function: return a suspended generator object.
+    // Generator function: create a generator object and prime it by running
+    // up to `InitialYield` so that parameter destructuring and default values
+    // are evaluated during the function call (not deferred to first `.next()`).
     if child_func.is_generator {
         let gen_obj =
             crate::generator::make_generator_object(runtime, child_func, child_locals, this_val);
+        prime_generator(gen_obj, state.globals, ctx, runtime)?;
         return Ok(gen_obj);
     }
 
@@ -4417,20 +4421,21 @@ fn call_parsed_function_with_var_refs(
         }
     }
 
-    // Generator functions return a suspended generator object without
-    // executing the body — the first `.next()` call resumes from
-    // `InitialYield`.
+    // Generator functions: create a generator object and prime it by running
+    // up to `InitialYield` so parameter destructuring and default values are
+    // evaluated during the function call.
     if func.is_generator && !func.is_async {
         let gen_obj =
             crate::generator::make_generator_object(runtime, func, child_locals, this_val);
+        prime_generator(gen_obj, state.globals, ctx, runtime)?;
         return Ok(gen_obj);
     }
 
-    // Async generator functions return an async generator object whose
-    // `.next()` / `.return()` / `.throw()` methods return promises.
+    // Async generator functions: create an async generator object and prime it.
     if func.is_generator && func.is_async {
         let gen_obj =
             crate::generator::make_async_generator_object(runtime, func, child_locals, this_val);
+        prime_generator(gen_obj, state.globals, ctx, runtime)?;
         return Ok(gen_obj);
     }
 
@@ -14277,6 +14282,37 @@ fn get_generator_state(receiver: JsValue) -> Option<&'static mut rjs_core::Gener
         Some(state.as_mut())
     } else {
         None
+    }
+}
+
+/// Prime a newly-created generator (or async generator) by running it up to
+/// `InitialYield`. This evaluates parameter destructuring and default values
+/// during the function call, matching the ES spec behaviour where
+/// `FunctionDeclarationInstantiation` happens before the generator is
+/// suspended for the first time.
+///
+/// If an error occurs during parameter initialization (e.g. a destructuring
+/// iterator throws), it propagates as an error from the generator function
+/// call itself, not from the first `.next()`.
+fn prime_generator(
+    gen_obj: JsValue,
+    globals: *mut HashMap<String, JsValue>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let Some(gen_state) = get_generator_state(gen_obj) else {
+        return Ok(());
+    };
+    // Run up to InitialYield. Any error during parameter init propagates.
+    match crate::generator::resume_generator(gen_state, JsValue::UNDEFINED, globals, ctx, runtime) {
+        Ok(crate::generator::ResumeOutcome::Yielded(_)) => Ok(()),
+        Ok(crate::generator::ResumeOutcome::Done(_)) => {
+            // Generator completed without yielding (no InitialYield in
+            // bytecode, which shouldn't happen for generators but is
+            // harmless).
+            Ok(())
+        }
+        Err(e) => Err(e),
     }
 }
 
