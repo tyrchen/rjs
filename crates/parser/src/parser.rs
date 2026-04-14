@@ -3783,9 +3783,7 @@ impl<'src> Parser<'src> {
                 ClassElementKind::StaticBlock => {
                     // Handled separately
                 }
-                ClassElementKind::PrivateMethod
-                | ClassElementKind::PrivateGetter
-                | ClassElementKind::PrivateSetter => {
+                ClassElementKind::PrivateMethod => {
                     // Define private methods on the prototype
                     self.emit_op(Op::Dup); // dup prototype
                     self.emit_op(Op::MakeClosure);
@@ -3796,12 +3794,33 @@ impl<'src> Parser<'src> {
                     self.emit_u32(elem.name_atom);
                     self.emit_op(Op::Pop); // pop the dup'd prototype
                 }
+                ClassElementKind::PrivateGetter => {
+                    // Private getter: define as an accessor on the prototype.
+                    // DefineGetter expects: ... obj key closure -> ... obj
+                    self.emit_op(Op::Dup); // dup prototype
+                    self.emit_op(Op::LoadConst);
+                    self.emit_u32(elem.name_atom);
+                    self.emit_op(Op::MakeClosure);
+                    #[allow(clippy::cast_possible_truncation)]
+                    self.emit_u32(elem.func_idx as u32);
+                    self.emit_op(Op::DefineGetter);
+                    self.emit_op(Op::Pop); // pop the dup'd prototype
+                }
+                ClassElementKind::PrivateSetter => {
+                    // Private setter: define as an accessor on the prototype.
+                    self.emit_op(Op::Dup); // dup prototype
+                    self.emit_op(Op::LoadConst);
+                    self.emit_u32(elem.name_atom);
+                    self.emit_op(Op::MakeClosure);
+                    #[allow(clippy::cast_possible_truncation)]
+                    self.emit_u32(elem.func_idx as u32);
+                    self.emit_op(Op::DefineSetter);
+                    self.emit_op(Op::Pop); // pop the dup'd prototype
+                }
                 ClassElementKind::PrivateField => {
                     // Handled via ClassFieldInit
                 }
-                ClassElementKind::StaticPrivateMethod
-                | ClassElementKind::StaticPrivateGetter
-                | ClassElementKind::StaticPrivateSetter => {
+                ClassElementKind::StaticPrivateMethod => {
                     // Define static private methods on the constructor
                     // Stack: constructor prototype
                     self.emit_op(Op::Swap); // prototype constructor
@@ -3811,6 +3830,32 @@ impl<'src> Parser<'src> {
                     self.emit_u32(elem.func_idx as u32);
                     self.emit_op(Op::DefinePrivateField);
                     self.emit_u32(elem.name_atom);
+                    self.emit_op(Op::Pop); // pop the dup'd constructor
+                    self.emit_op(Op::Swap); // constructor prototype
+                }
+                ClassElementKind::StaticPrivateGetter => {
+                    // Stack: constructor prototype
+                    self.emit_op(Op::Swap); // prototype constructor
+                    self.emit_op(Op::Dup); // prototype constructor constructor
+                    self.emit_op(Op::LoadConst);
+                    self.emit_u32(elem.name_atom);
+                    self.emit_op(Op::MakeClosure);
+                    #[allow(clippy::cast_possible_truncation)]
+                    self.emit_u32(elem.func_idx as u32);
+                    self.emit_op(Op::DefineGetter);
+                    self.emit_op(Op::Pop); // pop the dup'd constructor
+                    self.emit_op(Op::Swap); // constructor prototype
+                }
+                ClassElementKind::StaticPrivateSetter => {
+                    // Stack: constructor prototype
+                    self.emit_op(Op::Swap); // prototype constructor
+                    self.emit_op(Op::Dup); // prototype constructor constructor
+                    self.emit_op(Op::LoadConst);
+                    self.emit_u32(elem.name_atom);
+                    self.emit_op(Op::MakeClosure);
+                    #[allow(clippy::cast_possible_truncation)]
+                    self.emit_u32(elem.func_idx as u32);
+                    self.emit_op(Op::DefineSetter);
                     self.emit_op(Op::Pop); // pop the dup'd constructor
                     self.emit_op(Op::Swap); // constructor prototype
                 }

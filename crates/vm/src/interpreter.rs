@@ -628,8 +628,8 @@ fn dispatch_op(
         Some(Op::SuperCall) => exec_super_call(state, ctx, runtime)?,
         Some(Op::SuperGet) => exec_super_get(state)?,
         Some(Op::SuperSet) => exec_super_set(state)?,
-        Some(Op::PrivateGet) => exec_private_get(state)?,
-        Some(Op::PrivateSet) => exec_private_set(state)?,
+        Some(Op::PrivateGet) => exec_private_get(state, ctx, runtime)?,
+        Some(Op::PrivateSet) => exec_private_set(state, ctx, runtime)?,
         Some(Op::PrivateIn) => exec_private_in(state)?,
         Some(Op::DefinePrivateField) => exec_define_private_field(state)?,
         Some(Op::AddBrand) => exec_add_brand(state)?,
@@ -15906,7 +15906,11 @@ fn exec_super_set_computed(state: &mut VmState<'_>) -> Result<(), JsError> {
 
 /// `PrivateGet <u32 atom>` — load a private field.
 /// Stack: ... obj -> ... value
-fn exec_private_get(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_private_get(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let atom_idx = read_u32(state)?;
     let obj_val = stack_pop(&mut state.stack)?;
     let name = get_constant_string_name(state, atom_idx);
@@ -15916,8 +15920,18 @@ fn exec_private_get(state: &mut VmState<'_>) -> Result<(), JsError> {
     if obj_val.is_object()
         && let Some(ptr) = obj_val.as_ptr()
     {
-        // Check own properties first (private fields defined on instances)
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        // Check accessor properties first (private getters/setters)
+        if let Some((getter, _setter)) = obj.get_accessor(&name) {
+            if !getter.is_undefined() {
+                let result = invoke_callable(getter, obj_val, &[], state, ctx, runtime)?;
+                state.stack.push(result);
+            } else {
+                state.stack.push(JsValue::UNDEFINED);
+            }
+            return Ok(());
+        }
+        // Check own properties (private fields defined on instances)
         if let Some(val) = obj.get_own_property_by_name(&name) {
             state.stack.push(val);
             return Ok(());
@@ -15927,6 +15941,16 @@ fn exec_private_get(state: &mut VmState<'_>) -> Result<(), JsError> {
         let mut proto_ptr = obj.get_proto();
         while let Some(p) = proto_ptr {
             let proto_obj: &JsObject = unsafe { &*p };
+            // Check accessors on prototype too
+            if let Some((getter, _setter)) = proto_obj.get_accessor(&name) {
+                if !getter.is_undefined() {
+                    let result = invoke_callable(getter, obj_val, &[], state, ctx, runtime)?;
+                    state.stack.push(result);
+                } else {
+                    state.stack.push(JsValue::UNDEFINED);
+                }
+                return Ok(());
+            }
             if let Some(val) = proto_obj.get_own_property_by_name(&name) {
                 state.stack.push(val);
                 return Ok(());
@@ -15942,7 +15966,11 @@ fn exec_private_get(state: &mut VmState<'_>) -> Result<(), JsError> {
 
 /// `PrivateSet <u32 atom>` — set a private field.
 /// Stack: ... obj value -> ... value
-fn exec_private_set(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_private_set(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let atom_idx = read_u32(state)?;
     let val = stack_pop(&mut state.stack)?;
     let obj_val = stack_pop(&mut state.stack)?;
@@ -15951,6 +15979,15 @@ fn exec_private_set(state: &mut VmState<'_>) -> Result<(), JsError> {
     if obj_val.is_object()
         && let Some(ptr) = obj_val.as_ptr()
     {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        // Check for accessor (private setter) on own or prototype
+        if let Some((_getter, setter)) = obj.get_accessor(&name)
+            && !setter.is_undefined()
+        {
+            invoke_callable(setter, obj_val, &[val], state, ctx, runtime)?;
+            state.stack.push(val);
+            return Ok(());
+        }
         let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
         obj.set_property_by_name(name, val);
         state.stack.push(val);
