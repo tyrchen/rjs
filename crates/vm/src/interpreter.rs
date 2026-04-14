@@ -2893,13 +2893,28 @@ fn bigint_binary_op(a: JsValue, b: JsValue, op: BigIntOp) -> Result<Option<JsVal
     Ok(Some(make_bigint_value(result)))
 }
 
-/// Full `ToPrimitive` that calls `valueOf`/`toString` on objects.
+/// Full `ToPrimitive` that calls `Symbol.toPrimitive`/`valueOf`/`toString`
+/// on objects.
 ///
-/// Follows the ES spec: tries `valueOf` first (for number hint), then
-/// `toString`. Returns the first primitive result. If neither returns a
-/// primitive, returns `NaN` (as a number).
+/// Follows the ES spec (7.1.1):
+/// 1. If `Symbol.toPrimitive` exists, call it with the hint.
+/// 2. Otherwise try `valueOf` then `toString` (number hint) or
+///    `toString` then `valueOf` (string hint).
+/// Returns the first primitive result or throws `TypeError`.
 fn to_primitive_call(
     val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    to_primitive_hint(val, "default", state, ctx, runtime)
+}
+
+/// `ToPrimitive` with an explicit hint (`"number"`, `"string"`, or
+/// `"default"`).
+fn to_primitive_hint(
+    val: JsValue,
+    hint: &str,
     state: &mut VmState<'_>,
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
@@ -2907,7 +2922,7 @@ fn to_primitive_call(
     if !val.is_object() {
         return Ok(val);
     }
-    // Check for $$primitive_value first (wrapper objects)
+    // Wrapper objects (e.g. new Number(42)) — unwrap the inner primitive.
     if let Some(prim) = get_primitive_value(val) {
         return Ok(prim);
     }
@@ -2918,60 +2933,95 @@ fn to_primitive_call(
     };
     let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
 
-    // Track whether user-defined valueOf/toString were found.
-    let mut value_of_returned_object = false;
-
-    // Try valueOf first
-    if let Some(value_of_fn) = obj.get_property_by_name("valueOf")
-        && value_of_fn.tag() == JsTag::FunctionBytecode as i32
-    {
-        let func_idx = value_of_fn.as_ptr().map_or(0, |p| p as usize);
-        if func_idx >= CLOSURE_PTR_THRESHOLD {
-            let result = call_reified_closure(func_idx, &[], val, state, ctx, runtime)?;
-            if !result.is_object() {
-                return Ok(result);
+    // 1. Check for Symbol.toPrimitive (stored as @@symbol_4).
+    let exotic_to_prim = obj
+        .get_property_by_name(&format!("@@symbol_{SYM_TO_PRIMITIVE}"))
+        .or_else(|| resolve_object_method(obj, &format!("@@symbol_{SYM_TO_PRIMITIVE}")));
+    if let Some(to_prim_fn) = exotic_to_prim {
+        if is_callable(to_prim_fn) {
+            let hint_val = make_string_value(hint);
+            let result = invoke_callable(to_prim_fn, val, &[hint_val], state, ctx, runtime)?;
+            if result.is_object() {
+                return Err(JsError::Type(
+                    "Symbol.toPrimitive returned an object".into(),
+                ));
             }
-            value_of_returned_object = true;
-        } else if func_idx < BUILTIN_FN_MARKER && func_idx < state.functions.len() {
-            let result = call_user_function_with_this(func_idx, &[], val, state, ctx, runtime)?;
-            if !result.is_object() {
-                return Ok(result);
-            }
-            value_of_returned_object = true;
+            return Ok(result);
         }
-    }
-
-    // Try toString
-    if let Some(to_string_fn) = obj.get_property_by_name("toString")
-        && to_string_fn.tag() == JsTag::FunctionBytecode as i32
-    {
-        let func_idx = to_string_fn.as_ptr().map_or(0, |p| p as usize);
-        if func_idx >= CLOSURE_PTR_THRESHOLD {
-            let result = call_reified_closure(func_idx, &[], val, state, ctx, runtime)?;
-            if !result.is_object() {
-                return Ok(result);
-            }
-        } else if func_idx < BUILTIN_FN_MARKER && func_idx < state.functions.len() {
-            let result = call_user_function_with_this(func_idx, &[], val, state, ctx, runtime)?;
-            if !result.is_object() {
-                return Ok(result);
-            }
-            // Both valueOf and toString returned objects: TypeError.
+        if !to_prim_fn.is_undefined() && !to_prim_fn.is_null() {
             return Err(JsError::Type(
-                "cannot convert object to primitive value".into(),
+                "Symbol.toPrimitive is not a function".into(),
             ));
         }
     }
 
-    // If valueOf returned an object but there's no toString, that's also
-    // a TypeError. Otherwise, fall back to the default `[object Object]`.
-    if value_of_returned_object {
-        Err(JsError::Type(
-            "cannot convert object to primitive value".into(),
-        ))
+    // 2. OrdinaryToPrimitive — try valueOf/toString methods.
+    //    For "string" hint: toString first, then valueOf.
+    //    For "number" or "default": valueOf first, then toString.
+    let try_string_first = hint == "string";
+    let (first_name, second_name) = if try_string_first {
+        ("toString", "valueOf")
     } else {
-        Ok(make_string_value("[object Object]"))
+        ("valueOf", "toString")
+    };
+
+    ordinary_to_primitive(val, obj, first_name, second_name, state, ctx, runtime)
+}
+
+/// `OrdinaryToPrimitive` (ES spec 7.1.1.1): try two named methods in order.
+fn ordinary_to_primitive(
+    val: JsValue,
+    obj: &JsObject,
+    first_name: &str,
+    second_name: &str,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Try first method.
+    if let Some(result) = try_call_method_on_obj(val, obj, first_name, state, ctx, runtime)? {
+        if !result.is_object() {
+            return Ok(result);
+        }
     }
+
+    // Try second method.
+    if let Some(result) = try_call_method_on_obj(val, obj, second_name, state, ctx, runtime)? {
+        if !result.is_object() {
+            return Ok(result);
+        }
+    }
+
+    Err(JsError::Type(
+        "cannot convert object to primitive value".into(),
+    ))
+}
+
+/// Look up a named method on an object (including prototype and built-in
+/// method tables) and call it with the given `this` value. Returns `None`
+/// if no callable method was found, `Some(result)` otherwise.
+fn try_call_method_on_obj(
+    this: JsValue,
+    obj: &JsObject,
+    name: &str,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<Option<JsValue>, JsError> {
+    // Look up own + prototype properties.
+    let method = obj
+        .get_property_by_name(name)
+        .or_else(|| resolve_object_method(obj, name));
+
+    let Some(method) = method else {
+        return Ok(None);
+    };
+    if !is_callable(method) {
+        return Ok(None);
+    }
+
+    let result = invoke_callable(method, this, &[], state, ctx, runtime)?;
+    Ok(Some(result))
 }
 
 /// Call a user-defined function with an explicit `this` value.
