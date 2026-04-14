@@ -117,6 +117,10 @@ pub struct CatchHandler {
     pub stack_depth: usize,
     /// What kind of handler this is (catch vs pure finally).
     pub kind: HandlerKind,
+    /// `with_stack` depth to restore when catching. If an exception is thrown
+    /// inside a `with` block, entries pushed after the handler was installed
+    /// must be popped so that the scope chain is consistent.
+    pub with_depth: usize,
 }
 
 /// Reified per-call VM state.

@@ -422,6 +422,7 @@ fn route_exception(
 
     if let Some(handler) = state.catch_stack.pop() {
         state.stack.truncate(handler.stack_depth);
+        state.with_stack.truncate(handler.with_depth);
         state.last_exception = thrown_val;
         state.pc = handler.catch_pc;
         // A finally handler runs its body with the exception pending on
@@ -451,6 +452,7 @@ fn unwind_to_finally(state: &mut VmState<'_>) {
     while let Some(handler) = state.catch_stack.pop() {
         if matches!(handler.kind, HandlerKind::Finally) {
             state.stack.truncate(handler.stack_depth);
+            state.with_stack.truncate(handler.with_depth);
             state.pc = handler.catch_pc;
             return;
         }
@@ -13070,6 +13072,7 @@ fn exec_push_catch(state: &mut VmState<'_>, kind: HandlerKind) -> Result<(), JsE
         catch_pc,
         stack_depth: state.stack.len(),
         kind,
+        with_depth: state.with_stack.len(),
     });
     Ok(())
 }
