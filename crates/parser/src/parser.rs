@@ -7116,7 +7116,10 @@ impl<'src> Parser<'src> {
             let idx = self.add_string_constant(&name);
             self.emit_op(Op::LoadConst);
             self.emit_u32(idx);
+            let outer_in_class_method = self.in_class_method;
+            self.in_class_method = true;
             let func = self.parse_method_body(&name, true, false)?;
+            self.in_class_method = outer_in_class_method;
             let func_idx = self.functions.len();
             self.functions.push(func);
             self.emit_op(Op::MakeClosure);
@@ -7132,7 +7135,10 @@ impl<'src> Parser<'src> {
             self.expect(&Token::RBracket)?;
             if self.check(&Token::LParen) {
                 // Computed method shorthand: [expr]() { ... }
+                let outer_in_class_method = self.in_class_method;
+                self.in_class_method = true;
                 let func = self.parse_method_body("<computed>", false, false)?;
+                self.in_class_method = outer_in_class_method;
                 let func_idx = self.functions.len();
                 self.functions.push(func);
                 self.emit_op(Op::MakeClosure);
@@ -7294,7 +7300,11 @@ impl<'src> Parser<'src> {
                 self.had_newline = saved_nl;
             }
         }
+        // Getter/setter methods in object literals allow `super` property access.
+        let outer_in_class_method = self.in_class_method;
+        self.in_class_method = true;
         let func = self.parse_method_body(&func_name, false, false)?;
+        self.in_class_method = outer_in_class_method;
         let func_idx = self.functions.len();
         self.functions.push(func);
         self.emit_op(Op::MakeClosure);
@@ -7315,7 +7325,11 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::LoadConst);
         self.emit_u32(idx);
 
+        // Object method shorthand allows `super` property access per ES2015+.
+        let outer_in_class_method = self.in_class_method;
+        self.in_class_method = true;
         let func = self.parse_method_body(name, false, false)?;
+        self.in_class_method = outer_in_class_method;
         let func_idx = self.functions.len();
         self.functions.push(func);
         self.emit_op(Op::MakeClosure);
@@ -7334,8 +7348,12 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::LoadConst);
         self.emit_u32(idx);
 
+        // Object method shorthand allows `super` property access per ES2015+.
+        let outer_in_class_method = self.in_class_method;
+        self.in_class_method = true;
         // Parse the method body with proper generator/async flags.
         let func = self.parse_method_body(&name, is_generator, true)?;
+        self.in_class_method = outer_in_class_method;
         let func_idx = self.functions.len();
         self.functions.push(func);
         self.emit_op(Op::MakeClosure);
