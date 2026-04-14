@@ -111,6 +111,56 @@ struct DefaultBytecode {
     func_start: usize,
 }
 
+/// Collect all bound names from a parameter list (including names inside
+/// destructuring patterns) for duplicate detection.
+fn collect_param_bound_names(params: &[ParamSpec]) -> Vec<String> {
+    let mut names = Vec::new();
+    for p in params {
+        match p {
+            ParamSpec::Ident(n) | ParamSpec::IdentDefault(n, _) | ParamSpec::Rest(n) => {
+                names.push(n.clone());
+            }
+            ParamSpec::Pattern(pat) | ParamSpec::PatternDefault(pat, _) => {
+                collect_pattern_bound_names(pat, &mut names);
+            }
+        }
+    }
+    names
+}
+
+/// Collect all bound names from a binding pattern.
+fn collect_pattern_bound_names(pattern: &BindingPattern, names: &mut Vec<String>) {
+    match pattern {
+        BindingPattern::Array { elements, rest } => {
+            for elem in elements {
+                if let ArrayPatternElement::Element { target, .. } = elem {
+                    collect_target_bound_names(target, names);
+                }
+            }
+            if let Some(rest_target) = rest {
+                collect_target_bound_names(rest_target, names);
+            }
+        }
+        BindingPattern::Object { properties, rest } => {
+            for prop in properties {
+                collect_target_bound_names(&prop.target, names);
+            }
+            if let Some(rest_name) = rest {
+                names.push(rest_name.clone());
+            }
+        }
+    }
+}
+
+/// Collect bound names from a binding target.
+fn collect_target_bound_names(target: &BindingTarget, names: &mut Vec<String>) {
+    match target {
+        BindingTarget::Ident(n) => names.push(n.clone()),
+        BindingTarget::Pattern(pat) => collect_pattern_bound_names(pat, names),
+        BindingTarget::MemberExpr { .. } => {}
+    }
+}
+
 /// Check if a binding pattern contains any default-value expressions.
 fn pattern_has_default(pattern: &BindingPattern) -> bool {
     match pattern {
@@ -3630,26 +3680,17 @@ impl<'src> Parser<'src> {
             || has_destructuring;
 
         if require_unique {
-            let mut names: Vec<&str> = Vec::new();
-            for p in &params {
-                let n_opt = match p {
-                    ParamSpec::Ident(n) | ParamSpec::IdentDefault(n, _) | ParamSpec::Rest(n) => {
-                        Some(n)
-                    }
-                    ParamSpec::Pattern(_) | ParamSpec::PatternDefault(_, _) => None,
-                };
-                if let Some(n) = n_opt {
-                    if self.strict_mode && (n == "eval" || n == "arguments") {
-                        return Err(self.error(&format!(
-                            "parameter name '{n}' is not allowed in strict mode"
-                        )));
-                    }
-                    if names.contains(&n.as_str()) {
-                        return Err(
-                            self.error(&format!("duplicate parameter name '{n}' is not allowed"))
-                        );
-                    }
-                    names.push(n);
+            let bound_names = collect_param_bound_names(&params);
+            for (i, n) in bound_names.iter().enumerate() {
+                if self.strict_mode && (n == "eval" || n == "arguments") {
+                    return Err(self.error(&format!(
+                        "parameter name '{n}' is not allowed in strict mode"
+                    )));
+                }
+                if bound_names[..i].iter().any(|prev| prev == n) {
+                    return Err(
+                        self.error(&format!("duplicate parameter name '{n}' is not allowed"))
+                    );
                 }
             }
             // Also reject function expressions/declarations named
@@ -7010,6 +7051,19 @@ impl<'src> Parser<'src> {
         let params = self.parse_parameter_list()?;
         self.expect(&Token::RParen)?;
         self.expect(&Token::Arrow)?;
+
+        // Arrow functions always use strict parameter semantics: no duplicates.
+        let bound_names = collect_param_bound_names(&params);
+        for i in 0..bound_names.len() {
+            for j in (i + 1)..bound_names.len() {
+                if bound_names[i] == bound_names[j] {
+                    return Err(self.error(&format!(
+                        "duplicate parameter name '{}' in arrow function",
+                        bound_names[i]
+                    )));
+                }
+            }
+        }
 
         // Save outer parser state
         let outer_bytecode = std::mem::take(&mut self.bytecode);
