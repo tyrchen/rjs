@@ -651,6 +651,7 @@ fn dispatch_op(
         Some(Op::Regexp) => exec_regexp(state, runtime)?,
         Some(Op::WithGetVar) => exec_with_get_var(state, ctx, runtime)?,
         Some(Op::WithPutVar) => exec_with_put_var(state, ctx, runtime)?,
+        Some(Op::WithDeleteVar) => exec_with_delete_var(state)?,
         Some(Op::GetVarRef) => {
             let idx = read_u16(state)? as usize;
             if idx >= state.var_refs.len() {
@@ -814,6 +815,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         152 => Some(Op::ForInKeys),
         160 => Some(Op::WithGetVar),
         161 => Some(Op::WithPutVar),
+        162 => Some(Op::WithDeleteVar),
         170 => Some(Op::GetVarRef),
         171 => Some(Op::SetVarRef),
         172 => Some(Op::PutVarRef),
@@ -1592,6 +1594,33 @@ fn exec_with_put_var(
         let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
         obj.set_property_by_name(name, val);
     }
+    Ok(())
+}
+
+/// `WithDeleteVar` -- delete a variable from the with-scope chain.
+///
+/// Searches the with-scope chain for the property. If found, deletes it from
+/// the with-scope object and pushes `true`. If not found in any with-scope
+/// object, pushes `true` (sloppy-mode global delete semantics).
+fn exec_with_delete_var(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let atom_idx = read_u32(state)?;
+    let name = get_constant_string_name(state, atom_idx);
+
+    for with_val in state.with_stack.iter().rev() {
+        if with_val.is_object()
+            && let Some(ptr) = with_val.as_ptr()
+        {
+            let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+            if obj.has_own_property_by_name(&name) {
+                obj.delete_property_by_name(&name);
+                state.stack.push(JsValue::TRUE);
+                return Ok(());
+            }
+        }
+    }
+
+    // Not found in with-scope chain; push true (sloppy-mode global delete)
+    state.stack.push(JsValue::TRUE);
     Ok(())
 }
 

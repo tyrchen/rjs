@@ -35,6 +35,8 @@ enum LhsTarget {
     /// A private field access: `obj.#field`. `obj_end` is the byte offset where
     /// the `PrivateGet` opcode begins; `atom_idx` is the private name atom.
     PrivateProperty { obj_end: usize, atom_idx: u32 },
+    /// A variable accessed through a `with` scope chain.
+    WithVar(u32),
     /// Unknown or unsupported LHS.
     Unknown,
 }
@@ -480,6 +482,10 @@ pub enum Op {
     /// Put a variable through the with-scope chain (falls through to
     /// globals). 5 bytes: `[op] [u32 atom]`.
     WithPutVar = 161,
+    /// Delete a variable from the with-scope chain or global scope.
+    /// Stack: ... -> ... bool
+    /// Operand: `[u32 atom]`
+    WithDeleteVar = 162,
 
     /// Load a closure variable (VarRef): `GetVarRef <u16 index>`.
     /// The index refers to the closure's `closure_vars` array. At runtime
@@ -5264,7 +5270,7 @@ impl<'src> Parser<'src> {
 
             // In strict mode, assignment to eval/arguments is a SyntaxError.
             if self.strict_mode
-                && let LhsTarget::Global(const_idx) = &lhs
+                && let LhsTarget::Global(const_idx) | LhsTarget::WithVar(const_idx) = &lhs
             {
                 let name = self.get_constant_string(*const_idx);
                 if name == "eval" || name == "arguments" {
@@ -5328,7 +5334,7 @@ impl<'src> Parser<'src> {
                     self.emit_op(Op::SetVarRef);
                     self.emit_u16(idx);
                 }
-                LhsTarget::Global(const_idx) => {
+                LhsTarget::Global(const_idx) | LhsTarget::WithVar(const_idx) => {
                     if op == Token::Eq {
                         self.bytecode.truncate(bc_start);
                         self.parse_assignment_expr()?;
@@ -5477,7 +5483,10 @@ impl<'src> Parser<'src> {
         } else if bc.len() == 3 && bc[0] == Op::GetVarRef as u8 {
             let idx = u16::from_le_bytes([bc[1], bc[2]]);
             LhsTarget::VarRef(idx)
-        } else if bc.len() == 5 && (bc[0] == Op::GetGlobal as u8 || bc[0] == Op::WithGetVar as u8) {
+        } else if bc.len() == 5 && bc[0] == Op::WithGetVar as u8 {
+            let idx = u32::from_le_bytes([bc[1], bc[2], bc[3], bc[4]]);
+            LhsTarget::WithVar(idx)
+        } else if bc.len() == 5 && bc[0] == Op::GetGlobal as u8 {
             let idx = u32::from_le_bytes([bc[1], bc[2], bc[3], bc[4]]);
             LhsTarget::Global(idx)
         } else if bc.len() >= 5 && bc[bc.len() - 5] == Op::GetProp as u8 {
@@ -5514,7 +5523,7 @@ impl<'src> Parser<'src> {
         }
         // In strict mode, ++eval / ++arguments / --eval / --arguments are SyntaxErrors.
         if self.strict_mode
-            && let LhsTarget::Global(atom_idx) = target
+            && let LhsTarget::Global(atom_idx) | LhsTarget::WithVar(atom_idx) = target
         {
             let name = self.get_constant_string(atom_idx);
             if name == "eval" || name == "arguments" {
@@ -5546,7 +5555,7 @@ impl<'src> Parser<'src> {
                 self.emit_u16(idx);
                 self.emit_op(Op::Pop);
             }
-            LhsTarget::Global(atom_idx) => {
+            LhsTarget::Global(atom_idx) | LhsTarget::WithVar(atom_idx) => {
                 if increment {
                     self.emit_op(Op::Inc);
                 } else {
@@ -5596,7 +5605,7 @@ impl<'src> Parser<'src> {
         }
         // In strict mode, eval++ / arguments++ / eval-- / arguments-- are SyntaxErrors.
         if self.strict_mode
-            && let LhsTarget::Global(atom_idx) = target
+            && let LhsTarget::Global(atom_idx) | LhsTarget::WithVar(atom_idx) = target
         {
             let name = self.get_constant_string(atom_idx);
             if name == "eval" || name == "arguments" {
@@ -5634,7 +5643,7 @@ impl<'src> Parser<'src> {
                 self.emit_u16(idx);
                 self.emit_op(Op::Pop);
             }
-            LhsTarget::Global(atom_idx) => {
+            LhsTarget::Global(atom_idx) | LhsTarget::WithVar(atom_idx) => {
                 self.emit_op(Op::Pos);
                 self.emit_op(Op::Dup);
                 if increment {
@@ -5976,12 +5985,21 @@ impl<'src> Parser<'src> {
                         self.bytecode.truncate(elem_start);
                         self.emit_op(Op::DeleteProp);
                     }
-                    LhsTarget::Local(_) | LhsTarget::Global(_) | LhsTarget::VarRef(_)
+                    LhsTarget::Local(_)
+                    | LhsTarget::Global(_)
+                    | LhsTarget::VarRef(_)
+                    | LhsTarget::WithVar(_)
                         if self.strict_mode =>
                     {
                         return Err(self.error(
                             "deleting a variable identifier is not allowed in strict mode",
                         ));
+                    }
+                    LhsTarget::WithVar(atom_idx) => {
+                        // delete varInWith → delete from with-scope chain or global
+                        self.bytecode.truncate(bc_start);
+                        self.emit_op(Op::WithDeleteVar);
+                        self.emit_u32(atom_idx);
                     }
                     LhsTarget::Global(_) => {
                         // delete globalVar → in sloppy mode, delete from globals
