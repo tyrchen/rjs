@@ -495,6 +495,7 @@ fn dispatch_op(
         Some(Op::SetLocal) => exec_set_local(state)?,
         Some(Op::GetGlobal) => exec_get_global(state, ctx, runtime)?,
         Some(Op::SetGlobal) => exec_set_global(state, ctx, runtime)?,
+        Some(Op::SetGlobalStrict) => exec_set_global_strict(state, ctx, runtime)?,
         Some(Op::GetProp) => exec_get_prop(state, ctx, runtime)?,
         Some(Op::SetProp) => exec_set_prop(state, ctx, runtime)?,
         Some(Op::GetElem) => exec_get_elem(state, ctx, runtime)?,
@@ -848,6 +849,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         172 => Some(Op::PutVarRef),
         173 => Some(Op::DeclareGlobalVar),
         174 => Some(Op::SilentPop),
+        175 => Some(Op::SetGlobalStrict),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -1570,6 +1572,42 @@ fn exec_set_global(
     let globals = unsafe { &mut *state.globals };
     globals.insert(name.clone(), val);
     // Also sync to the global `this` object so `this.x` reflects global changes.
+    if state.this_val.is_object()
+        && let Some(ptr) = state.this_val.as_ptr()
+    {
+        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        obj.set_property_by_name(name, val);
+    }
+    Ok(())
+}
+
+/// Like `exec_set_global` but throws `ReferenceError` when assigning to
+/// a variable that is not already declared. Used for assignments in
+/// strict-mode functions (ES 8.1.1.4.5).
+fn exec_set_global_strict(
+    state: &mut VmState<'_>,
+    _ctx: &mut JsContext,
+    _runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let atom_idx = read_u32(state)?;
+    let val = stack_peek(&state.stack)?;
+    let name = get_constant_string_name(state, atom_idx);
+
+    let globals = unsafe { &*state.globals };
+    let exists = globals.contains_key(&name)
+        || resolve_builtin_global(&name).is_some()
+        || is_known_global(&name)
+        || lookup_global_this(state.this_val, &name).is_some();
+    if !exists {
+        return Err(JsError::Reference(format!("{name} is not defined")));
+    }
+
+    // Variable exists — delegate to the normal SetGlobal path (rewind pc
+    // is unnecessary because we already consumed the atom operand; just
+    // replicate the store logic inline).
+    let val = reify_func_value(val, state);
+    let globals = unsafe { &mut *state.globals };
+    globals.insert(name.clone(), val);
     if state.this_val.is_object()
         && let Some(ptr) = state.this_val.as_ptr()
     {

@@ -562,6 +562,11 @@ pub enum Op {
     /// completion value is `empty` per spec.
     SilentPop = 174,
 
+    /// Like `SetGlobal` but throws `ReferenceError` if the variable is
+    /// not already declared. Used for assignments (not declarations)
+    /// inside strict-mode functions.
+    SetGlobalStrict = 175,
+
     /// Halt execution (end of script).
     Halt = 255,
 }
@@ -757,8 +762,9 @@ fn adjust_bytecode(bc: &[u8], const_offset: usize, func_offset: usize) -> Vec<u8
             // Opcodes with u32 constant pool index: LoadConst, GetGlobal, SetGlobal,
             // GetProp, SetProp, SuperGet (124), SuperSet (125),
             // PrivateGet (126), PrivateSet (127), PrivateIn (128),
-            // DefinePrivateField (129), WithGetVar (160), WithPutVar (161)
-            1 | 9 | 10 | 11 | 12 | 124 | 125 | 126 | 127 | 128 | 129 | 160 | 161 => {
+            // DefinePrivateField (129), WithGetVar (160), WithPutVar (161),
+            // SetGlobalStrict (175)
+            1 | 9 | 10 | 11 | 12 | 124 | 125 | 126 | 127 | 128 | 129 | 160 | 161 | 175 => {
                 if pc + 4 <= out.len() {
                     let idx = u32::from_le_bytes([out[pc], out[pc + 1], out[pc + 2], out[pc + 3]]);
                     #[allow(clippy::cast_possible_truncation)]
@@ -9543,9 +9549,14 @@ impl<'src> Parser<'src> {
     }
 
     /// Emit a global variable store using a pre-existing constant pool index.
+    ///
+    /// When inside a strict-mode function, emits `SetGlobalStrict` which
+    /// throws `ReferenceError` for undeclared variables (ES 8.1.1.4.5).
     fn emit_set_global_idx(&mut self, atom: u32) {
         if self.with_depth > 0 {
             self.emit_op(Op::WithPutVar);
+        } else if self.strict_mode && self.function_depth > 0 {
+            self.emit_op(Op::SetGlobalStrict);
         } else {
             self.emit_op(Op::SetGlobal);
         }
