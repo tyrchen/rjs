@@ -2483,15 +2483,10 @@ impl<'src> Parser<'src> {
 
         // Catch block
         let has_catch = self.eat(&Token::Catch)?;
-        if !has_catch && self.in_generator {
-            // Retroactively mark the handler as a pure-finally handler.
-            // We only do this inside generator functions because the
-            // runtime's `LeaveFinally` will then properly rethrow the
-            // swallowed exception — outside generators some existing
-            // tests inadvertently rely on the previous behaviour where
-            // a try/finally-only construct silently swallowed an
-            // exception raised in the try body, and fixing that is
-            // tracked as a separate correctness improvement.
+        if !has_catch {
+            // Retroactively mark the handler as a pure-finally handler so
+            // that `LeaveFinally` properly rethrows exceptions that were
+            // pending when the finally block entered.
             self.bytecode[push_catch_op_pos] = Op::PushFinally as u8;
         }
         if has_catch {
