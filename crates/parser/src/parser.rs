@@ -7657,6 +7657,12 @@ impl<'src> Parser<'src> {
             if !key_is_ident {
                 return Err(self.error("shorthand property requires an identifier"));
             }
+            // Always-reserved words cannot be IdentifierReferences.
+            if is_reserved_word(&key) {
+                return Err(self.error(&format!(
+                    "'{key}' is a reserved word and cannot be used as shorthand property"
+                )));
+            }
             // `x` is used as an IdentifierReference, so strict-mode
             // reserved words (implements, interface, let, etc.) are
             // forbidden in strict mode.
