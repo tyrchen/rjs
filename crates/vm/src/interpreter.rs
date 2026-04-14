@@ -13486,6 +13486,27 @@ fn exec_delete_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
             )));
         }
         state.stack.push(JsValue::new_bool(result));
+    } else if let Some(builtin_id) = extract_builtin_id(obj_val) {
+        // Builtin namespace objects (Math, JSON, etc.) — check if the
+        // property is a non-configurable constant.
+        let name = js_value_to_property_key(key);
+        let result = !is_builtin_constant(builtin_id, &name);
+        if !result && state.is_strict {
+            return Err(JsError::Type(format!(
+                "Cannot delete property '{name}' of object"
+            )));
+        }
+        state.stack.push(JsValue::new_bool(result));
+    } else if obj_val.is_null_or_undefined() {
+        let name = js_value_to_property_key(key);
+        return Err(JsError::Type(format!(
+            "Cannot delete property '{name}' of {}",
+            if obj_val.is_null() {
+                "null"
+            } else {
+                "undefined"
+            }
+        )));
     } else {
         state.stack.push(JsValue::TRUE);
     }
