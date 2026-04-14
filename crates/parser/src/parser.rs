@@ -2510,6 +2510,12 @@ impl<'src> Parser<'src> {
         if has_catch {
             self.patch_label(catch_label);
 
+            // Re-push the finally scope for the catch block so that
+            // break/continue inside the catch body also jump through
+            // the finally block. `needs_pop_catch` is false because
+            // the catch handler was already consumed by entering it.
+            self.finally_scope_stack.push((finally_label, false));
+
             // Save locals state so the catch binding is block-scoped.
             let saved_locals_len = self.locals.len();
 
@@ -2553,6 +2559,9 @@ impl<'src> Parser<'src> {
             // allocated slots remain valid (the VM locals array keeps its
             // size) but the name will no longer resolve to them.
             self.locals.truncate(saved_locals_len);
+
+            // Pop the finally scope we pushed for the catch block.
+            self.finally_scope_stack.pop();
         } else {
             self.patch_label(catch_label);
         }

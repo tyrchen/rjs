@@ -616,9 +616,7 @@ fn dispatch_op(
         Some(Op::CheckObjectCoercible) => {
             let val = stack_pop(&mut state.stack)?;
             if val.is_null_or_undefined() {
-                return Err(JsError::Type(
-                    "cannot destructure null or undefined".into(),
-                ));
+                return Err(JsError::Type("cannot destructure null or undefined".into()));
             }
         }
         Some(Op::GetIterator) => exec_get_iterator(state, ctx, runtime)?,
@@ -1865,8 +1863,8 @@ fn to_object_value(runtime: &mut JsRuntime, val: JsValue) -> Result<JsValue, JsE
 ///
 /// In strict mode, `this` is passed through unchanged. In sloppy mode:
 /// - `null` or `undefined` is replaced with the global `this` object
-/// - primitive values (number, string, boolean, symbol) are boxed into
-///   their corresponding wrapper objects
+/// - primitive values (number, string, boolean, symbol) are boxed into their corresponding wrapper
+///   objects
 /// - objects are passed through unchanged
 fn coerce_this_for_call(
     this_val: JsValue,

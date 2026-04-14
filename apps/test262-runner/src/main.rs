@@ -465,9 +465,14 @@ fn run_with_timeout(source: String, meta: TestMetadata, harness: String) -> Test
         // Run the test and exit with a status code encoding the result.
         // Exit code 0 = pass, 1 = fail, 2 = skip
         let result = run_positive_test(&source, &meta, &harness);
-        let code = match result {
+        let code = match &result {
             TestResult::Pass => 0,
-            TestResult::Fail(_) => 1,
+            TestResult::Fail(msg) => {
+                if std::env::var("RJS_DEBUG_FAIL").is_ok() {
+                    eprintln!("CHILD_FAIL: {msg}");
+                }
+                1
+            }
             TestResult::Skip(_) => 2,
         };
         unsafe { libc::_exit(code) };
@@ -578,7 +583,7 @@ fn run_positive_test(source: &str, meta: &TestMetadata, harness: &str) -> TestRe
             } else {
                 let exc_info = ctx
                     .get_exception()
-                    .map_or_else(|| "no exception value".to_string(), |v| format!("{v:?}"));
+                    .map_or_else(|| "no exception value".to_string(), extract_exception_message);
                 TestResult::Fail(format!("unexpected exception thrown [{exc_info}]"))
             }
         }
@@ -590,6 +595,23 @@ fn run_positive_test(source: &str, meta: &TestMetadata, harness: &str) -> TestRe
             }
         }
     }
+}
+
+/// Extract a human-readable message from a JS exception value.
+fn extract_exception_message(v: rjs_core::JsValue) -> String {
+    if v.is_object()
+        && let Some(ptr) = v.as_ptr()
+    {
+        let obj: &rjs_core::JsObject = unsafe { &*ptr.cast::<rjs_core::JsObject>() };
+        if let Some(msg) = obj.get_property_by_name("message")
+            && msg.is_string()
+            && let Some(s) = msg.as_ptr()
+        {
+            let js_str: &rjs_core::JsString = unsafe { &*s.cast::<rjs_core::JsString>() };
+            return js_str.to_rust_string();
+        }
+    }
+    format!("{v:?}")
 }
 
 // ---------------------------------------------------------------------------
