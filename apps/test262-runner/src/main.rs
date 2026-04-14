@@ -78,6 +78,11 @@ const MINIMAL_HARNESS: &str = concat!(
      element \" + i + \" differs\"); } } } }\n",
     "function $assertIsSameValue(a, b) { if (a === b) { return a !== 0 || 1 / a === 1 / b; } \
      return a !== a && b !== b; }\n",
+    "assert.compareArray = function(actual, expected, message) { if (!actual || actual.length \
+     !== expected.length) { throw new Test262Error((message ? message + ' ' : '') + 'array \
+     lengths differ'); } for (var i = 0; i < actual.length; i++) { if \
+     (!assert._isSameValue(actual[i], expected[i])) { throw new Test262Error((message ? message \
+     + ' ' : '') + 'array element ' + i + ' differs'); } } };\n",
     "function verifyProperty(obj, name, desc) {\n",
     "  var actual = Object.getOwnPropertyDescriptor(obj, name);\n",
     "  if (actual === undefined) { throw new Test262Error(\"property \" + name + \" not found\"); \
