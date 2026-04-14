@@ -5240,13 +5240,31 @@ impl<'src> Parser<'src> {
         let label_name = self.expect_identifier()?;
         self.expect(&Token::Colon)?;
 
-        // Store the pending label; loop/switch parsers will pick it up.
-        // Labeled statements only allow Statement or FunctionDeclaration,
-        // not class, generator, async, const, or let declarations.
-        self.pending_label = Some(label_name);
-        let result = self.parse_non_lexical_statement();
-        self.pending_label = None;
-        result
+        // For loop/switch statements, the label is picked up via
+        // `pending_label`. For non-loop statements (e.g. blocks), we push
+        // a LoopContext so that `break label` can resolve the target.
+        let is_loop_or_switch = matches!(
+            self.current,
+            Token::For | Token::While | Token::Do | Token::Switch
+        );
+        if is_loop_or_switch {
+            self.pending_label = Some(label_name);
+            let result = self.parse_non_lexical_statement();
+            self.pending_label = None;
+            result
+        } else {
+            let break_label = self.emit_label();
+            self.loop_stack.push(LoopContext {
+                break_label,
+                continue_target: None,
+                continue_label: None,
+                name: Some(label_name),
+            });
+            self.parse_non_lexical_statement()?;
+            self.loop_stack.pop();
+            self.patch_label(break_label);
+            Ok(())
+        }
     }
 
     fn parse_expression_statement(&mut self) -> Result<(), ParseError> {
