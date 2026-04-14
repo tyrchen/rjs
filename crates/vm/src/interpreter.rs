@@ -10485,6 +10485,7 @@ fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<J
                 "$$primitive_value".to_owned(),
                 JsValue::new_bool(is_truthy(arg0)),
             );
+            set_builtin_proto(&mut obj, BuiltinFn::Boolean as usize, runtime);
             Ok(leak_object(runtime, obj))
         }
         id if id == BuiltinFn::Number as usize => {
@@ -10495,6 +10496,7 @@ fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<J
                 "$$primitive_value".to_owned(),
                 number_value(to_number(arg0)),
             );
+            set_builtin_proto(&mut obj, BuiltinFn::Number as usize, runtime);
             Ok(leak_object(runtime, obj))
         }
         id if id == BuiltinFn::StringFn as usize => {
@@ -10505,6 +10507,7 @@ fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<J
                 "$$primitive_value".to_owned(),
                 make_string_value(&to_string(arg0)),
             );
+            set_builtin_proto(&mut obj, BuiltinFn::StringFn as usize, runtime);
             Ok(leak_object(runtime, obj))
         }
         id if id == BuiltinFn::AggregateError as usize => Ok(create_aggregate_error(runtime, args)),
