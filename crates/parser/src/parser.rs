@@ -2676,6 +2676,16 @@ impl<'src> Parser<'src> {
                     } else {
                         self.parse_object_pattern()?
                     };
+                    // Check for duplicate bound names in catch parameter.
+                    let mut bound = Vec::new();
+                    collect_pattern_bound_names(&pattern, &mut bound);
+                    for (i, n) in bound.iter().enumerate() {
+                        if bound[..i].iter().any(|prev| prev == n) {
+                            return Err(self.error(&format!(
+                                "duplicate parameter name '{n}' in catch clause"
+                            )));
+                        }
+                    }
                     self.expect(&Token::RParen)?;
                     self.emit_op(Op::GetException);
                     let temp_slot = self.declare_anonymous_local();
@@ -2685,6 +2695,12 @@ impl<'src> Parser<'src> {
                     self.compile_destructuring(&pattern, temp_slot)?;
                 } else {
                     let name = self.expect_identifier()?;
+                    // In strict mode, catch parameter cannot be 'eval' or 'arguments'.
+                    if self.strict_mode && (name == "eval" || name == "arguments") {
+                        return Err(self.error(&format!(
+                            "'{name}' is not a valid catch parameter in strict mode"
+                        )));
+                    }
                     // Always allocate a fresh local for the catch binding so
                     // it does not shadow an identically-named outer catch
                     // variable in the same slot.
