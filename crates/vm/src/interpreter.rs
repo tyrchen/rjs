@@ -1280,11 +1280,22 @@ fn resolve_builtin_global(name: &str) -> Option<JsValue> {
 /// Populate the global `this` object with builtin globals so that
 /// `this.NaN`, `this.parseInt`, `this.Object`, etc. resolve correctly.
 fn populate_global_this(obj: &mut JsObject) {
+    // Value properties of the global object (non-writable, non-enumerable,
+    // non-configurable per ECMA-262 §19.1).
     #[allow(clippy::type_complexity)]
-    const GLOBALS: &[(&str, fn() -> JsValue)] = &[
+    const VALUE_PROPS: &[(&str, fn() -> JsValue)] = &[
         ("NaN", || JsValue::new_float64(f64::NAN)),
         ("Infinity", || JsValue::new_float64(f64::INFINITY)),
         ("undefined", || JsValue::UNDEFINED),
+    ];
+    for (name, make_val) in VALUE_PROPS {
+        obj.set_property_with_flags((*name).to_owned(), make_val(), PropertyFlags::EMPTY);
+    }
+
+    // Function and constructor properties of the global object
+    // (writable, configurable, NOT enumerable per ECMA-262 §19.2–§19.4).
+    #[allow(clippy::type_complexity)]
+    const FN_PROPS: &[(&str, fn() -> JsValue)] = &[
         ("isNaN", || make_builtin_fn_value(BuiltinFn::IsNaN)),
         ("isFinite", || make_builtin_fn_value(BuiltinFn::IsFinite)),
         ("parseInt", || make_builtin_fn_value(BuiltinFn::ParseInt)),
@@ -1332,8 +1343,11 @@ fn populate_global_this(obj: &mut JsObject) {
         }),
         ("DataView", || make_builtin_fn_value(BuiltinFn::DataView)),
     ];
-    for (name, make_val) in GLOBALS {
-        obj.set_property_by_name((*name).to_owned(), make_val());
+    let fn_flags = PropertyFlags::from_raw(
+        PropertyFlags::WRITABLE.bits() | PropertyFlags::CONFIGURABLE.bits(),
+    );
+    for (name, make_val) in FN_PROPS {
+        obj.set_property_with_flags((*name).to_owned(), make_val(), fn_flags);
     }
 }
 

@@ -6101,12 +6101,16 @@ impl<'src> Parser<'src> {
                         self.emit_op(Op::WithDeleteVar);
                         self.emit_u32(atom_idx);
                     }
-                    LhsTarget::Global(_) => {
-                        // delete globalVar → in sloppy mode, delete from globals
-                        // and return true (even if unresolvable).
-                        // Truncate the GetGlobal that would throw for unresolvable.
+                    LhsTarget::Global(atom_idx) => {
+                        // delete globalVar → in sloppy mode, try to delete from
+                        // the global object and return the result. Non-configurable
+                        // properties (NaN, Infinity, etc.) must return false.
                         self.bytecode.truncate(bc_start);
-                        self.emit_op(Op::LoadTrue);
+                        self.emit_op(Op::LoadThis);
+                        let idx = self.add_string_constant(&self.get_constant_string(atom_idx));
+                        self.emit_op(Op::LoadConst);
+                        self.emit_u32(idx);
+                        self.emit_op(Op::DeleteProp);
                     }
                     LhsTarget::Local(_) | LhsTarget::VarRef(_) => {
                         // delete localVar → always false (local bindings are not deletable)
