@@ -4071,8 +4071,11 @@ fn exec_call(
 
         // Real pointer to a ParsedFunction (closure stored as property)
         if func_idx >= CLOSURE_PTR_THRESHOLD {
+            let is_strict = unsafe { resolve_closure_func(func_idx) }.is_strict;
             let this_val = if state.last_prop_receiver.is_object() {
                 state.last_prop_receiver
+            } else if !is_strict {
+                state.this_val
             } else {
                 JsValue::UNDEFINED
             };
@@ -4314,10 +4317,12 @@ fn call_user_function(
     let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
 
     // When called as obj.method(), pass the receiver as `this`.
-    // When called as a bare function, use undefined (non-strict) or
-    // inherit the outer this.
+    // For non-strict functions called without a receiver, `this` is the
+    // global object per ES2024 sec 10.2.1.1 (OrdinaryCallBindThis).
     let this_val = if state.last_prop_receiver.is_object() {
         state.last_prop_receiver
+    } else if !child_func.is_strict {
+        state.this_val
     } else {
         JsValue::UNDEFINED
     };
