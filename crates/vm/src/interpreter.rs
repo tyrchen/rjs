@@ -9080,6 +9080,26 @@ fn build_function_value_descriptor(
         };
     }
 
+    // --- User functions / reified closures ---
+    // Check BEFORE builtins because closure pointers are above both thresholds.
+    if func_idx >= CLOSURE_PTR_THRESHOLD {
+        // SAFETY: pointer was produced by exec_make_closure/reify_func_value.
+        let func = unsafe { resolve_closure_func(func_idx) };
+        return match prop_name {
+            "name" => {
+                let name_val = make_string_value(&func.name);
+                make_data_descriptor(name_val, false, false, true, runtime)
+            }
+            "length" => {
+                #[allow(clippy::cast_possible_wrap)]
+                let len = JsValue::new_int(func.fn_length as i32);
+                make_data_descriptor(len, false, false, true, runtime)
+            }
+            "prototype" => JsValue::UNDEFINED,
+            _ => JsValue::UNDEFINED,
+        };
+    }
+
     // --- Builtin constructor / namespace ---
     if func_idx >= BUILTIN_FN_MARKER {
         let builtin_id = func_idx - BUILTIN_FN_MARKER;
@@ -9119,16 +9139,7 @@ fn build_function_value_descriptor(
         };
     }
 
-    // --- User functions / reified closures ---
-    match prop_name {
-        "length" | "name" => {
-            // We don't have easy access to VmState here, so return UNDEFINED.
-            // The full resolution path for user functions is handled by
-            // resolve_function_property which has state access.
-            JsValue::UNDEFINED
-        }
-        _ => JsValue::UNDEFINED,
-    }
+    JsValue::UNDEFINED
 }
 
 /// Build a data property descriptor object
