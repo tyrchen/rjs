@@ -392,7 +392,11 @@ pub fn make_generator_object(
     // Create an arguments object from the parameters stored in locals.
     let arg_count = func.arg_count as usize;
     let args: Vec<JsValue> = locals.iter().take(arg_count).copied().collect();
-    let arguments_obj = crate::interpreter::create_arguments_object(runtime, &args);
+    let gen_func_ptr = std::ptr::from_ref(func) as usize;
+    #[allow(clippy::cast_possible_truncation)]
+    let gen_callee = JsValue::new_ptr(rjs_core::JsTag::FunctionBytecode, gen_func_ptr as *mut u8);
+    let arguments_obj =
+        crate::interpreter::create_arguments_object(runtime, &args, gen_callee, func.is_strict);
     let saved = Box::new(SavedGeneratorFrame::new_initial(
         func,
         locals,
@@ -429,7 +433,18 @@ pub fn make_async_generator_object(
 ) -> JsValue {
     let arg_count = func.arg_count as usize;
     let args: Vec<JsValue> = locals.iter().take(arg_count).copied().collect();
-    let arguments_obj = crate::interpreter::create_arguments_object(runtime, &args);
+    let async_gen_func_ptr = std::ptr::from_ref(func) as usize;
+    #[allow(clippy::cast_possible_truncation)]
+    let async_gen_callee = JsValue::new_ptr(
+        rjs_core::JsTag::FunctionBytecode,
+        async_gen_func_ptr as *mut u8,
+    );
+    let arguments_obj = crate::interpreter::create_arguments_object(
+        runtime,
+        &args,
+        async_gen_callee,
+        func.is_strict,
+    );
     let saved = Box::new(SavedGeneratorFrame::new_initial(
         func,
         locals,

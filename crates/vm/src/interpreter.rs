@@ -4482,7 +4482,10 @@ fn call_parsed_function_with_var_refs(
         return Ok(gen_obj);
     }
 
-    let arguments_obj = create_arguments_object(runtime, args);
+    let func_ptr = std::ptr::from_ref(func) as usize;
+    #[allow(clippy::cast_possible_truncation)]
+    let callee = JsValue::new_ptr(JsTag::FunctionBytecode, func_ptr as *mut u8);
+    let arguments_obj = create_arguments_object(runtime, args, callee, func.is_strict);
     let globals = unsafe { &mut *state.globals };
     let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
 
@@ -4611,7 +4614,10 @@ fn call_user_function(
         return Ok(gen_obj);
     }
 
-    let arguments_obj = create_arguments_object(runtime, args);
+    let child_func_ptr = std::ptr::from_ref(child_func) as usize;
+    #[allow(clippy::cast_possible_truncation)]
+    let callee = JsValue::new_ptr(JsTag::FunctionBytecode, child_func_ptr as *mut u8);
+    let arguments_obj = create_arguments_object(runtime, args, callee, child_func.is_strict);
     let globals = unsafe { &mut *state.globals };
     let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
 
@@ -12450,7 +12456,12 @@ fn create_empty_array(runtime: &mut JsRuntime) -> JsValue {
 ///
 /// The resulting object has numeric indexed properties (`0`, `1`, ...)
 /// and a `length` property, mimicking the array-like `arguments` object.
-pub(crate) fn create_arguments_object(runtime: &mut JsRuntime, args: &[JsValue]) -> JsValue {
+pub(crate) fn create_arguments_object(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+    callee: JsValue,
+    is_strict: bool,
+) -> JsValue {
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
     for (i, arg) in args.iter().enumerate() {
@@ -12460,6 +12471,12 @@ pub(crate) fn create_arguments_object(runtime: &mut JsRuntime, args: &[JsValue])
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(args.len() as i32));
     // Tag so `GetIterator` can iterate it with the array iterator kind.
     obj.set_property_by_name("$$is_arguments".to_owned(), JsValue::TRUE);
+    // In sloppy mode, set `callee` to the function itself.
+    // In strict mode, `callee` is a poison pill (TypeError accessor).
+    // For now, only set callee in sloppy mode.
+    if !is_strict {
+        obj.set_property_by_name("callee".to_owned(), callee);
+    }
     leak_object(runtime, obj)
 }
 
@@ -12725,7 +12742,11 @@ fn exec_call_new(
         }
 
         // Create the `arguments` object for the constructor body.
-        let arguments_obj = create_arguments_object(runtime, &args);
+        let ctor_func_ptr = std::ptr::from_ref(child_func) as usize;
+        #[allow(clippy::cast_possible_truncation)]
+        let ctor_callee = JsValue::new_ptr(JsTag::FunctionBytecode, ctor_func_ptr as *mut u8);
+        let arguments_obj =
+            create_arguments_object(runtime, &args, ctor_callee, child_func.is_strict);
         let globals = unsafe { &mut *state.globals };
         let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
 
@@ -12936,7 +12957,11 @@ fn exec_call_new_spread(
                 child_locals[i] = *arg;
             }
         }
-        let arguments_obj = create_arguments_object(runtime, &args);
+        let spread_func_ptr = std::ptr::from_ref(child_func) as usize;
+        #[allow(clippy::cast_possible_truncation)]
+        let spread_callee = JsValue::new_ptr(JsTag::FunctionBytecode, spread_func_ptr as *mut u8);
+        let arguments_obj =
+            create_arguments_object(runtime, &args, spread_callee, child_func.is_strict);
         let globals = unsafe { &mut *state.globals };
         let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
         let mut child_state = VmState {
@@ -16327,7 +16352,10 @@ fn call_parsed_function_with_this(
         }
     }
 
-    let arguments_obj = create_arguments_object(runtime, args);
+    let parsed_func_ptr = std::ptr::from_ref(func) as usize;
+    #[allow(clippy::cast_possible_truncation)]
+    let parsed_callee = JsValue::new_ptr(JsTag::FunctionBytecode, parsed_func_ptr as *mut u8);
+    let arguments_obj = create_arguments_object(runtime, args, parsed_callee, func.is_strict);
     let globals = unsafe { &mut *state.globals };
     let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
 
