@@ -5744,12 +5744,22 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_binary_expr(&mut self, min_prec: u8) -> Result<(), ParseError> {
+        self.parse_binary_expr_inner(min_prec, false, false)
+    }
+
+    fn parse_binary_expr_inner(
+        &mut self,
+        min_prec: u8,
+        parent_used_logical: bool,
+        parent_used_nullish: bool,
+    ) -> Result<(), ParseError> {
         self.parse_unary_expr()?;
 
         // Track whether logical (&&/||) or nullish (??) operators have been
         // used at this expression level, to detect illegal mixing.
-        let mut used_logical = false;
-        let mut used_nullish = false;
+        // Inherit from parent levels to catch cross-precedence mixing.
+        let mut used_logical = parent_used_logical;
+        let mut used_nullish = parent_used_nullish;
 
         loop {
             let prec = match self.current.precedence() {
@@ -5775,7 +5785,7 @@ impl<'src> Parser<'src> {
                     self.emit_op(Op::JumpIfFalse);
                     self.emit_jump_placeholder(end_label);
                     self.emit_op(Op::Pop);
-                    self.parse_binary_expr(prec + 1)?;
+                    self.parse_binary_expr_inner(prec + 1, used_logical, used_nullish)?;
                     self.patch_label(end_label);
                     continue;
                 }
@@ -5792,7 +5802,7 @@ impl<'src> Parser<'src> {
                     self.emit_op(Op::JumpIfTrue);
                     self.emit_jump_placeholder(end_label);
                     self.emit_op(Op::Pop);
-                    self.parse_binary_expr(prec + 1)?;
+                    self.parse_binary_expr_inner(prec + 1, used_logical, used_nullish)?;
                     self.patch_label(end_label);
                     continue;
                 }
@@ -5812,7 +5822,7 @@ impl<'src> Parser<'src> {
                     self.emit_op(Op::JumpIfNotNullish);
                     self.emit_jump_placeholder(end_label);
                     self.emit_op(Op::Pop);
-                    self.parse_binary_expr(prec + 1)?;
+                    self.parse_binary_expr_inner(prec + 1, used_logical, used_nullish)?;
                     self.patch_label(end_label);
                     continue;
                 }
