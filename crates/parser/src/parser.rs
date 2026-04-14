@@ -7523,8 +7523,12 @@ impl<'src> Parser<'src> {
         // Property name (identifier, string, or number)
         // Note: `get` and `set` are contextual keywords. They act as getter/setter
         // prefixes only when followed by a property name (not `:` or `,` or `}`).
+        // `key_is_ident` tracks whether the key token was an identifier-like
+        // token so we can reject non-identifier shorthand properties like `{0}`.
+        let mut key_is_ident = false;
         let key = match &self.current {
             Token::Ident(s) | Token::EscapedReserved(s) => {
+                key_is_ident = true;
                 let s = s.clone();
                 self.advance()?;
                 s
@@ -7540,6 +7544,7 @@ impl<'src> Parser<'src> {
                 s
             }
             Token::Get | Token::Set => {
+                key_is_ident = true;
                 let s = if self.current == Token::Get {
                     "get"
                 } else {
@@ -7550,6 +7555,7 @@ impl<'src> Parser<'src> {
                 s
             }
             tok if tok.is_keyword() => {
+                key_is_ident = true;
                 let s = format!("{tok:?}").to_lowercase();
                 self.advance()?;
                 s
@@ -7594,6 +7600,14 @@ impl<'src> Parser<'src> {
             self.emit_op(Op::DefineProperty);
         } else {
             // Shorthand: { x } => { x: x }
+            // Only identifier-like tokens are valid as shorthand properties.
+            if !key_is_ident {
+                return Err(self.error("shorthand property requires an identifier"));
+            }
+            // `x` is used as an IdentifierReference, so strict-mode
+            // reserved words (implements, interface, let, etc.) are
+            // forbidden in strict mode.
+            self.check_strict_reserved_word(&key)?;
             let idx = self.add_string_constant(&key);
             self.emit_op(Op::LoadConst);
             self.emit_u32(idx);
