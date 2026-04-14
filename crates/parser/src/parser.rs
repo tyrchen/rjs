@@ -1298,8 +1298,9 @@ impl<'src> Parser<'src> {
 
             if self.eat(&Token::Eq)? {
                 let func_count_before = self.functions.len();
+                let bc_pos_before = self.bytecode.len();
                 self.parse_assignment_expr()?;
-                self.try_set_function_name(&name, func_count_before);
+                self.try_set_function_name(&name, func_count_before, bc_pos_before);
                 if use_global {
                     self.emit_set_global(&name);
                 } else {
@@ -7233,8 +7234,9 @@ impl<'src> Parser<'src> {
             self.emit_op(Op::LoadConst);
             self.emit_u32(idx);
             let func_count_before = self.functions.len();
+            let bc_pos_before = self.bytecode.len();
             self.parse_assignment_expr()?;
-            self.try_set_function_name(&key, func_count_before);
+            self.try_set_function_name(&key, func_count_before, bc_pos_before);
             self.emit_op(Op::DefineProperty);
         } else {
             // Shorthand: { x } => { x: x }
@@ -8407,14 +8409,26 @@ impl<'src> Parser<'src> {
     /// top level (i.e. the bytecode ends with `MakeClosure`), set its name.
     /// This implements ES2015 function name inference for
     /// `var f = function() {}`, `let f = () => {}`, etc.
-    fn try_set_function_name(&mut self, name: &str, func_count_before: usize) {
+    fn try_set_function_name(
+        &mut self,
+        name: &str,
+        func_count_before: usize,
+        bc_pos_before: usize,
+    ) {
         // Only set the name if a new function was added and the bytecode ends
-        // with `MakeClosure <u32>` (5 bytes: 1 op + 4 idx). This ensures we
-        // don't rename functions nested inside object/array literals.
+        // with `MakeClosure <u32>` (5 bytes: 1 op + 4 idx).
+        //
+        // Per ES2015+, `IsAnonymousFunctionDefinition` only holds when the
+        // expression is *directly* a function/arrow/class expression — NOT when
+        // wrapped in a comma, conditional, or other compound expression. We
+        // enforce this by verifying the emitted expression is exactly 5 bytes
+        // (a single `MakeClosure` instruction) or, for anonymous class
+        // expressions, scanning for `ClassCreate`.
         if self.functions.len() > func_count_before && self.bytecode.len() >= 5 {
             let bc_len = self.bytecode.len();
+            let expr_size = bc_len - bc_pos_before;
             let op_pos = bc_len - 5;
-            if self.bytecode[op_pos] == Op::MakeClosure as u8 {
+            if self.bytecode[op_pos] == Op::MakeClosure as u8 && expr_size == 5 {
                 let func_idx = u32::from_le_bytes([
                     self.bytecode[op_pos + 1],
                     self.bytecode[op_pos + 2],
@@ -8429,22 +8443,23 @@ impl<'src> Parser<'src> {
         }
         // For anonymous class expressions: scan backwards through the
         // bytecode emitted for the class to find `ClassCreate <u32>` and
-        // set the constructor function's name.
+        // set the constructor function's name. Only do this if the expression
+        // starts right at bc_pos_before.
         if self.functions.len() > func_count_before {
-            self.try_set_class_name(name, func_count_before);
+            self.try_set_class_name(name, func_count_before, bc_pos_before);
         }
     }
 
     /// Scan backward through recently emitted bytecode to find a `ClassCreate`
     /// opcode and set the constructor function's name for anonymous classes.
-    fn try_set_class_name(&mut self, name: &str, func_count_before: usize) {
+    fn try_set_class_name(&mut self, name: &str, func_count_before: usize, bc_pos_before: usize) {
         let bc = &self.bytecode;
         if bc.len() < 5 {
             return;
         }
-        // Search backwards for ClassCreate opcode (limited scan to avoid
-        // accidentally matching opcodes from much earlier code).
-        let search_start = bc.len().saturating_sub(512);
+        // Search backwards for ClassCreate opcode, but only within the
+        // expression that was just emitted (from bc_pos_before onwards).
+        let search_start = bc_pos_before;
         for pos in (search_start..bc.len().saturating_sub(4)).rev() {
             if bc[pos] == Op::ClassCreate as u8 {
                 let func_idx =
@@ -8465,7 +8480,16 @@ impl<'src> Parser<'src> {
         let Some(default) = default else { return };
         let func_count_before = self.functions.len();
         self.emit_default_inner(default);
-        self.try_set_function_name(name, func_count_before);
+        // For IsAnonymousFunctionDefinition, we need the size of the
+        // original default expression (stored in default.code), not including
+        // the jump-if-not-undefined wrapping.
+        let default_code_len = default.code.len();
+        // The default inner emits a JumpIfNotNullish + code + jump_target.
+        // The actual expression bytecode is `default.code.len()` bytes.
+        // We pass a synthetic bc_pos so that `expr_size == 5` holds only when
+        // the captured default expression was exactly a MakeClosure.
+        let synthetic_bc_pos = self.bytecode.len() - default_code_len;
+        self.try_set_function_name(name, func_count_before, synthetic_bc_pos);
     }
 
     fn emit_default_if_undefined(&mut self, default: Option<&DefaultBytecode>) {
