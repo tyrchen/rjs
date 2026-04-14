@@ -1956,6 +1956,17 @@ impl<'src> Parser<'src> {
             }
             self.advance()?; // skip in/of
 
+            // Check for duplicate bound names in destructuring (const/let declarations).
+            let mut bound_names = Vec::new();
+            collect_pattern_bound_names(&pattern, &mut bound_names);
+            for (i, n) in bound_names.iter().enumerate() {
+                if bound_names[..i].iter().any(|prev| prev == n) {
+                    return Err(self.error(&format!(
+                        "duplicate variable name '{n}' in for-in/for-of declaration"
+                    )));
+                }
+            }
+
             // Allocate a temp slot for the loop variable, destructure inside body.
             let loop_idx = self.declare_anonymous_local();
             // for-of: only AssignmentExpression (no comma); for-in: full Expression
