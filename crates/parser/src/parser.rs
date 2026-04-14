@@ -1196,6 +1196,14 @@ impl<'src> Parser<'src> {
             Token::Ident(_) => {
                 // Check for labeled statement: `ident : statement`
                 if self.peek_is_colon() {
+                    // In iteration bodies, `label: function f() {}` is forbidden
+                    // (IsLabelledFunction). Check recursively through labels.
+                    if forbid_func_decl && self.is_labelled_function() {
+                        return Err(self.error(
+                            "labelled function declarations are not allowed as the body of an \
+                             iteration statement",
+                        ));
+                    }
                     return self.parse_labeled_statement();
                 }
                 self.parse_expression_statement()
@@ -5294,6 +5302,42 @@ impl<'src> Parser<'src> {
         let saved_previous = self.previous.clone();
         let saved_had_newline = self.had_newline;
         let result = self.advance().is_ok() && self.current == Token::Colon;
+        self.lexer.restore_pos(saved_pos);
+        self.current = saved_current;
+        self.previous = saved_previous;
+        self.had_newline = saved_had_newline;
+        result
+    }
+
+    /// Check if the current position is a labelled function declaration:
+    /// `label: function` or `label1: label2: function` etc.
+    /// Uses lookahead by saving/restoring lexer position.
+    fn is_labelled_function(&mut self) -> bool {
+        // We're at an identifier and peek_is_colon() is true.
+        // Save state and scan ahead through `ident :` pairs.
+        let saved_pos = self.lexer.save_pos();
+        let saved_current = self.current.clone();
+        let saved_previous = self.previous.clone();
+        let saved_had_newline = self.had_newline;
+
+        let result = (|| {
+            self.advance().ok()?; // skip label ident
+            self.advance().ok()?; // skip colon
+            loop {
+                if matches!(self.current, Token::Function) {
+                    return Some(true);
+                }
+                if matches!(self.current, Token::Ident(_)) && self.peek_is_colon() {
+                    self.advance().ok()?; // skip label ident
+                    self.advance().ok()?; // skip colon
+                } else {
+                    return Some(false);
+                }
+            }
+        })()
+        .unwrap_or(false);
+
+        // Restore state
         self.lexer.restore_pos(saved_pos);
         self.current = saved_current;
         self.previous = saved_previous;
