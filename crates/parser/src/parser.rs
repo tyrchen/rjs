@@ -1160,7 +1160,14 @@ impl<'src> Parser<'src> {
         while self.current != Token::RBrace && self.current != Token::Eof {
             self.parse_statement()?;
         }
-        self.block_lexical_scopes.pop();
+        // Propagate var-declared names to the parent scope so that lexical
+        // declarations in enclosing blocks can still detect conflicts with
+        // hoisted var names from inner blocks.
+        if let Some((_lexical, var_names)) = self.block_lexical_scopes.pop()
+            && let Some(parent) = self.block_lexical_scopes.last_mut()
+        {
+            parent.1.extend(var_names);
+        }
         self.expect(&Token::RBrace)?;
         Ok(())
     }
@@ -1192,13 +1199,17 @@ impl<'src> Parser<'src> {
         Ok(())
     }
 
-    /// Register a var-declared name in the innermost block scope.
-    /// Returns an error if the name conflicts with a lexical name.
+    /// Register a var-declared name and check against lexical names in ALL
+    /// enclosing block scopes (not just the innermost), because `var` hoists
+    /// to the function/script level and must not conflict with any lexical
+    /// binding in any enclosing block within the same function scope.
     fn check_block_var_name(&mut self, name: &str) -> Result<(), ParseError> {
-        if let Some(scope) = self.block_lexical_scopes.last_mut() {
+        for scope in &self.block_lexical_scopes {
             if scope.0.iter().any(|n| n == name) {
                 return Err(self.error(&format!("identifier '{name}' has already been declared")));
             }
+        }
+        if let Some(scope) = self.block_lexical_scopes.last_mut() {
             scope.1.push(name.to_owned());
         }
         Ok(())
