@@ -12561,15 +12561,19 @@ pub(crate) fn create_arguments_object(
     for (i, arg) in args.iter().enumerate() {
         obj.set_property_by_name(i.to_string(), *arg);
     }
+    // Per spec, `length` is {writable: true, enumerable: false, configurable: true}
+    let wc_flags = PropertyFlags::WRITABLE | PropertyFlags::CONFIGURABLE;
     #[allow(clippy::cast_possible_truncation)]
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(args.len() as i32));
+    obj.set_property_flags("length".to_owned(), wc_flags);
     // Tag so `GetIterator` can iterate it with the array iterator kind.
     obj.set_property_by_name("$$is_arguments".to_owned(), JsValue::TRUE);
     // In sloppy mode, set `callee` to the function itself.
+    // Per spec, `callee` is {writable: true, enumerable: false, configurable: true}
     // In strict mode, `callee` is a poison pill (TypeError accessor).
-    // For now, only set callee in sloppy mode.
     if !is_strict {
         obj.set_property_by_name("callee".to_owned(), callee);
+        obj.set_property_flags("callee".to_owned(), wc_flags);
     }
     leak_object(runtime, obj)
 }
