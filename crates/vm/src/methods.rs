@@ -1350,15 +1350,15 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
         let mut proto = obj.get_proto();
         while let Some(p) = proto {
             let ancestor: &JsObject = unsafe { &*p };
-            if ancestor.class_id() == CLASS_ARRAY {
-                if let Some(v) = resolve_array_prototype_method(name) {
-                    return Some(v);
-                }
+            if ancestor.class_id() == CLASS_ARRAY
+                && let Some(v) = resolve_array_prototype_method(name)
+            {
+                return Some(v);
             }
-            if ancestor.has_own_property_by_name("$$array_proto_proxy") {
-                if let Some(v) = resolve_array_prototype_method(name) {
-                    return Some(v);
-                }
+            if ancestor.has_own_property_by_name("$$array_proto_proxy")
+                && let Some(v) = resolve_array_prototype_method(name)
+            {
+                return Some(v);
             }
             if ancestor.class_id() == CLASS_REGEXP {
                 match name {

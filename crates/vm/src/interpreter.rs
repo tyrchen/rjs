@@ -1229,6 +1229,7 @@ fn resolve_builtin_global(name: &str) -> Option<JsValue> {
 /// Populate the global `this` object with builtin globals so that
 /// `this.NaN`, `this.parseInt`, `this.Object`, etc. resolve correctly.
 fn populate_global_this(obj: &mut JsObject) {
+    #[allow(clippy::type_complexity)]
     const GLOBALS: &[(&str, fn() -> JsValue)] = &[
         ("NaN", || JsValue::new_float64(f64::NAN)),
         ("Infinity", || JsValue::new_float64(f64::INFINITY)),
@@ -1236,7 +1237,9 @@ fn populate_global_this(obj: &mut JsObject) {
         ("isNaN", || make_builtin_fn_value(BuiltinFn::IsNaN)),
         ("isFinite", || make_builtin_fn_value(BuiltinFn::IsFinite)),
         ("parseInt", || make_builtin_fn_value(BuiltinFn::ParseInt)),
-        ("parseFloat", || make_builtin_fn_value(BuiltinFn::ParseFloat)),
+        ("parseFloat", || {
+            make_builtin_fn_value(BuiltinFn::ParseFloat)
+        }),
         ("Boolean", || make_builtin_fn_value(BuiltinFn::Boolean)),
         ("Number", || make_builtin_fn_value(BuiltinFn::Number)),
         ("String", || make_builtin_fn_value(BuiltinFn::StringFn)),
@@ -1244,12 +1247,20 @@ fn populate_global_this(obj: &mut JsObject) {
         ("Array", || make_builtin_fn_value(BuiltinFn::Array)),
         ("Error", || make_builtin_fn_value(BuiltinFn::Error)),
         ("TypeError", || make_builtin_fn_value(BuiltinFn::TypeError)),
-        ("ReferenceError", || make_builtin_fn_value(BuiltinFn::ReferenceError)),
-        ("SyntaxError", || make_builtin_fn_value(BuiltinFn::SyntaxError)),
-        ("RangeError", || make_builtin_fn_value(BuiltinFn::RangeError)),
+        ("ReferenceError", || {
+            make_builtin_fn_value(BuiltinFn::ReferenceError)
+        }),
+        ("SyntaxError", || {
+            make_builtin_fn_value(BuiltinFn::SyntaxError)
+        }),
+        ("RangeError", || {
+            make_builtin_fn_value(BuiltinFn::RangeError)
+        }),
         ("URIError", || make_builtin_fn_value(BuiltinFn::URIError)),
         ("EvalError", || make_builtin_fn_value(BuiltinFn::EvalError)),
-        ("AggregateError", || make_builtin_fn_value(BuiltinFn::AggregateError)),
+        ("AggregateError", || {
+            make_builtin_fn_value(BuiltinFn::AggregateError)
+        }),
         ("eval", || make_builtin_fn_value(BuiltinFn::Eval)),
         ("Math", || make_builtin_fn_value(BuiltinFn::Math)),
         ("JSON", || make_builtin_fn_value(BuiltinFn::Json)),
@@ -1265,7 +1276,9 @@ fn populate_global_this(obj: &mut JsObject) {
         ("WeakRef", || make_builtin_fn_value(BuiltinFn::WeakRef)),
         ("Promise", || make_builtin_fn_value(BuiltinFn::Promise)),
         ("RegExp", || make_builtin_fn_value(BuiltinFn::RegExp)),
-        ("ArrayBuffer", || make_builtin_fn_value(BuiltinFn::ArrayBuffer)),
+        ("ArrayBuffer", || {
+            make_builtin_fn_value(BuiltinFn::ArrayBuffer)
+        }),
         ("DataView", || make_builtin_fn_value(BuiltinFn::DataView)),
     ];
     for (name, make_val) in GLOBALS {
@@ -10024,14 +10037,9 @@ fn build_array_from_vec(runtime: &mut JsRuntime, elements: &[JsValue]) -> JsValu
 /// identified by `builtin_id`. If the proxy hasn't been created yet, it is
 /// lazily constructed via [`make_builtin_prototype_proxy`].
 fn set_builtin_proto(obj: &mut rjs_core::JsObject, builtin_id: usize, runtime: &mut JsRuntime) {
-    let proto_val = if let Some(cached) = runtime
-        .builtin_prototype_cache
-        .get(&builtin_id)
-    {
+    let proto_val = if let Some(cached) = runtime.builtin_prototype_cache.get(&builtin_id) {
         *cached
-    } else if let Some(val) =
-        make_builtin_prototype_proxy(builtin_id, runtime)
-    {
+    } else if let Some(val) = make_builtin_prototype_proxy(builtin_id, runtime) {
         val
     } else {
         return;
@@ -10050,9 +10058,7 @@ fn set_array_proto(obj: &mut rjs_core::JsObject, runtime: &mut JsRuntime) {
         .get(&(BuiltinFn::Array as usize))
     {
         *cached
-    } else if let Some(val) =
-        make_builtin_prototype_proxy(BuiltinFn::Array as usize, runtime)
-    {
+    } else if let Some(val) = make_builtin_prototype_proxy(BuiltinFn::Array as usize, runtime) {
         val
     } else {
         return;
