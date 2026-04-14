@@ -12,5 +12,6 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
+unicode-ident = "1.0"
 
 [dev-dependencies]

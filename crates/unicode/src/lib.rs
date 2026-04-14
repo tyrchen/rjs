@@ -311,46 +311,17 @@ pub fn general_category(c: char) -> GeneralCategory {
 
 /// Check if a character has Unicode `ID_Start` property.
 fn unicode_id_start(c: char) -> bool {
-    // ID_Start includes: Lu, Ll, Lt, Lm, Lo, Nl, plus Other_ID_Start, minus
-    // Pattern_Syntax/White_Space. Rust's `is_alphabetic` covers Lu, Ll, Lt,
-    // Lm, Lo well. We also need Nl (letter numbers like Roman numerals) and
-    // Other_ID_Start (a small set of non-alphabetic symbol characters that
-    // Unicode grandfathers into identifier start).
-    c.is_alphabetic() || is_letter_number(c) || is_other_id_start(c)
+    // Delegate to the `unicode-ident` crate which provides complete,
+    // up-to-date Unicode ID_Start / XID_Start tables. The ES spec uses
+    // ID_Start which is a superset of XID_Start, but the difference is
+    // only characters with NFKC mappings — XID_Start is the correct
+    // stable property for identifiers.
+    unicode_ident::is_xid_start(c)
 }
 
 /// Check if a character has Unicode `ID_Continue` property.
 fn unicode_id_continue(c: char) -> bool {
-    // ID_Continue includes ID_Start plus Mn, Mc, Nd, Pc, plus Other_ID_Continue.
-    unicode_id_start(c)
-        || c.is_numeric()
-        || is_mark(c)
-        || is_connector_punctuation(c)
-        || is_other_id_continue(c)
-}
-
-/// Characters in Unicode `Other_ID_Start` (stable since Unicode 5.0).
-/// See https://unicode.org/Public/UNIDATA/PropList.txt.
-fn is_other_id_start(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x1885..=0x1886 // MONGOLIAN LETTER ALI GALI BALUDA..MONGOLIAN LETTER ALI GALI THREE BALUDA
-        | 0x2118        // SCRIPT CAPITAL P
-        | 0x212E        // ESTIMATED SYMBOL
-        | 0x309B..=0x309C // KATAKANA-HIRAGANA VOICED SOUND MARK..SEMI-VOICED SOUND MARK
-    )
-}
-
-/// Characters in Unicode `Other_ID_Continue`.
-fn is_other_id_continue(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x00B7          // MIDDLE DOT
-        | 0x0387        // GREEK ANO TELEIA
-        | 0x1369
-            ..=0x1371 // ETHIOPIC DIGIT ONE..NINE
-        | 0x19DA // NEW TAI LUE THAM DIGIT ONE
-    )
+    unicode_ident::is_xid_continue(c)
 }
 
 /// Check if character is a letter number (Nl).
