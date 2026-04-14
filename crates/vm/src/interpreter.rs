@@ -15578,12 +15578,10 @@ fn exec_class_create(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result
     let mut proto_obj = JsObject::new(proto_shape, rjs_core::CLASS_OBJECT);
     // Set __proto__ to Object.prototype so that
     // Object.getPrototypeOf(C.prototype) === Object.prototype.
-    if let Some(obj_proto) =
-        make_builtin_prototype_proxy(BuiltinFn::Object as usize, runtime)
+    if let Some(obj_proto) = make_builtin_prototype_proxy(BuiltinFn::Object as usize, runtime)
+        && let Some(ptr) = obj_proto.as_ptr()
     {
-        if let Some(ptr) = obj_proto.as_ptr() {
-            proto_obj.set_proto(ptr.cast::<JsObject>());
-        }
+        proto_obj.set_proto(ptr.cast::<JsObject>());
     }
     let proto_val = leak_object(runtime, proto_obj);
 
@@ -15591,12 +15589,10 @@ fn exec_class_create(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result
     ctor_obj.set_property_by_name("prototype".to_owned(), proto_val);
 
     // Set constructor.__proto__ to Function.prototype
-    if let Some(func_proto) =
-        make_builtin_prototype_proxy(BuiltinFn::Function as usize, runtime)
+    if let Some(func_proto) = make_builtin_prototype_proxy(BuiltinFn::Function as usize, runtime)
+        && let Some(ptr) = func_proto.as_ptr()
     {
-        if let Some(ptr) = func_proto.as_ptr() {
-            ctor_obj.set_proto(ptr.cast::<JsObject>());
-        }
+        ctor_obj.set_proto(ptr.cast::<JsObject>());
     }
 
     // Set proto.constructor = constructor (will be set after leaking ctor)

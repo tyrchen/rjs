@@ -75,7 +75,9 @@ fn compute_fn_length(params: &[ParamSpec]) -> u16 {
     for p in params {
         match p {
             ParamSpec::Ident(_) | ParamSpec::Pattern(_) => count += 1,
-            ParamSpec::IdentDefault(_, _) | ParamSpec::PatternDefault(_, _) | ParamSpec::Rest(_) => break,
+            ParamSpec::IdentDefault(_, _)
+            | ParamSpec::PatternDefault(_, _)
+            | ParamSpec::Rest(_) => break,
         }
     }
     count
@@ -3535,7 +3537,9 @@ impl<'src> Parser<'src> {
             let mut names: Vec<&str> = Vec::new();
             for p in &params {
                 let n_opt = match p {
-                    ParamSpec::Ident(n) | ParamSpec::IdentDefault(n, _) | ParamSpec::Rest(n) => Some(n),
+                    ParamSpec::Ident(n) | ParamSpec::IdentDefault(n, _) | ParamSpec::Rest(n) => {
+                        Some(n)
+                    }
                     ParamSpec::Pattern(_) | ParamSpec::PatternDefault(_, _) => None,
                 };
                 if let Some(n) = n_opt {
@@ -5492,14 +5496,14 @@ impl<'src> Parser<'src> {
             return Err(self.error("invalid left-hand side expression in prefix operation"));
         }
         // In strict mode, ++eval / ++arguments / --eval / --arguments are SyntaxErrors.
-        if self.strict_mode {
-            if let LhsTarget::Global(atom_idx) = target {
-                let name = self.get_constant_string(atom_idx);
-                if name == "eval" || name == "arguments" {
-                    return Err(self.error(&format!(
-                        "'++' / '--' may not be used on '{name}' in strict mode"
-                    )));
-                }
+        if self.strict_mode
+            && let LhsTarget::Global(atom_idx) = target
+        {
+            let name = self.get_constant_string(atom_idx);
+            if name == "eval" || name == "arguments" {
+                return Err(self.error(&format!(
+                    "'++' / '--' may not be used on '{name}' in strict mode"
+                )));
             }
         }
         match target {
@@ -5574,14 +5578,14 @@ impl<'src> Parser<'src> {
             return Err(self.error("invalid left-hand side expression in postfix operation"));
         }
         // In strict mode, eval++ / arguments++ / eval-- / arguments-- are SyntaxErrors.
-        if self.strict_mode {
-            if let LhsTarget::Global(atom_idx) = target {
-                let name = self.get_constant_string(atom_idx);
-                if name == "eval" || name == "arguments" {
-                    return Err(self.error(&format!(
-                        "'++' / '--' may not be used on '{name}' in strict mode"
-                    )));
-                }
+        if self.strict_mode
+            && let LhsTarget::Global(atom_idx) = target
+        {
+            let name = self.get_constant_string(atom_idx);
+            if name == "eval" || name == "arguments" {
+                return Err(self.error(&format!(
+                    "'++' / '--' may not be used on '{name}' in strict mode"
+                )));
             }
         }
         match target {
