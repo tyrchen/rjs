@@ -2232,19 +2232,7 @@ fn resolve_function_property(
         "toString" => make_method_value(MethodId::FunctionToString),
         "name" => resolve_function_name(func_idx, state),
         "length" => resolve_function_length(func_idx, state),
-        "prototype" => {
-            // Lazily create `Foo.prototype = { constructor: Foo }` per the
-            // ES spec: every ordinary function has a default prototype.
-            let constructor_val = JsValue::new_ptr(JsTag::FunctionBytecode, func_idx as *mut u8);
-            let shape = rjs_core::Shape::new(None);
-            let mut proto_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
-            proto_obj.set_property_by_name("constructor".to_owned(), constructor_val);
-            let proto_val = leak_object(runtime, proto_obj);
-            // Store it so subsequent accesses find it without re-creation
-            let globals_mut = unsafe { &mut *state.globals };
-            globals_mut.insert(key, proto_val);
-            proto_val
-        }
+        "prototype" => get_or_create_func_prototype(func_idx, state, runtime),
         _ => JsValue::UNDEFINED,
     }
 }
@@ -12530,23 +12518,7 @@ fn exec_call_new(
 
         // Reified closure used as constructor — call it with a new `this` object
         if func_idx >= CLOSURE_PTR_THRESHOLD {
-            // Per spec, set [[Prototype]] to constructor.prototype if it is an object.
-            let proto_key = format!("$$func_prop:{func_idx}:prototype");
-            let proto_val = {
-                let globals_ref = unsafe { &*state.globals };
-                globals_ref.get(&proto_key).copied()
-            };
-            let proto_val = proto_val.unwrap_or_else(|| {
-                let constructor_val =
-                    JsValue::new_ptr(JsTag::FunctionBytecode, func_idx as *mut u8);
-                let shape = rjs_core::Shape::new(None);
-                let mut proto_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
-                proto_obj.set_property_by_name("constructor".to_owned(), constructor_val);
-                let pv = leak_object(runtime, proto_obj);
-                let globals_mut = unsafe { &mut *state.globals };
-                globals_mut.insert(proto_key, pv);
-                pv
-            });
+            let proto_val = get_or_create_func_prototype(func_idx, state, runtime);
             let shape = rjs_core::Shape::new(None);
             let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
             if proto_val.is_object()
@@ -12616,24 +12588,7 @@ fn exec_call_new(
         }
         let child_func = &state.functions[func_idx];
 
-        // Create a new object to serve as `this`, setting [[Prototype]]
-        // to constructor.prototype if it is an object.
-        let proto_key = format!("$$func_prop:{func_idx}:prototype");
-        let proto_val = {
-            let globals_ref = unsafe { &*state.globals };
-            globals_ref.get(&proto_key).copied()
-        };
-        let proto_val = proto_val.unwrap_or_else(|| {
-            // Lazily create the default `Foo.prototype = { constructor: Foo }`
-            let constructor_val = JsValue::new_ptr(JsTag::FunctionBytecode, func_idx as *mut u8);
-            let shape = rjs_core::Shape::new(None);
-            let mut proto_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
-            proto_obj.set_property_by_name("constructor".to_owned(), constructor_val);
-            let pv = leak_object(runtime, proto_obj);
-            let globals_mut = unsafe { &mut *state.globals };
-            globals_mut.insert(proto_key, pv);
-            pv
-        });
+        let proto_val = get_or_create_func_prototype(func_idx, state, runtime);
         let shape = rjs_core::Shape::new(None);
         let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
         if proto_val.is_object()
@@ -12708,6 +12663,32 @@ fn exec_call_new(
     Ok(())
 }
 
+/// Get or lazily create the `prototype` object for a user-defined function.
+///
+/// Per the ES spec, every ordinary function has a `prototype` property that is a
+/// plain object with a `constructor` property pointing back to the function.
+fn get_or_create_func_prototype(
+    func_idx: usize,
+    state: &VmState<'_>,
+    runtime: &mut JsRuntime,
+) -> JsValue {
+    let proto_key = format!("$$func_prop:{func_idx}:prototype");
+    let existing = {
+        let globals_ref = unsafe { &*state.globals };
+        globals_ref.get(&proto_key).copied()
+    };
+    existing.unwrap_or_else(|| {
+        let constructor_val = JsValue::new_ptr(JsTag::FunctionBytecode, func_idx as *mut u8);
+        let shape = rjs_core::Shape::new(None);
+        let mut proto_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+        proto_obj.set_property_by_name("constructor".to_owned(), constructor_val);
+        let pv = leak_object(runtime, proto_obj);
+        let globals_mut = unsafe { &mut *state.globals };
+        globals_mut.insert(proto_key, pv);
+        pv
+    })
+}
+
 /// `CallNewSpread` — construct with spread arguments.
 /// Stack: ... constructor argsArr -> ... result
 fn exec_call_new_spread(
@@ -12780,12 +12761,10 @@ fn exec_call_new_spread(
     if constructor.tag() == JsTag::FunctionBytecode as i32 {
         let func_idx = constructor.as_ptr().map_or(0, |p| p as usize);
         if func_idx >= CLOSURE_PTR_THRESHOLD {
+            let proto_val = get_or_create_func_prototype(func_idx, state, runtime);
             let shape = rjs_core::Shape::new(None);
             let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
-            let proto_key = format!("$$func_prop:{func_idx}:prototype");
-            let globals_ref = unsafe { &*state.globals };
-            if let Some(proto_val) = globals_ref.get(&proto_key)
-                && proto_val.is_object()
+            if proto_val.is_object()
                 && let Some(proto_ptr) = proto_val.as_ptr()
             {
                 new_obj.set_proto(proto_ptr.cast::<JsObject>());
@@ -12812,12 +12791,10 @@ fn exec_call_new_spread(
             )));
         }
         let child_func = &state.functions[func_idx];
+        let proto_val = get_or_create_func_prototype(func_idx, state, runtime);
         let shape = rjs_core::Shape::new(None);
         let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
-        let proto_key = format!("$$func_prop:{func_idx}:prototype");
-        let globals_ref = unsafe { &*state.globals };
-        if let Some(proto_val) = globals_ref.get(&proto_key)
-            && proto_val.is_object()
+        if proto_val.is_object()
             && let Some(proto_ptr) = proto_val.as_ptr()
         {
             new_obj.set_proto(proto_ptr.cast::<JsObject>());
