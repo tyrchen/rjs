@@ -253,7 +253,10 @@ impl Interpreter {
         // Create a global `this` object so that `this.prop = val` works at
         // the top level (mirrors the browser/Node global object).
         let global_shape = rjs_core::Shape::new(None);
-        let global_obj = JsObject::new(global_shape, rjs_core::CLASS_OBJECT);
+        let mut global_obj = JsObject::new(global_shape, rjs_core::CLASS_OBJECT);
+        // Populate the global `this` object with builtin globals so that
+        // `this.NaN`, `this.parseInt`, `this.Object` etc. resolve correctly.
+        populate_global_this(&mut global_obj);
         let global_this = leak_object(runtime, global_obj);
 
         let mut state = VmState {
@@ -1220,6 +1223,53 @@ fn resolve_builtin_global(name: &str) -> Option<JsValue> {
         "encodeURI" => Some(methods::make_method_value(MethodId::EncodeURI)),
         "decodeURI" => Some(methods::make_method_value(MethodId::DecodeURI)),
         _ => None,
+    }
+}
+
+/// Populate the global `this` object with builtin globals so that
+/// `this.NaN`, `this.parseInt`, `this.Object`, etc. resolve correctly.
+fn populate_global_this(obj: &mut JsObject) {
+    const GLOBALS: &[(&str, fn() -> JsValue)] = &[
+        ("NaN", || JsValue::new_float64(f64::NAN)),
+        ("Infinity", || JsValue::new_float64(f64::INFINITY)),
+        ("undefined", || JsValue::UNDEFINED),
+        ("isNaN", || make_builtin_fn_value(BuiltinFn::IsNaN)),
+        ("isFinite", || make_builtin_fn_value(BuiltinFn::IsFinite)),
+        ("parseInt", || make_builtin_fn_value(BuiltinFn::ParseInt)),
+        ("parseFloat", || make_builtin_fn_value(BuiltinFn::ParseFloat)),
+        ("Boolean", || make_builtin_fn_value(BuiltinFn::Boolean)),
+        ("Number", || make_builtin_fn_value(BuiltinFn::Number)),
+        ("String", || make_builtin_fn_value(BuiltinFn::StringFn)),
+        ("Object", || make_builtin_fn_value(BuiltinFn::Object)),
+        ("Array", || make_builtin_fn_value(BuiltinFn::Array)),
+        ("Error", || make_builtin_fn_value(BuiltinFn::Error)),
+        ("TypeError", || make_builtin_fn_value(BuiltinFn::TypeError)),
+        ("ReferenceError", || make_builtin_fn_value(BuiltinFn::ReferenceError)),
+        ("SyntaxError", || make_builtin_fn_value(BuiltinFn::SyntaxError)),
+        ("RangeError", || make_builtin_fn_value(BuiltinFn::RangeError)),
+        ("URIError", || make_builtin_fn_value(BuiltinFn::URIError)),
+        ("EvalError", || make_builtin_fn_value(BuiltinFn::EvalError)),
+        ("AggregateError", || make_builtin_fn_value(BuiltinFn::AggregateError)),
+        ("eval", || make_builtin_fn_value(BuiltinFn::Eval)),
+        ("Math", || make_builtin_fn_value(BuiltinFn::Math)),
+        ("JSON", || make_builtin_fn_value(BuiltinFn::Json)),
+        ("Function", || make_builtin_fn_value(BuiltinFn::Function)),
+        ("Symbol", || make_builtin_fn_value(BuiltinFn::Symbol)),
+        ("BigInt", || make_builtin_fn_value(BuiltinFn::BigInt)),
+        ("Date", || make_builtin_fn_value(BuiltinFn::Date)),
+        ("Map", || make_builtin_fn_value(BuiltinFn::Map)),
+        ("Set", || make_builtin_fn_value(BuiltinFn::Set)),
+        ("Reflect", || make_builtin_fn_value(BuiltinFn::Reflect)),
+        ("WeakMap", || make_builtin_fn_value(BuiltinFn::WeakMap)),
+        ("WeakSet", || make_builtin_fn_value(BuiltinFn::WeakSet)),
+        ("WeakRef", || make_builtin_fn_value(BuiltinFn::WeakRef)),
+        ("Promise", || make_builtin_fn_value(BuiltinFn::Promise)),
+        ("RegExp", || make_builtin_fn_value(BuiltinFn::RegExp)),
+        ("ArrayBuffer", || make_builtin_fn_value(BuiltinFn::ArrayBuffer)),
+        ("DataView", || make_builtin_fn_value(BuiltinFn::DataView)),
+    ];
+    for (name, make_val) in GLOBALS {
+        obj.set_property_by_name((*name).to_owned(), make_val());
     }
 }
 
