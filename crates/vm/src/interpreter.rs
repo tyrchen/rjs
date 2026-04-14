@@ -1712,12 +1712,14 @@ fn to_object_value(runtime: &mut JsRuntime, val: JsValue) -> Result<JsValue, JsE
             "$$primitive_value".to_owned(),
             JsValue::new_bool(is_truthy(val)),
         );
+        set_builtin_proto(&mut obj, BuiltinFn::Boolean as usize, runtime);
         return Ok(leak_object(runtime, obj));
     }
     if val.is_number() {
         let shape = rjs_core::Shape::new(None);
         let mut obj = JsObject::new(shape, rjs_core::CLASS_NUMBER);
         obj.set_property_by_name("$$primitive_value".to_owned(), val);
+        set_builtin_proto(&mut obj, BuiltinFn::Number as usize, runtime);
         return Ok(leak_object(runtime, obj));
     }
     if val.is_string() {
@@ -1729,6 +1731,7 @@ fn to_object_value(runtime: &mut JsRuntime, val: JsValue) -> Result<JsValue, JsE
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let len = s.chars().count() as i32;
         obj.set_property_by_name("length".to_owned(), JsValue::new_int(len));
+        set_builtin_proto(&mut obj, BuiltinFn::StringFn as usize, runtime);
         return Ok(leak_object(runtime, obj));
     }
     if val.is_symbol() {
@@ -9961,6 +9964,27 @@ fn build_array_from_vec(runtime: &mut JsRuntime, elements: &[JsValue]) -> JsValu
     // array via `Foo.prototype = [...]`).
     set_array_proto(&mut obj, runtime);
     leak_object(runtime, obj)
+}
+
+/// Set the `__proto__` of an object to the cached builtin prototype proxy
+/// identified by `builtin_id`. If the proxy hasn't been created yet, it is
+/// lazily constructed via [`make_builtin_prototype_proxy`].
+fn set_builtin_proto(obj: &mut rjs_core::JsObject, builtin_id: usize, runtime: &mut JsRuntime) {
+    let proto_val = if let Some(cached) = runtime
+        .builtin_prototype_cache
+        .get(&builtin_id)
+    {
+        *cached
+    } else if let Some(val) =
+        make_builtin_prototype_proxy(builtin_id, runtime)
+    {
+        val
+    } else {
+        return;
+    };
+    if let Some(proto_ptr) = proto_val.as_ptr() {
+        obj.set_proto(proto_ptr.cast::<rjs_core::JsObject>());
+    }
 }
 
 /// Set the `__proto__` of an array object to the cached `Array.prototype`
