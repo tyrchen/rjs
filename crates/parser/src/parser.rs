@@ -8970,9 +8970,7 @@ impl<'src> Parser<'src> {
     fn emit_load_name(&mut self, name: &str) -> Result<(), ParseError> {
         // Class field initializers may not reference `arguments` (ES2024 §15.7).
         if self.in_class_field_init && name == "arguments" {
-            return Err(
-                self.error("'arguments' is not allowed in class field initializers"),
-            );
+            return Err(self.error("'arguments' is not allowed in class field initializers"));
         }
         if let Some(idx) = self.resolve_local(name) {
             self.emit_op(Op::GetLocal);
