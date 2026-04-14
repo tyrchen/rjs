@@ -12626,7 +12626,13 @@ fn create_error_object(runtime: &mut JsRuntime, error_type_id: usize, args: &[Js
     let marker = BUILTIN_FN_MARKER + error_type_id;
     #[allow(clippy::cast_possible_truncation)]
     let ctor = JsValue::new_ptr(JsTag::FunctionBytecode, marker as *mut u8);
-    obj.set_property_by_name("constructor".to_owned(), ctor);
+    obj.set_property_with_flags(
+        "constructor".to_owned(),
+        ctor,
+        PropertyFlags::from_raw(
+            PropertyFlags::WRITABLE.bits() | PropertyFlags::CONFIGURABLE.bits(),
+        ),
+    );
     let mut msg_str = String::new();
     if let Some(msg) = args.first()
         && !msg.is_undefined()
@@ -12962,7 +12968,13 @@ fn get_or_create_func_prototype(
         let constructor_val = JsValue::new_ptr(JsTag::FunctionBytecode, func_idx as *mut u8);
         let shape = rjs_core::Shape::new(None);
         let mut proto_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
-        proto_obj.set_property_by_name("constructor".to_owned(), constructor_val);
+        proto_obj.set_property_with_flags(
+            "constructor".to_owned(),
+            constructor_val,
+            PropertyFlags::from_raw(
+                PropertyFlags::WRITABLE.bits() | PropertyFlags::CONFIGURABLE.bits(),
+            ),
+        );
         let pv = leak_object(runtime, proto_obj);
         let globals_mut = unsafe { &mut *state.globals };
         globals_mut.insert(proto_key, pv);
@@ -16186,8 +16198,9 @@ fn exec_class_create(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result
     }
     let proto_val = leak_object(runtime, proto_obj);
 
-    // Set constructor.prototype = proto
-    ctor_obj.set_property_by_name("prototype".to_owned(), proto_val);
+    // Set constructor.prototype = proto (non-writable, non-enumerable, non-configurable
+    // for class constructors per §15.7.14 step 10).
+    ctor_obj.set_property_with_flags("prototype".to_owned(), proto_val, PropertyFlags::WRITABLE);
 
     // Set constructor.__proto__ to Function.prototype
     if let Some(func_proto) = make_builtin_prototype_proxy(BuiltinFn::Function as usize, runtime)
@@ -16199,10 +16212,17 @@ fn exec_class_create(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result
     // Set proto.constructor = constructor (will be set after leaking ctor)
     let ctor_val = leak_object(runtime, ctor_obj);
 
-    // Set proto.constructor = ctor
+    // Set proto.constructor = ctor (writable, NOT enumerable, configurable
+    // per §10.1.19 MakeClassConstructor step 4 / OrdinaryObjectCreate).
     if let Some(ptr) = proto_val.as_ptr() {
         let proto: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
-        proto.set_property_by_name("constructor".to_owned(), ctor_val);
+        proto.set_property_with_flags(
+            "constructor".to_owned(),
+            ctor_val,
+            PropertyFlags::from_raw(
+                PropertyFlags::WRITABLE.bits() | PropertyFlags::CONFIGURABLE.bits(),
+            ),
+        );
     }
 
     state.stack.push(ctor_val);
