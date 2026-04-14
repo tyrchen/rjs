@@ -1821,6 +1821,12 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
     obj.set_property_by_name(marker.to_owned(), JsValue::TRUE);
+    // Set `constructor` on the prototype so `instance.constructor === BuiltinCtor`
+    // works when walking the prototype chain (e.g. `[].constructor === Array`).
+    obj.set_property_by_name(
+        "constructor".to_owned(),
+        make_builtin_fn_value_usize(builtin_id),
+    );
     // Populate prototype with method values so that e.g.
     // `Map.prototype.get` resolves to the correct built-in method.
     populate_prototype_methods(&mut obj, builtin_id);
@@ -9991,6 +9997,13 @@ const CLOSURE_PTR_THRESHOLD: usize = 0x8000_1000;
 /// Create a `JsValue` representing a built-in function.
 fn make_builtin_fn_value(builtin: BuiltinFn) -> JsValue {
     let marker = BUILTIN_FN_MARKER + builtin as usize;
+    #[allow(clippy::cast_possible_truncation)]
+    JsValue::new_ptr(JsTag::FunctionBytecode, marker as *mut u8)
+}
+
+/// Create a `JsValue` representing a built-in function by usize id.
+fn make_builtin_fn_value_usize(builtin_id: usize) -> JsValue {
+    let marker = BUILTIN_FN_MARKER + builtin_id;
     #[allow(clippy::cast_possible_truncation)]
     JsValue::new_ptr(JsTag::FunctionBytecode, marker as *mut u8)
 }
