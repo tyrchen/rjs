@@ -2573,25 +2573,62 @@ impl<'src> Parser<'src> {
             name: self.pending_label.take(),
         });
 
-        let end_labels: Vec<u32> = Vec::new();
+        // The compilation strategy follows QuickJS: case comparisons and
+        // bodies are interleaved.  For each `case`, if there is a pending
+        // fall-through from the previous clause's body we emit a Jump that
+        // skips over the comparison code, so the fall-through lands directly
+        // in the body.  For `default`, we record the body position and skip
+        // it during the comparison phase; at the end, the "no match" target
+        // is patched to jump to the default body.
+
+        // `no_match_label`: if the previous case comparison failed, jump to
+        // this label (the next comparison or default/end).
+        let mut no_match_label: Option<u32> = None;
+        // `fall_through_label`: if the previous case body falls through,
+        // jump to this label (skip the next comparison, land in the next body).
         let mut fall_through_label: Option<u32> = None;
+        // Absolute bytecode position of the default clause body start.
+        let mut default_body_pos: Option<usize> = None;
 
         while self.current != Token::RBrace && self.current != Token::Eof {
             match &self.current {
                 Token::Case => {
                     self.advance()?;
+
+                    // If there is a fall-through from a previous body, skip
+                    // the comparison code and jump directly to the body.
+                    let skip_comparison = if fall_through_label.is_some() {
+                        let lbl = self.emit_label();
+                        self.emit_op(Op::Jump);
+                        self.emit_jump_placeholder(lbl);
+                        Some(lbl)
+                    } else {
+                        None
+                    };
+
+                    // Patch the previous case's "no match" label here so it
+                    // tries this comparison next.
+                    if let Some(nm) = no_match_label.take() {
+                        self.patch_label(nm);
+                    }
+
                     // Duplicate the discriminant for comparison
                     self.emit_op(Op::Dup);
                     self.parse_expression()?;
                     self.emit_op(Op::StrictEq);
                     self.expect(&Token::Colon)?;
 
-                    let skip_label = self.emit_label();
+                    let nm_label = self.emit_label();
                     self.emit_op(Op::JumpIfFalse);
-                    self.emit_jump_placeholder(skip_label);
+                    self.emit_jump_placeholder(nm_label);
+                    no_match_label = Some(nm_label);
 
+                    // Patch fall-through and skip-comparison to here (body start).
                     if let Some(ft) = fall_through_label.take() {
                         self.patch_label(ft);
+                    }
+                    if let Some(sc) = skip_comparison {
+                        self.patch_label(sc);
                     }
 
                     // Parse case body
@@ -2603,19 +2640,51 @@ impl<'src> Parser<'src> {
                         self.parse_statement()?;
                     }
 
+                    // Set up fall-through for the next clause.
                     let ft_label = self.emit_label();
                     fall_through_label = Some(ft_label);
-                    self.emit_op(Op::Jump);
-                    self.emit_jump_placeholder(ft_label);
-
-                    self.patch_label(skip_label);
                 }
                 Token::Default => {
                     self.advance()?;
                     self.expect(&Token::Colon)?;
 
+                    // If there is a fall-through from a previous body, skip
+                    // the comparison check area and jump to the body.
+                    let skip_comparison = if fall_through_label.is_some() {
+                        let lbl = self.emit_label();
+                        self.emit_op(Op::Jump);
+                        self.emit_jump_placeholder(lbl);
+                        Some(lbl)
+                    } else {
+                        None
+                    };
+
+                    // Patch the previous "no match" label: the comparison
+                    // failed, so skip over the default body and try later cases.
+                    // We need a jump that goes to the next case comparison (or end).
+                    if let Some(nm) = no_match_label.take() {
+                        // If there are cases after default, we need to skip
+                        // the default body and try those cases first.
+                        // Emit a jump-over-default and patch no_match to here.
+                        self.patch_label(nm);
+                    }
+
+                    // Jump over the default body during the comparison phase;
+                    // we will come back to it if no case matches.
+                    let skip_default = self.emit_label();
+                    self.emit_op(Op::Jump);
+                    self.emit_jump_placeholder(skip_default);
+                    no_match_label = Some(skip_default);
+
+                    // Record the default body start position (absolute).
+                    default_body_pos = Some(self.bytecode.len());
+
+                    // Patch fall-through and skip-comparison to the body.
                     if let Some(ft) = fall_through_label.take() {
                         self.patch_label(ft);
+                    }
+                    if let Some(sc) = skip_comparison {
+                        self.patch_label(sc);
                     }
 
                     while self.current != Token::Case
@@ -2628,18 +2697,48 @@ impl<'src> Parser<'src> {
 
                     let ft_label = self.emit_label();
                     fall_through_label = Some(ft_label);
-                    self.emit_op(Op::Jump);
-                    self.emit_jump_placeholder(ft_label);
                 }
                 _ => return Err(self.error_expected("'case' or 'default'")),
             }
         }
 
+        // Patch the fall-through label first — code falling through from
+        // the last clause body must skip over the "no match -> default" jump.
         if let Some(ft) = fall_through_label {
+            // Emit a jump to skip over the "no match -> default" trampoline
+            // that follows.  This ensures that code falling through from the
+            // last case body does not accidentally enter the default body.
+            let skip_trampoline = self.emit_label();
+            self.emit_op(Op::Jump);
+            self.emit_jump_placeholder(skip_trampoline);
             self.patch_label(ft);
-        }
-        for label in end_labels {
-            self.patch_label(label);
+
+            // Patch the final "no match" label.
+            if let Some(nm) = no_match_label {
+                if let Some(def_pos) = default_body_pos {
+                    self.patch_label(nm);
+                    self.emit_op(Op::Jump);
+                    let operand_pos = self.bytecode.len();
+                    #[allow(clippy::cast_possible_wrap)]
+                    let offset = def_pos as i32 - (operand_pos as i32 + 4);
+                    self.emit_i32(offset);
+                } else {
+                    self.patch_label(nm);
+                }
+            }
+
+            self.patch_label(skip_trampoline);
+        } else if let Some(nm) = no_match_label {
+            if let Some(def_pos) = default_body_pos {
+                self.patch_label(nm);
+                self.emit_op(Op::Jump);
+                let operand_pos = self.bytecode.len();
+                #[allow(clippy::cast_possible_wrap)]
+                let offset = def_pos as i32 - (operand_pos as i32 + 4);
+                self.emit_i32(offset);
+            } else {
+                self.patch_label(nm);
+            }
         }
 
         self.loop_stack.pop();
