@@ -7754,7 +7754,11 @@ impl<'src> Parser<'src> {
                         self.emit_op(Op::GetProp);
                         self.emit_u32(key_idx);
                     }
-                    self.emit_default_if_undefined(p.default.as_ref());
+                    if let BindingTarget::Ident(name) = &p.target {
+                        self.emit_default_if_undefined_named(p.default.as_ref(), name);
+                    } else {
+                        self.emit_default_if_undefined(p.default.as_ref());
+                    }
                     self.compile_assign_target(&p.target)?;
                 }
                 if let Some(rest_name) = rest {
@@ -8086,7 +8090,11 @@ impl<'src> Parser<'src> {
                         self.emit_op(Op::GetProp);
                         self.emit_u32(key_idx);
                     }
-                    self.emit_default_if_undefined(p.default.as_ref());
+                    if let BindingTarget::Ident(name) = &p.target {
+                        self.emit_default_if_undefined_named(p.default.as_ref(), name);
+                    } else {
+                        self.emit_default_if_undefined(p.default.as_ref());
+                    }
                     self.compile_target_assign(&p.target)?;
                 }
                 if let Some(rest_name) = rest {
@@ -8151,8 +8159,19 @@ impl<'src> Parser<'src> {
         }
     }
 
+    fn emit_default_if_undefined_named(&mut self, default: Option<&DefaultBytecode>, name: &str) {
+        let Some(default) = default else { return };
+        let func_count_before = self.functions.len();
+        self.emit_default_inner(default);
+        self.try_set_function_name(name, func_count_before);
+    }
+
     fn emit_default_if_undefined(&mut self, default: Option<&DefaultBytecode>) {
         let Some(default) = default else { return };
+        self.emit_default_inner(default);
+    }
+
+    fn emit_default_inner(&mut self, default: &DefaultBytecode) {
         // Stack: value
         // if value === undefined, pop and push default, else keep value.
         // Implement with: Dup, LoadUndefined, StrictEq, JumpIfFalse skip,
@@ -8270,8 +8289,13 @@ impl<'src> Parser<'src> {
                     self.emit_u32(value_idx);
                     self.patch_label(after_value_label);
 
-                    // Apply default if value is undefined
-                    self.emit_default_if_undefined(default.as_ref());
+                    // Apply default if value is undefined, with function
+                    // name inference when target is an identifier
+                    if let BindingTarget::Ident(name) = target {
+                        self.emit_default_if_undefined_named(default.as_ref(), name);
+                    } else {
+                        self.emit_default_if_undefined(default.as_ref());
+                    }
 
                     // Assign to target
                     if is_assignment {
