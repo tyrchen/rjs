@@ -2567,6 +2567,83 @@ fn exec_get_elem(
         } else {
             state.stack.push(JsValue::UNDEFINED);
         }
+    } else if obj_val.is_string() {
+        // String computed access: s[0], s["length"], s["charAt"], etc.
+        // Handle numeric index first for charAt-style access.
+        let idx_opt = if let Some(i) = key.as_int() {
+            if i >= 0 { Some(i as usize) } else { None }
+        } else if key.is_float64() {
+            let f = to_number(key);
+            if f >= 0.0 && f.fract() == 0.0 && !f.is_infinite() {
+                Some(f as usize)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(i) = idx_opt {
+            if let Some(ptr) = obj_val.as_ptr() {
+                let js_str: &JsString = unsafe { &*ptr.cast::<JsString>() };
+                let s = js_str.to_rust_string();
+                if let Some(ch) = s.chars().nth(i) {
+                    state.stack.push(make_string_value(&ch.to_string()));
+                } else {
+                    state.stack.push(JsValue::UNDEFINED);
+                }
+            } else {
+                state.stack.push(JsValue::UNDEFINED);
+            }
+        } else {
+            let name = js_value_to_property_key(key);
+            if let Some(val) = resolve_string_method(obj_val, &name) {
+                state.stack.push(val);
+            } else if name == "constructor" {
+                state.stack.push(make_builtin_fn_value(BuiltinFn::StringFn));
+            } else {
+                state.stack.push(JsValue::UNDEFINED);
+            }
+        }
+    } else if obj_val.tag() == JsTag::FunctionBytecode as i32 {
+        // Computed property access on function values (e.g., Object["prototype"])
+        let func_idx = obj_val.as_ptr().map_or(0, |p| p as usize);
+        let name = js_value_to_property_key(key);
+        if func_idx >= BUILTIN_FN_MARKER {
+            let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            if name == "prototype"
+                && let Some(val) = make_builtin_prototype_proxy(builtin_id, runtime)
+            {
+                state.stack.push(val);
+                return Ok(());
+            }
+            if let Some(val) = resolve_builtin_object_prop(builtin_id, &name) {
+                state.stack.push(val);
+                return Ok(());
+            }
+        }
+        let resolved = resolve_function_property(&name, func_idx, state, runtime);
+        state.stack.push(resolved);
+    } else if obj_val.is_number() {
+        let name = js_value_to_property_key(key);
+        if let Some(method_val) = resolve_number_method(&name) {
+            state.stack.push(method_val);
+        } else if name == "constructor" {
+            state.stack.push(make_builtin_fn_value(BuiltinFn::Number));
+        } else {
+            state.stack.push(JsValue::UNDEFINED);
+        }
+    } else if obj_val.is_bool() {
+        let name = js_value_to_property_key(key);
+        match name.as_str() {
+            "toString" => state
+                .stack
+                .push(methods::make_method_value(MethodId::ToString)),
+            "valueOf" => state
+                .stack
+                .push(methods::make_method_value(MethodId::ValueOf)),
+            "constructor" => state.stack.push(make_builtin_fn_value(BuiltinFn::Boolean)),
+            _ => state.stack.push(JsValue::UNDEFINED),
+        }
     } else {
         state.stack.push(JsValue::UNDEFINED);
     }

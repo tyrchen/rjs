@@ -2780,10 +2780,15 @@ impl<'src> Parser<'src> {
         // Restore outer switch lexical names tracking.
         self.switch_lexical_names = outer_switch_names;
 
+        // Patch break_label BEFORE the Pop so that `break` statements jump
+        // here and still execute the Pop (removing the discriminant from the
+        // stack).  Previously the Pop was emitted before the label patch,
+        // meaning `break` would skip it and leave the discriminant on the
+        // stack as a stale value.
+        self.patch_label(break_label);
+
         // Pop the discriminant
         self.emit_op(Op::Pop);
-
-        self.patch_label(break_label);
 
         self.expect(&Token::RBrace)?;
         Ok(())
