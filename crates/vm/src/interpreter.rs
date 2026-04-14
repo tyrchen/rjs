@@ -4368,6 +4368,8 @@ fn call_parsed_function_with_var_refs(
     let globals = unsafe { &mut *state.globals };
     let old_arguments = globals.insert("arguments".to_owned(), arguments_obj);
 
+    // Set up mapped arguments for sloppy-mode functions with simple params
+    // so that assignments to named parameters are reflected in `arguments[i]`.
     let inherited_with_pf = if func.needs_with_scope {
         if !state.with_stack.is_empty() {
             state.with_stack.clone()

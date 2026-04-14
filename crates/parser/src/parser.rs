@@ -577,6 +577,10 @@ pub struct ParsedFunction {
     /// function. Indexed by local slot index; `true` means the local needs a
     /// VarRef indirection cell at runtime.
     pub captured_locals: Vec<bool>,
+    /// Whether the function has only simple parameters (no rest, no defaults,
+    /// no destructuring). Sloppy-mode functions with simple parameters use a
+    /// mapped arguments object; all others use an unmapped one.
+    pub has_simple_params: bool,
 }
 
 /// Information about a declared local variable.
@@ -936,6 +940,7 @@ impl<'src> Parser<'src> {
             template_entries: std::mem::take(&mut self.template_entries),
             closure_vars: Vec::new(),
             captured_locals: Vec::new(),
+            has_simple_params: true,
         })
     }
 
@@ -3352,6 +3357,7 @@ impl<'src> Parser<'src> {
             template_entries: std::mem::take(&mut self.template_entries),
             closure_vars: std::mem::take(&mut self.current_closure_vars),
             captured_locals: std::mem::take(&mut self.current_captured_locals),
+            has_simple_params: true, // updated below if non-simple
         };
 
         self.pop_parent_scope(
@@ -3635,6 +3641,7 @@ impl<'src> Parser<'src> {
             self.emit_op(Op::Return);
         }
 
+        let simple_params = params.iter().all(|p| matches!(p, ParamSpec::Ident(_)));
         #[allow(clippy::cast_possible_truncation)]
         let func = ParsedFunction {
             bytecode: std::mem::take(&mut self.bytecode),
@@ -3657,6 +3664,7 @@ impl<'src> Parser<'src> {
             template_entries: std::mem::take(&mut self.template_entries),
             closure_vars: std::mem::take(&mut self.current_closure_vars),
             captured_locals: std::mem::take(&mut self.current_captured_locals),
+            has_simple_params: simple_params,
         };
 
         // Pop the parent scope we pushed when entering this function and
@@ -4623,6 +4631,7 @@ impl<'src> Parser<'src> {
             template_entries: std::mem::take(&mut self.template_entries),
             closure_vars: Vec::new(),
             captured_locals: Vec::new(),
+            has_simple_params: true,
         };
 
         // Restore outer state
@@ -4712,6 +4721,7 @@ impl<'src> Parser<'src> {
             template_entries: std::mem::take(&mut self.template_entries),
             closure_vars: std::mem::take(&mut self.current_closure_vars),
             captured_locals: std::mem::take(&mut self.current_captured_locals),
+            has_simple_params: true, // updated below if non-simple
         };
 
         self.pop_parent_scope(
@@ -4868,6 +4878,7 @@ impl<'src> Parser<'src> {
             template_entries: std::mem::take(&mut self.template_entries),
             closure_vars: Vec::new(),
             captured_locals: Vec::new(),
+            has_simple_params: true,
         };
 
         self.bytecode = outer_bytecode;
@@ -5013,6 +5024,7 @@ impl<'src> Parser<'src> {
             template_entries: std::mem::take(&mut self.template_entries),
             closure_vars: Vec::new(),
             captured_locals: Vec::new(),
+            has_simple_params: true,
         };
 
         self.bytecode = outer_bytecode;
@@ -6985,6 +6997,7 @@ impl<'src> Parser<'src> {
             template_entries: std::mem::take(&mut self.template_entries),
             closure_vars: std::mem::take(&mut self.current_closure_vars),
             captured_locals: std::mem::take(&mut self.current_captured_locals),
+            has_simple_params: true, // updated below if non-simple
         };
 
         self.pop_parent_scope(
