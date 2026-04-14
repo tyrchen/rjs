@@ -4727,6 +4727,15 @@ impl<'src> Parser<'src> {
         atom
     }
 
+    /// Validate that a private name `#name` is used inside a class body
+    /// that declares it. Returns an error if not.
+    fn validate_private_name_usage(&self, name: &str) -> Result<(), ParseError> {
+        if self.private_name_scopes.is_empty() {
+            return Err(self.error(&format!("private name #{name} is not defined")));
+        }
+        Ok(())
+    }
+
     /// Synthesize a default constructor for a class.
     fn synthesize_default_ctor(
         &mut self,
@@ -6520,6 +6529,7 @@ impl<'src> Parser<'src> {
                     // Private field access: `obj.#field`
                     if let Token::PrivateName(ref pn) = self.current {
                         let pn = pn.clone();
+                        self.validate_private_name_usage(&pn)?;
                         let atom = self.intern_private_name(&pn);
                         self.advance()?;
                         self.emit_op(Op::PrivateGet);
@@ -6931,6 +6941,7 @@ impl<'src> Parser<'src> {
                 // `#name in obj` brand check — push the private atom for the
                 // `In` binary op to detect and handle as `PrivateIn`.
                 let pn = pn.clone();
+                self.validate_private_name_usage(&pn)?;
                 let atom = self.intern_private_name(&pn);
                 self.advance()?;
                 let idx = self.add_constant(JsValue::new_int(atom as i32));
