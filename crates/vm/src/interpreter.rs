@@ -2833,6 +2833,9 @@ fn exec_add(
     let a = to_primitive_call(a, state, ctx, runtime)?;
     let b = to_primitive_call(b, state, ctx, runtime)?;
 
+    // Symbols cannot be converted to string or number — TypeError.
+    check_symbol_numeric(a, b)?;
+
     // If either operand is a string, do string concatenation
     if a.is_string() || b.is_string() {
         let sa = to_string(a);
@@ -3151,6 +3154,7 @@ fn exec_sub(
 
     let a = to_primitive_call(a, state, ctx, runtime)?;
     let b = to_primitive_call(b, state, ctx, runtime)?;
+    check_symbol_numeric(a, b)?;
     if let Some(r) = bigint_binary_op(a, b, BigIntOp::Sub)? {
         state.stack.push(r);
         return Ok(());
@@ -3176,6 +3180,7 @@ fn exec_mul(
 
     let a = to_primitive_call(a, state, ctx, runtime)?;
     let b = to_primitive_call(b, state, ctx, runtime)?;
+    check_symbol_numeric(a, b)?;
     if let Some(r) = bigint_binary_op(a, b, BigIntOp::Mul)? {
         state.stack.push(r);
         return Ok(());
@@ -3194,6 +3199,7 @@ fn exec_div(
 
     let a = to_primitive_call(a, state, ctx, runtime)?;
     let b = to_primitive_call(b, state, ctx, runtime)?;
+    check_symbol_numeric(a, b)?;
     if let Some(r) = bigint_binary_op(a, b, BigIntOp::Div)? {
         state.stack.push(r);
         return Ok(());
@@ -3212,6 +3218,7 @@ fn exec_mod(
 
     let a = to_primitive_call(a, state, ctx, runtime)?;
     let b = to_primitive_call(b, state, ctx, runtime)?;
+    check_symbol_numeric(a, b)?;
     if let Some(r) = bigint_binary_op(a, b, BigIntOp::Mod)? {
         state.stack.push(r);
         return Ok(());
@@ -3230,6 +3237,7 @@ fn exec_pow(
 
     let a = to_primitive_call(a, state, ctx, runtime)?;
     let b = to_primitive_call(b, state, ctx, runtime)?;
+    check_symbol_numeric(a, b)?;
     if let Some(r) = bigint_binary_op(a, b, BigIntOp::Pow)? {
         state.stack.push(r);
         return Ok(());
@@ -3237,6 +3245,19 @@ fn exec_pow(
     state
         .stack
         .push(number_value(to_number(a).powf(to_number(b))));
+    Ok(())
+}
+
+/// Check if either value is a Symbol and throw TypeError if so.
+///
+/// Per ES spec, Symbol values cannot be implicitly converted to number
+/// or string in arithmetic / concatenation operators.
+fn check_symbol_numeric(a: JsValue, b: JsValue) -> Result<(), JsError> {
+    if a.tag() == JsTag::Symbol as i32 || b.tag() == JsTag::Symbol as i32 {
+        return Err(JsError::Type(
+            "cannot convert a Symbol value to a number".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -3262,6 +3283,7 @@ fn exec_bitwise(
 
     let a = to_primitive_call(a, state, ctx, runtime)?;
     let b = to_primitive_call(b, state, ctx, runtime)?;
+    check_symbol_numeric(a, b)?;
 
     // BigInt bitwise / shift operations.
     let bigint_op = match op {
@@ -3876,6 +3898,11 @@ fn exec_neg(
         }
     } else {
         let a = to_primitive_call(a, state, ctx, runtime)?;
+        if a.tag() == JsTag::Symbol as i32 {
+            return Err(JsError::Type(
+                "cannot convert a Symbol value to a number".into(),
+            ));
+        }
         if let Some(v) = get_bigint_value(a) {
             state.stack.push(make_bigint_value(v.wrapping_neg()));
             return Ok(());
@@ -3895,6 +3922,11 @@ fn exec_pos(
         state.stack.push(a);
     } else {
         let a = to_primitive_call(a, state, ctx, runtime)?;
+        if a.tag() == JsTag::Symbol as i32 {
+            return Err(JsError::Type(
+                "cannot convert a Symbol value to a number".into(),
+            ));
+        }
         state.stack.push(number_value(to_number(a)));
     }
     Ok(())
@@ -3917,6 +3949,11 @@ fn exec_bit_not(
 ) -> Result<(), JsError> {
     let a = stack_pop(&mut state.stack)?;
     let a = to_primitive_call(a, state, ctx, runtime)?;
+    if a.tag() == JsTag::Symbol as i32 {
+        return Err(JsError::Type(
+            "cannot convert a Symbol value to a number".into(),
+        ));
+    }
     let i = to_int32(a);
     state.stack.push(JsValue::new_int(!i));
     Ok(())
