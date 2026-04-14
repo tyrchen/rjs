@@ -1777,7 +1777,13 @@ fn to_object_value(runtime: &mut JsRuntime, val: JsValue) -> Result<JsValue, JsE
         let shape = rjs_core::Shape::new(None);
         let mut obj = JsObject::new(shape, rjs_core::CLASS_STRING);
         obj.set_property_by_name("$$primitive_value".to_owned(), make_string_value(&s));
-        // String objects expose `length` as a non-configurable, non-writable property
+        // String wrapper objects expose indexed character properties and
+        // `length`, matching the behaviour of `new String(...)`.
+        for (i, ch) in s.chars().enumerate() {
+            let mut buf = [0u8; 4];
+            let ch_str = ch.encode_utf8(&mut buf);
+            obj.set_property_by_name(i.to_string(), make_string_value(ch_str));
+        }
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let len = s.chars().count() as i32;
         obj.set_property_by_name("length".to_owned(), JsValue::new_int(len));
