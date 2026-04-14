@@ -6653,6 +6653,7 @@ impl<'src> Parser<'src> {
     fn parse_call_expr(&mut self) -> Result<(), ParseError> {
         self.parse_primary_expr()?;
 
+        let mut in_optional_chain = false;
         loop {
             match &self.current {
                 Token::LParen => {
@@ -6758,6 +6759,7 @@ impl<'src> Parser<'src> {
                     // Emit: Dup, JumpIfNullish -> end_label, <access>, Jump -> done_label
                     // end_label: Pop (remove the non-null value), LoadUndefined
                     // done_label:
+                    in_optional_chain = true;
                     let nullish_label = self.emit_label();
                     self.emit_op(Op::Dup);
                     self.emit_op(Op::JumpIfNullish);
@@ -6801,6 +6803,14 @@ impl<'src> Parser<'src> {
                     self.patch_label(done_label);
                 }
                 // Tagged template: expr`...` or expr`...${...}...`
+                // Reject tagged templates in optional chains (ES spec early error).
+                Token::TemplateNoSub { .. } | Token::TemplateHead { .. }
+                    if in_optional_chain =>
+                {
+                    return Err(
+                        self.error("tagged template cannot be used in an optional chain")
+                    );
+                }
                 Token::TemplateNoSub { .. } | Token::TemplateHead { .. } => {
                     self.parse_tagged_template()?;
                 }
