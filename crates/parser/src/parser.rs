@@ -860,6 +860,9 @@ pub struct Parser<'src> {
     /// `#name` to a unique constant-pool atom used as the internal property
     /// key for that private field/method.
     private_name_scopes: Vec<Vec<(String, u32)>>,
+    /// Stack of referenced-but-not-yet-validated private names per class scope.
+    /// Populated during parsing; validated after the full class body is parsed.
+    private_name_refs: Vec<Vec<(String, u32, u32)>>,
     /// Template-strings table populated during parsing, transferred to
     /// `ParsedFunction::template_entries`.
     template_entries: Vec<TemplateEntry>,
@@ -934,6 +937,7 @@ impl<'src> Parser<'src> {
             in_class_field_init: false,
             current_class_is_derived: false,
             private_name_scopes: Vec::new(),
+            private_name_refs: Vec::new(),
             template_entries: Vec::new(),
             switch_lexical_names: None,
             block_lexical_scopes: Vec::new(),
@@ -3953,8 +3957,9 @@ impl<'src> Parser<'src> {
         self.strict_mode = true;
         self.lexer.strict_mode = true;
 
-        // Push a new private name scope for this class body
+        // Push a new private name scope and reference list for this class body
         self.private_name_scopes.push(Vec::new());
+        self.private_name_refs.push(Vec::new());
 
         // Track whether the enclosing class has a heritage clause so the
         // constructor body can be compiled with `in_derived_ctor = true`.
@@ -3965,6 +3970,21 @@ impl<'src> Parser<'src> {
         let elements = elements_result?;
 
         self.expect(&Token::RBrace)?;
+
+        // Validate deferred private name references against declared names.
+        let refs = self.private_name_refs.pop().unwrap_or_default();
+        if let Some(scope) = self.private_name_scopes.last() {
+            for (ref_name, line, col) in &refs {
+                if !scope.iter().any(|(n, _)| n == ref_name) {
+                    return Err(ParseError::Syntax {
+                        file: self.file.clone(),
+                        line: *line,
+                        col: *col,
+                        message: format!("private name #{ref_name} is not defined"),
+                    });
+                }
+            }
+        }
 
         // Restore outer strict mode after parsing class body.
         self.strict_mode = outer_strict;
@@ -4457,6 +4477,7 @@ impl<'src> Parser<'src> {
         let (name, name_atom) = if let Token::PrivateName(ref pn) = self.current {
             is_private = true;
             let pn = pn.clone();
+            self.declare_private_name(&pn);
             let atom = self.intern_private_name(&pn);
             self.advance()?;
             (pn, atom)
@@ -4777,22 +4798,45 @@ impl<'src> Parser<'src> {
         // constant pool is different from the class definition scope, so we
         // must add the string anew even if it was interned before.
         let key = format!("$$private_{name}");
+        self.add_string_constant(&key)
+    }
+
+    /// Declare a private name in the innermost class scope so that
+    /// references to it within the same class are considered valid.
+    /// Called only for class element definitions (fields, methods,
+    /// getters, setters), NOT for mere references like `obj.#x`.
+    fn declare_private_name(&mut self, name: &str) {
+        let key = format!("$$private_{name}");
         let atom = self.add_string_constant(&key);
-        // Record in the private name scope (if not already present) so that
-        // PrivateIn and other checks can verify the name is declared.
         if let Some(scope) = self.private_name_scopes.last_mut()
             && !scope.iter().any(|(n, _)| n == name)
         {
             scope.push((name.to_owned(), atom));
         }
-        atom
     }
 
-    /// Validate that a private name `#name` is used inside a class body
-    /// that declares it. Returns an error if not.
-    fn validate_private_name_usage(&self, name: &str) -> Result<(), ParseError> {
+    /// Record a private name reference for deferred validation.
+    ///
+    /// References are validated after the entire class body is parsed to
+    /// allow forward references within a class. If there is no enclosing
+    /// class scope at all, the error is raised immediately.
+    fn validate_private_name_usage(&mut self, name: &str) -> Result<(), ParseError> {
         if self.private_name_scopes.is_empty() {
             return Err(self.error(&format!("private name #{name} is not defined")));
+        }
+        // Already declared in an enclosing (outer) class scope?
+        // Only check scopes above the current one — the current scope may
+        // still be collecting declarations.
+        let depth = self.private_name_scopes.len();
+        for scope in self.private_name_scopes[..depth.saturating_sub(1)].iter().rev() {
+            if scope.iter().any(|(n, _)| n == name) {
+                return Ok(());
+            }
+        }
+        // Record reference for deferred validation against the current
+        // (innermost) class scope.
+        if let Some(refs) = self.private_name_refs.last_mut() {
+            refs.push((name.to_owned(), self.lexer.line(), self.lexer.col()));
         }
         Ok(())
     }
