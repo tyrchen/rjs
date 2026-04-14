@@ -613,6 +613,14 @@ fn dispatch_op(
         Some(Op::LeaveWith) => {
             state.with_stack.pop();
         }
+        Some(Op::CheckObjectCoercible) => {
+            let val = stack_pop(&mut state.stack)?;
+            if val.is_null_or_undefined() {
+                return Err(JsError::Type(
+                    "cannot destructure null or undefined".into(),
+                ));
+            }
+        }
         Some(Op::GetIterator) => exec_get_iterator(state, ctx, runtime)?,
         Some(Op::IteratorNext) => exec_iterator_next(state, ctx, runtime)?,
         Some(Op::InitialYield) => {
@@ -789,6 +797,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         108 => Some(Op::Yield),
         109 => Some(Op::GeneratorReturn),
         110 => Some(Op::PushFinally),
+        111 => Some(Op::CheckObjectCoercible),
         120 => Some(Op::ClassCreate),
         121 => Some(Op::ClassSetup),
         122 => Some(Op::DefineClassMethod),

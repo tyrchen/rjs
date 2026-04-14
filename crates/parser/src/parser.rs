@@ -476,6 +476,9 @@ pub enum Op {
     /// string-keyed properties, deduplicating by name.
     ForInKeys = 152,
 
+    /// Throw TypeError if top-of-stack is `null` or `undefined`.
+    CheckObjectCoercible = 111,
+
     /// Get a variable through the with-scope chain (falls through to
     /// globals). 5 bytes: `[op] [u32 atom]`.
     WithGetVar = 160,
@@ -7952,6 +7955,10 @@ impl<'src> Parser<'src> {
                 self.compile_array_destructure_iter(elements, rest.as_deref(), source_slot, true)?;
             }
             BindingPattern::Object { properties, rest } => {
+                // RequireObjectCoercible: throw TypeError for null/undefined.
+                self.emit_op(Op::GetLocal);
+                self.emit_u16(source_slot);
+                self.emit_op(Op::CheckObjectCoercible);
                 for p in properties {
                     self.emit_op(Op::GetLocal);
                     self.emit_u16(source_slot);
@@ -8287,6 +8294,11 @@ impl<'src> Parser<'src> {
                 self.compile_array_destructure_iter(elements, rest.as_deref(), source_slot, false)?;
             }
             BindingPattern::Object { properties, rest } => {
+                // RequireObjectCoercible: throw TypeError if the source value
+                // is null or undefined (ES spec 7.2.1).
+                self.emit_op(Op::GetLocal);
+                self.emit_u16(source_slot);
+                self.emit_op(Op::CheckObjectCoercible);
                 for p in properties {
                     self.emit_op(Op::GetLocal);
                     self.emit_u16(source_slot);

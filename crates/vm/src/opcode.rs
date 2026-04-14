@@ -281,7 +281,9 @@ pub enum OpCode {
     /// Start a for-in iteration. 1 byte.
     ForInStart,
     /// Start a for-of iteration. 1 byte.
-    ForOfStart,
+    /// Throw TypeError if top-of-stack is `null` or `undefined`
+    /// (RequireObjectCoercible). Pops the value. 1 byte.
+    CheckObjectCoercible,
     /// Start a for-await-of iteration. 1 byte.
     ForAwaitOfStart,
     /// Get next for-in value. 1 byte.
@@ -807,7 +809,7 @@ static OPCODE_TABLE: [OpcodeInfo; OPCODE_COUNT] = [
     oi(OpCode::MakeVarRef, "make_var_ref", 5, 0, 2),
     // Iterators
     oi(OpCode::ForInStart, "for_in_start", 1, 1, 1),
-    oi(OpCode::ForOfStart, "for_of_start", 1, 1, 1),
+    oi(OpCode::CheckObjectCoercible, "check_object_coercible", 1, 1, 0),
     oi(OpCode::ForAwaitOfStart, "for_await_of_start", 1, 1, 1),
     oi(OpCode::ForInNext, "for_in_next", 1, 1, 2),
     oi(OpCode::ForOfNext, "for_of_next", 1, 1, 2),
