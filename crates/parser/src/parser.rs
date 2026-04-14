@@ -6986,10 +6986,10 @@ impl<'src> Parser<'src> {
             if self.current == Token::Star {
                 // async generator method: `async *name() { ... }`
                 self.advance()?;
-                return self.parse_async_method_shorthand();
+                return self.parse_async_method_shorthand(true);
             }
             if self.is_property_name_start() {
-                return self.parse_async_method_shorthand();
+                return self.parse_async_method_shorthand(false);
             }
         }
 
@@ -7113,15 +7113,14 @@ impl<'src> Parser<'src> {
 
     /// Parse an async method shorthand `async name() { ... }` in an object literal.
     /// The `async` keyword has already been consumed.
-    fn parse_async_method_shorthand(&mut self) -> Result<(), ParseError> {
+    fn parse_async_method_shorthand(&mut self, is_generator: bool) -> Result<(), ParseError> {
         let name = self.parse_property_name_string()?;
         let idx = self.add_string_constant(&name);
         self.emit_op(Op::LoadConst);
         self.emit_u32(idx);
 
-        // Parse as a regular function body (async semantics are not fully
-        // implemented yet, but the function structure is correct).
-        let func = self.parse_method_body(&name, false, true)?;
+        // Parse the method body with proper generator/async flags.
+        let func = self.parse_method_body(&name, is_generator, true)?;
         let func_idx = self.functions.len();
         self.functions.push(func);
         self.emit_op(Op::MakeClosure);
