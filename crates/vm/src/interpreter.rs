@@ -555,7 +555,7 @@ fn dispatch_op(
         Some(Op::NewObject) => exec_new_object(state, runtime)?,
         Some(Op::NewArray) => exec_new_array(state, runtime)?,
         Some(Op::ArrayAppend) => exec_array_append(state)?,
-        Some(Op::ArrayAppendSpread) => exec_array_append_spread(state)?,
+        Some(Op::ArrayAppendSpread) => exec_array_append_spread(state, ctx, runtime)?,
         Some(Op::DefineProperty) => exec_define_property(state)?,
         Some(Op::PushCatch) => exec_push_catch(state, HandlerKind::Catch)?,
         Some(Op::PushFinally) => exec_push_catch(state, HandlerKind::Finally)?,
@@ -12772,9 +12772,55 @@ fn exec_array_append(state: &mut VmState<'_>) -> Result<(), JsError> {
 
 /// Spread iterable contents onto the array on the stack.
 /// Stack: ... arr iter -> ... arr
-fn exec_array_append_spread(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_array_append_spread(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let iter_val = stack_pop(&mut state.stack)?;
     let arr_val = stack_peek(&state.stack)?;
+
+    // Try the iterator protocol first for objects with Symbol.iterator
+    if iter_val.is_object() {
+        if let Some(ptr) = iter_val.as_ptr() {
+            let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+            // Check for user-defined Symbol.iterator
+            let sym_key = format!("@@symbol_{SYM_ITERATOR}");
+            let has_symbol_iter = obj.get_property_by_name(&sym_key).is_some()
+                || resolve_object_method(obj, &sym_key).is_some();
+            if has_symbol_iter && obj.class_id() != rjs_core::CLASS_ARRAY {
+                // Use the iterator protocol
+                let iter = get_iterator(iter_val, state, ctx, runtime)?;
+                if let Some(arr_ptr) = arr_val.as_ptr()
+                    && arr_val.is_object()
+                {
+                    let arr: &mut JsObject = unsafe { &mut *arr_ptr.cast::<JsObject>() };
+                    let mut len = get_array_length(arr);
+                    for _ in 0..100_000 {
+                        let result = iterator_next(iter, state, ctx, runtime)?;
+                        if let Some(result_obj) = obj_ref(result) {
+                            if let Some(done) = result_obj.get_property_by_name("done") {
+                                if done == JsValue::TRUE {
+                                    break;
+                                }
+                            }
+                            let val = result_obj
+                                .get_property_by_name("value")
+                                .unwrap_or(JsValue::UNDEFINED);
+                            arr.set_property_by_name(len.to_string(), val);
+                            len += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    arr.set_property_by_name("length".to_owned(), JsValue::new_int(len));
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    // Fallback: collect elements from array-like objects or strings
     let elements = if iter_val.is_object()
         && let Some(ptr) = iter_val.as_ptr()
     {
