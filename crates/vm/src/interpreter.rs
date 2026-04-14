@@ -2295,6 +2295,8 @@ fn resolve_function_property(
         "name" => resolve_function_name(func_idx, state),
         "length" => resolve_function_length(func_idx, state),
         "prototype" => get_or_create_func_prototype(func_idx, state, runtime),
+        // Object.prototype methods inherited by all functions
+        "hasOwnProperty" => make_method_value(MethodId::HasOwnProperty),
         _ => JsValue::UNDEFINED,
     }
 }
@@ -6928,6 +6930,11 @@ fn dispatch_has_own_property(receiver: JsValue, args: &[JsValue]) -> Result<JsVa
         if let Ok(idx) = name.parse::<usize>() {
             return Ok(JsValue::new_bool(idx < s.chars().count()));
         }
+    }
+    // Function values: check built-in function own properties
+    if receiver.tag() == JsTag::FunctionBytecode as i32 {
+        let has = matches!(name.as_str(), "length" | "name" | "prototype");
+        return Ok(JsValue::new_bool(has));
     }
     Ok(JsValue::FALSE)
 }
