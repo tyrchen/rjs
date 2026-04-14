@@ -1095,6 +1095,10 @@ fn exec_set_local(state: &mut VmState<'_>) -> Result<(), JsError> {
         )));
     }
     state.locals[idx] = val;
+    // Clear the property receiver: storing a value into a local breaks the
+    // receiver chain. A subsequent `GetLocal` + `Call` should not reuse a
+    // stale receiver from a prior `GetProp`/`GetElem`.
+    state.last_prop_receiver = JsValue::UNDEFINED;
     Ok(())
 }
 

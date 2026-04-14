@@ -6346,8 +6346,40 @@ impl<'src> Parser<'src> {
                 }
                 Token::LBracket => {
                     self.advance()?;
+                    // Computed property access: `obj[expr]`
+                    // If immediately followed by `(`, emit a method-call
+                    // sequence so the receiver is preserved on the stack
+                    // (same approach as the dot-access `obj.method()` case).
+                    let bc_before_elem = self.bytecode.len();
                     self.parse_expression()?;
                     self.expect(&Token::RBracket)?;
+                    if self.check(&Token::LParen) {
+                        // Rewrite: insert Dup before the key expression so
+                        // the stack is [recv, recv, key], then GetElem pops
+                        // [recv, key] -> [recv, value].
+                        self.bytecode.insert(bc_before_elem, Op::Dup as u8);
+                        // Adjust label offsets that reference positions at or
+                        // after the insertion point.
+                        for entry in &mut self.label_offsets {
+                            if entry.1 >= bc_before_elem {
+                                entry.1 += 1;
+                            }
+                        }
+                        self.emit_op(Op::GetElem);
+                        self.advance()?; // consume `(`
+                        let argc = self.parse_arguments_maybe_spread()?;
+                        self.expect(&Token::RParen)?;
+                        match argc {
+                            Some(n) => {
+                                self.emit_op(Op::CallMethod);
+                                self.emit_u16(n);
+                            }
+                            None => {
+                                self.emit_op(Op::CallMethodSpread);
+                            }
+                        }
+                        continue;
+                    }
                     self.emit_op(Op::GetElem);
                 }
                 Token::QuestionDot => {
