@@ -13447,6 +13447,12 @@ fn exec_delete_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
         let result = obj.delete_property_by_name(&name);
+        // In strict mode, deleting a non-configurable property throws TypeError
+        if !result && state.is_strict {
+            return Err(JsError::Type(format!(
+                "Cannot delete property '{name}' of object"
+            )));
+        }
         state.stack.push(JsValue::new_bool(result));
     } else {
         state.stack.push(JsValue::TRUE);
