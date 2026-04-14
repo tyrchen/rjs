@@ -7525,7 +7525,12 @@ impl<'src> Parser<'src> {
         // prefixes only when followed by a property name (not `:` or `,` or `}`).
         // `key_is_ident` tracks whether the key token was an identifier-like
         // token so we can reject non-identifier shorthand properties like `{0}`.
+        // `key_is_keyword_token` tracks whether the token was an actual keyword
+        // token (Token::Get, Token::Set, Token::Async) vs an identifier that
+        // happens to spell a keyword — escaped keywords must not be treated as
+        // contextual keywords per spec §12.1.
         let mut key_is_ident = false;
+        let mut key_is_keyword_token = false;
         let key = match &self.current {
             Token::Ident(s) | Token::EscapedReserved(s) => {
                 key_is_ident = true;
@@ -7545,6 +7550,7 @@ impl<'src> Parser<'src> {
             }
             Token::Get | Token::Set => {
                 key_is_ident = true;
+                key_is_keyword_token = true;
                 let s = if self.current == Token::Get {
                     "get"
                 } else {
@@ -7556,6 +7562,7 @@ impl<'src> Parser<'src> {
             }
             tok if tok.is_keyword() => {
                 key_is_ident = true;
+                key_is_keyword_token = true;
                 let s = format!("{tok:?}").to_lowercase();
                 self.advance()?;
                 s
@@ -7564,20 +7571,32 @@ impl<'src> Parser<'src> {
         };
 
         // Check for getter/setter: `get propName() { ... }` or `set propName(val) { ... }`
+        // The `get`/`set`/`async` keyword must NOT contain escape sequences (spec §12.1).
         if (key == "get" || key == "set") && self.is_property_name_start() {
+            if !key_is_keyword_token {
+                return Err(self.error(
+                    "keyword 'get'/'set' must not contain escape sequences when used as accessor",
+                ));
+            }
             return self.parse_getter_setter_method(&key);
         }
 
         // Check for async method: `async name() { ... }` or `async *name() { ... }`
-        if key == "async" && !self.had_newline {
+        if key == "async"
+            && !self.had_newline
+            && (self.current == Token::Star || self.is_property_name_start())
+        {
+            if !key_is_keyword_token {
+                return Err(self.error(
+                    "keyword 'async' must not contain escape sequences in method definition",
+                ));
+            }
             if self.current == Token::Star {
                 // async generator method: `async *name() { ... }`
                 self.advance()?;
                 return self.parse_async_method_shorthand(true);
             }
-            if self.is_property_name_start() {
-                return self.parse_async_method_shorthand(false);
-            }
+            return self.parse_async_method_shorthand(false);
         }
 
         // Check for generator method: `*name() { ... }`
