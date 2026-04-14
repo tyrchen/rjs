@@ -258,6 +258,9 @@ impl Interpreter {
         // `this.NaN`, `this.parseInt`, `this.Object` etc. resolve correctly.
         populate_global_this(&mut global_obj);
         let global_this = leak_object(runtime, global_obj);
+        // Store the global `this` so nested sloppy-mode calls can retrieve it
+        // when `this` is null/undefined (ES spec 10.4.3 step 2).
+        globals.insert("$$global_this".to_owned(), global_this);
 
         let mut state = VmState {
             pc: 0,
@@ -1844,6 +1847,37 @@ fn to_object_value(runtime: &mut JsRuntime, val: JsValue) -> Result<JsValue, JsE
     Ok(val)
 }
 
+/// Coerce the `this` value for a function call according to the ES spec.
+///
+/// In strict mode, `this` is passed through unchanged. In sloppy mode:
+/// - `null` or `undefined` is replaced with the global `this` object
+/// - primitive values (number, string, boolean, symbol) are boxed into
+///   their corresponding wrapper objects
+/// - objects are passed through unchanged
+fn coerce_this_for_call(
+    this_val: JsValue,
+    is_strict: bool,
+    globals: *mut HashMap<String, JsValue>,
+    runtime: &mut JsRuntime,
+) -> JsValue {
+    if is_strict {
+        return this_val;
+    }
+    if this_val.is_null_or_undefined() {
+        // Replace with the global object.
+        let g = unsafe { &*globals };
+        return g
+            .get("$$global_this")
+            .copied()
+            .unwrap_or(JsValue::UNDEFINED);
+    }
+    if this_val.is_object() {
+        return this_val;
+    }
+    // Primitive: box it into a wrapper object.
+    to_object_value(runtime, this_val).unwrap_or(this_val)
+}
+
 /// Safely coerce a receiver `JsValue` into a `&JsObject`, rejecting any
 /// non-object tag with a TypeError. This avoids segfaults when a builtin
 /// (e.g. `Math`, which is tagged `FunctionBytecode`) is passed as `this`
@@ -2805,6 +2839,7 @@ fn call_user_function_with_this(
         )));
     }
     let child_func = &state.functions[func_idx];
+    let this_val = coerce_this_for_call(this_val, child_func.is_strict, state.globals, runtime);
     let mut child_locals = vec![JsValue::UNDEFINED; child_func.var_count as usize];
     for (i, arg) in args.iter().enumerate() {
         if i < child_locals.len() {
@@ -4374,6 +4409,7 @@ fn call_parsed_function_with_var_refs(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    let this_val = coerce_this_for_call(this_val, func.is_strict, state.globals, runtime);
     let mut child_locals = vec![JsValue::UNDEFINED; func.var_count as usize];
     for (i, arg) in args.iter().enumerate() {
         if i < child_locals.len() {
@@ -16147,6 +16183,7 @@ fn call_parsed_function_with_this(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    let this_val = coerce_this_for_call(this_val, func.is_strict, state.globals, runtime);
     let mut child_locals = vec![JsValue::UNDEFINED; func.var_count as usize];
     for (i, arg) in args.iter().enumerate() {
         if i < child_locals.len() {
