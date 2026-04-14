@@ -2841,8 +2841,8 @@ impl<'src> Parser<'src> {
         // stack as a stale value.
         self.patch_label(break_label);
 
-        // Pop the discriminant
-        self.emit_op(Op::Pop);
+        // Pop the discriminant (SilentPop to not affect completion value)
+        self.emit_op(Op::SilentPop);
 
         self.expect(&Token::RBrace)?;
         Ok(())
