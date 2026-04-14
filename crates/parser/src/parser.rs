@@ -5618,13 +5618,19 @@ impl<'src> Parser<'src> {
 
             let lhs = self.extract_lhs_target(bc_start);
 
-            // In strict mode, assignment to eval/arguments is a SyntaxError.
+            // In strict mode, assignment to eval/arguments or strict-mode
+            // reserved words is a SyntaxError.
             if self.strict_mode
                 && let LhsTarget::Global(const_idx) | LhsTarget::WithVar(const_idx) = &lhs
             {
                 let name = self.get_constant_string(*const_idx);
                 if name == "eval" || name == "arguments" {
                     return Err(self.error(&format!("assignment to '{name}' in strict mode")));
+                }
+                if is_strict_mode_reserved_word(&name) {
+                    return Err(self.error(&format!(
+                        "assignment to reserved word '{name}' in strict mode"
+                    )));
                 }
             }
 
