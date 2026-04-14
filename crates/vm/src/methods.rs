@@ -6,8 +6,8 @@
 //! built-in method, then `Call` dispatches to the Rust implementation.
 
 use rjs_core::{
-    CLASS_ARRAY, CLASS_BOOLEAN, CLASS_DATE, CLASS_ERROR, CLASS_NUMBER, CLASS_STRING, JsObject,
-    JsString, JsTag, JsValue,
+    CLASS_ARRAY, CLASS_BOOLEAN, CLASS_DATE, CLASS_ERROR, CLASS_NUMBER, CLASS_REGEXP, CLASS_STRING,
+    JsObject, JsString, JsTag, JsValue,
 };
 
 /// Marker base for bound method values. Methods are encoded as
@@ -1340,6 +1340,35 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
             "apply" => return Some(make_method_value(MethodId::FunctionApply)),
             "bind" => return Some(make_method_value(MethodId::FunctionBind)),
             _ => {}
+        }
+    }
+
+    // Walk the prototype chain to resolve methods inherited from built-in
+    // prototypes. For example, an object whose `__proto__` is an array should
+    // inherit Array.prototype methods such as `reduce` and `map`.
+    {
+        let mut proto = obj.get_proto();
+        while let Some(p) = proto {
+            let ancestor: &JsObject = unsafe { &*p };
+            if ancestor.class_id() == CLASS_ARRAY {
+                if let Some(v) = resolve_array_prototype_method(name) {
+                    return Some(v);
+                }
+            }
+            if ancestor.has_own_property_by_name("$$array_proto_proxy") {
+                if let Some(v) = resolve_array_prototype_method(name) {
+                    return Some(v);
+                }
+            }
+            if ancestor.class_id() == CLASS_REGEXP {
+                match name {
+                    "test" => return Some(make_method_value(MethodId::RegExpTest)),
+                    "exec" => return Some(make_method_value(MethodId::RegExpExec)),
+                    "toString" => return Some(make_method_value(MethodId::RegExpToString)),
+                    _ => {}
+                }
+            }
+            proto = ancestor.get_proto();
         }
     }
 

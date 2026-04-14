@@ -9949,7 +9949,33 @@ fn build_array_from_vec(runtime: &mut JsRuntime, elements: &[JsValue]) -> JsValu
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(elements.len() as i32));
+    // Set __proto__ to the cached Array.prototype proxy so that
+    // `get_property_by_name` walking the prototype chain can find
+    // Array.prototype methods (e.g. when a non-array inherits from this
+    // array via `Foo.prototype = [...]`).
+    set_array_proto(&mut obj, runtime);
     leak_object(runtime, obj)
+}
+
+/// Set the `__proto__` of an array object to the cached `Array.prototype`
+/// proxy. If the proxy hasn't been created yet (first array allocation),
+/// it is lazily constructed via [`make_builtin_prototype_proxy`].
+fn set_array_proto(obj: &mut rjs_core::JsObject, runtime: &mut JsRuntime) {
+    let proto_val = if let Some(cached) = runtime
+        .builtin_prototype_cache
+        .get(&(BuiltinFn::Array as usize))
+    {
+        *cached
+    } else if let Some(val) =
+        make_builtin_prototype_proxy(BuiltinFn::Array as usize, runtime)
+    {
+        val
+    } else {
+        return;
+    };
+    if let Some(proto_ptr) = proto_val.as_ptr() {
+        obj.set_proto(proto_ptr.cast::<rjs_core::JsObject>());
+    }
 }
 
 /// Marker offset for built-in function pointers.
@@ -12143,6 +12169,7 @@ fn construct_array(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue,
             let mut obj = rjs_core::JsObject::with_data(shape, rjs_core::CLASS_ARRAY, data);
             #[allow(clippy::cast_possible_wrap)]
             obj.set_property_by_name("length".to_owned(), JsValue::new_int(len as i32));
+            set_array_proto(&mut obj, runtime);
             return Ok(leak_object(runtime, obj));
         }
         // Single non-number argument: create array with that element
@@ -12158,6 +12185,7 @@ fn create_empty_array(runtime: &mut JsRuntime) -> JsValue {
     let data = rjs_core::ObjectData::Array { length: 0 };
     let mut obj = rjs_core::JsObject::with_data(shape, rjs_core::CLASS_ARRAY, data);
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(0));
+    set_array_proto(&mut obj, runtime);
     leak_object(runtime, obj)
 }
 
@@ -12908,6 +12936,7 @@ fn exec_new_array(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result<()
     }
     #[allow(clippy::cast_possible_truncation)]
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(count as i32));
+    set_array_proto(&mut obj, runtime);
 
     state.stack.push(leak_object(runtime, obj));
     Ok(())
@@ -14001,6 +14030,7 @@ fn create_array_from_values(runtime: &mut JsRuntime, values: &[JsValue]) -> JsVa
     for (i, v) in values.iter().enumerate() {
         obj.set_property_by_name(i.to_string(), *v);
     }
+    set_array_proto(&mut obj, runtime);
     leak_object(runtime, obj)
 }
 
