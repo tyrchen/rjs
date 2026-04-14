@@ -2037,11 +2037,11 @@ impl<'src> Parser<'src> {
     /// `loop_idx` is the local slot that holds the current key.
     fn emit_for_in_body(&mut self, loop_idx: u16) -> Result<(), ParseError> {
         // Stack: obj
-        // If the object is null or undefined, skip the for-in entirely.
+        // Use SilentPop: for-in internals should not affect completion value.
         let obj_slot = self.declare_anonymous_local();
         self.emit_op(Op::SetLocal);
         self.emit_u16(obj_slot);
-        self.emit_op(Op::Pop);
+        self.emit_op(Op::SilentPop);
 
         // Check for null/undefined — skip if so.
         let skip_label = self.emit_label();
@@ -2057,7 +2057,7 @@ impl<'src> Parser<'src> {
         let keys_slot = self.declare_anonymous_local();
         self.emit_op(Op::SetLocal);
         self.emit_u16(keys_slot);
-        self.emit_op(Op::Pop);
+        self.emit_op(Op::SilentPop);
 
         self.emit_index_loop(keys_slot, loop_idx, true)?;
 
@@ -2146,11 +2146,12 @@ impl<'src> Parser<'src> {
     /// iter.next(); if res.done break; loop_var = res.value; body; }`.
     fn emit_for_of_body(&mut self, loop_idx: u16) -> Result<(), ParseError> {
         // Convert iterable to iterator and store in temp slot.
+        // Use SilentPop: loop internals should not affect completion value.
         self.emit_op(Op::GetIterator);
         let iter_slot = self.declare_anonymous_local();
         self.emit_op(Op::SetLocal);
         self.emit_u16(iter_slot);
-        self.emit_op(Op::Pop);
+        self.emit_op(Op::SilentPop);
 
         // Store iterator results in a temp slot so nothing is left on the
         // stack during the loop body. This ensures break/continue can jump
@@ -2164,7 +2165,7 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::IteratorNext);
         self.emit_op(Op::SetLocal);
         self.emit_u16(result_slot);
-        self.emit_op(Op::Pop);
+        self.emit_op(Op::SilentPop);
 
         // Check result.done
         self.emit_op(Op::GetLocal);
@@ -2184,7 +2185,7 @@ impl<'src> Parser<'src> {
         self.emit_u32(value_const);
         self.emit_op(Op::SetLocal);
         self.emit_u16(loop_idx);
-        self.emit_op(Op::Pop);
+        self.emit_op(Op::SilentPop);
 
         let continue_label = self.emit_label();
         self.loop_stack.push(LoopContext {
@@ -2220,11 +2221,12 @@ impl<'src> Parser<'src> {
         pattern: &BindingPattern,
         is_assignment: bool,
     ) -> Result<(), ParseError> {
+        // Use SilentPop for all loop internals to avoid affecting completion value.
         self.emit_op(Op::GetIterator);
         let iter_slot = self.declare_anonymous_local();
         self.emit_op(Op::SetLocal);
         self.emit_u16(iter_slot);
-        self.emit_op(Op::Pop);
+        self.emit_op(Op::SilentPop);
 
         // Store iterator results in a temp slot so nothing is left on the
         // stack during the loop body. This ensures break/continue can jump
@@ -2237,7 +2239,7 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::IteratorNext);
         self.emit_op(Op::SetLocal);
         self.emit_u16(result_slot);
-        self.emit_op(Op::Pop);
+        self.emit_op(Op::SilentPop);
 
         // Check result.done
         self.emit_op(Op::GetLocal);
@@ -2257,7 +2259,7 @@ impl<'src> Parser<'src> {
         self.emit_u32(value_const);
         self.emit_op(Op::SetLocal);
         self.emit_u16(loop_idx);
-        self.emit_op(Op::Pop);
+        self.emit_op(Op::SilentPop);
 
         // Destructure the value stored in loop_idx.
         if is_assignment {
@@ -2296,10 +2298,11 @@ impl<'src> Parser<'src> {
         pattern: &BindingPattern,
         is_assignment: bool,
     ) -> Result<(), ParseError> {
+        // Use SilentPop: for-in internals should not affect completion value.
         let obj_slot = self.declare_anonymous_local();
         self.emit_op(Op::SetLocal);
         self.emit_u16(obj_slot);
-        self.emit_op(Op::Pop);
+        self.emit_op(Op::SilentPop);
 
         // Skip if null/undefined
         let skip_label = self.emit_label();
@@ -2321,14 +2324,14 @@ impl<'src> Parser<'src> {
         let keys_slot = self.declare_anonymous_local();
         self.emit_op(Op::SetLocal);
         self.emit_u16(keys_slot);
-        self.emit_op(Op::Pop);
+        self.emit_op(Op::SilentPop);
 
         // Standard index loop over keys array
         let i_slot = self.declare_anonymous_local();
         self.emit_number(0.0);
         self.emit_op(Op::SetLocal);
         self.emit_u16(i_slot);
-        self.emit_op(Op::Pop);
+        self.emit_op(Op::SilentPop);
 
         let loop_start = self.bytecode.len();
         self.emit_op(Op::GetLocal);
@@ -2351,7 +2354,7 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::GetElem);
         self.emit_op(Op::SetLocal);
         self.emit_u16(loop_idx);
-        self.emit_op(Op::Pop);
+        self.emit_op(Op::SilentPop);
 
         // Destructure the value stored in loop_idx.
         if is_assignment {
@@ -2373,13 +2376,13 @@ impl<'src> Parser<'src> {
         self.loop_stack.pop();
         self.patch_label(continue_label);
 
-        // i++
+        // i++ (SilentPop: loop counter increment is internal)
         self.emit_op(Op::GetLocal);
         self.emit_u16(i_slot);
         self.emit_op(Op::Inc);
         self.emit_op(Op::SetLocal);
         self.emit_u16(i_slot);
-        self.emit_op(Op::Pop);
+        self.emit_op(Op::SilentPop);
 
         self.emit_op(Op::Jump);
         #[allow(clippy::cast_possible_truncation)]
@@ -2400,11 +2403,11 @@ impl<'src> Parser<'src> {
         _is_for_in: bool,
     ) -> Result<(), ParseError> {
         let i_slot = self.declare_anonymous_local();
-        // i = 0
+        // i = 0 (SilentPop: loop internals don't affect completion value)
         self.emit_number(0.0);
         self.emit_op(Op::SetLocal);
         self.emit_u16(i_slot);
-        self.emit_op(Op::Pop);
+        self.emit_op(Op::SilentPop);
 
         let loop_start = self.bytecode.len();
         // cond: i < source.length
@@ -2420,7 +2423,7 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::JumpIfFalse);
         self.emit_jump_placeholder(break_label);
 
-        // loop_var = source[i]
+        // loop_var = source[i] (SilentPop: assignment to loop var is internal)
         self.emit_op(Op::GetLocal);
         self.emit_u16(source_slot);
         self.emit_op(Op::GetLocal);
@@ -2428,7 +2431,7 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::GetElem);
         self.emit_op(Op::SetLocal);
         self.emit_u16(loop_idx);
-        self.emit_op(Op::Pop);
+        self.emit_op(Op::SilentPop);
 
         let continue_label = self.emit_label();
         self.loop_stack.push(LoopContext {
@@ -2444,13 +2447,13 @@ impl<'src> Parser<'src> {
         self.loop_stack.pop();
         self.patch_label(continue_label);
 
-        // i++
+        // i++ (SilentPop: loop counter increment is internal)
         self.emit_op(Op::GetLocal);
         self.emit_u16(i_slot);
         self.emit_op(Op::Inc);
         self.emit_op(Op::SetLocal);
         self.emit_u16(i_slot);
-        self.emit_op(Op::Pop);
+        self.emit_op(Op::SilentPop);
 
         // jump back to loop_start
         self.emit_op(Op::Jump);
@@ -2514,6 +2517,8 @@ impl<'src> Parser<'src> {
 
     fn parse_try_statement(&mut self) -> Result<(), ParseError> {
         self.advance()?; // skip 'try'
+        // Reset completion value to undefined (spec: B = V).
+        self.emit_completion_reset();
 
         // Peek ahead to determine whether this is a pure try/finally (no
         // catch clause). In that case we emit `PushFinally` so the runtime
