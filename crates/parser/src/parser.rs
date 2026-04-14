@@ -1950,7 +1950,12 @@ impl<'src> Parser<'src> {
 
             // Allocate a temp slot for the loop variable, destructure inside body.
             let loop_idx = self.declare_anonymous_local();
-            self.parse_expression()?;
+            // for-of: only AssignmentExpression (no comma); for-in: full Expression
+            if is_of {
+                self.parse_assignment_expr()?;
+            } else {
+                self.parse_expression()?;
+            }
             self.expect(&Token::RParen)?;
             if is_in {
                 self.emit_for_in_body_destructured(loop_idx, &pattern, false)?;
@@ -1995,7 +2000,11 @@ impl<'src> Parser<'src> {
         self.advance()?; // skip in/of
 
         let loop_idx = self.declare_local(&name);
-        self.parse_expression()?;
+        if is_of {
+            self.parse_assignment_expr()?;
+        } else {
+            self.parse_expression()?;
+        }
         self.expect(&Token::RParen)?;
         if is_in {
             self.emit_for_in_body(loop_idx)?;
@@ -2043,7 +2052,11 @@ impl<'src> Parser<'src> {
         self.advance()?; // skip in/of
 
         let loop_idx = self.declare_anonymous_local();
-        self.parse_expression()?;
+        if is_of {
+            self.parse_assignment_expr()?;
+        } else {
+            self.parse_expression()?;
+        }
         self.expect(&Token::RParen)?;
         if is_in {
             self.emit_for_in_body_destructured(loop_idx, &pattern, true)?;
@@ -2084,7 +2097,11 @@ impl<'src> Parser<'src> {
         // Resolve the local slot (or declare one if it doesn't exist yet —
         // matches sloppy-mode behavior of creating a global).
         let loop_idx = self.declare_local(&name);
-        self.parse_expression()?;
+        if is_of {
+            self.parse_assignment_expr()?;
+        } else {
+            self.parse_expression()?;
+        }
         self.expect(&Token::RParen)?;
         if is_in {
             self.emit_for_in_body(loop_idx)?;
