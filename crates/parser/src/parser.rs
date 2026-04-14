@@ -1272,7 +1272,9 @@ impl<'src> Parser<'src> {
             };
 
             if self.eat(&Token::Eq)? {
+                let func_count_before = self.functions.len();
                 self.parse_assignment_expr()?;
+                self.try_set_function_name(&name, func_count_before);
                 if use_global {
                     self.emit_set_global(&name);
                 } else {
@@ -7004,7 +7006,9 @@ impl<'src> Parser<'src> {
             let idx = self.add_string_constant(&key);
             self.emit_op(Op::LoadConst);
             self.emit_u32(idx);
+            let func_count_before = self.functions.len();
             self.parse_assignment_expr()?;
+            self.try_set_function_name(&key, func_count_before);
             self.emit_op(Op::DefineProperty);
         } else {
             // Shorthand: { x } => { x: x }
@@ -8122,6 +8126,31 @@ impl<'src> Parser<'src> {
 
     /// After a value is pushed onto the stack, if a default-expression was
     /// provided, replace undefined with the default.
+    /// If the last parsed expression created a new anonymous function at the
+    /// top level (i.e. the bytecode ends with `MakeClosure`), set its name.
+    /// This implements ES2015 function name inference for
+    /// `var f = function() {}`, `let f = () => {}`, etc.
+    fn try_set_function_name(&mut self, name: &str, func_count_before: usize) {
+        // Only set the name if a new function was added and the bytecode ends
+        // with `MakeClosure <u32>` (5 bytes: 1 op + 4 idx). This ensures we
+        // don't rename functions nested inside object/array literals.
+        if self.functions.len() > func_count_before && self.bytecode.len() >= 5 {
+            let bc_len = self.bytecode.len();
+            let op_pos = bc_len - 5;
+            if self.bytecode[op_pos] == Op::MakeClosure as u8 {
+                let func_idx = u32::from_le_bytes([
+                    self.bytecode[op_pos + 1],
+                    self.bytecode[op_pos + 2],
+                    self.bytecode[op_pos + 3],
+                    self.bytecode[op_pos + 4],
+                ]) as usize;
+                if func_idx < self.functions.len() && self.functions[func_idx].name.is_empty() {
+                    self.functions[func_idx].name = name.to_string();
+                }
+            }
+        }
+    }
+
     fn emit_default_if_undefined(&mut self, default: Option<&DefaultBytecode>) {
         let Some(default) = default else { return };
         // Stack: value
