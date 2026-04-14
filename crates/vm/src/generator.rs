@@ -388,10 +388,12 @@ pub fn make_generator_object(
     func: &ParsedFunction,
     locals: Vec<JsValue>,
     this_val: JsValue,
+    actual_args: &[JsValue],
 ) -> JsValue {
-    // Create an arguments object from the parameters stored in locals.
-    let arg_count = func.arg_count as usize;
-    let args: Vec<JsValue> = locals.iter().take(arg_count).copied().collect();
+    // Create an arguments object from the actual call arguments (not just
+    // declared parameters). Previously we used `locals.iter().take(arg_count)`
+    // which lost any extra arguments beyond the declared parameter count.
+    let args: Vec<JsValue> = actual_args.to_vec();
     let gen_func_ptr = std::ptr::from_ref(func) as usize;
     #[allow(clippy::cast_possible_truncation)]
     let gen_callee = JsValue::new_ptr(rjs_core::JsTag::FunctionBytecode, gen_func_ptr as *mut u8);
@@ -430,9 +432,9 @@ pub fn make_async_generator_object(
     func: &ParsedFunction,
     locals: Vec<JsValue>,
     this_val: JsValue,
+    actual_args: &[JsValue],
 ) -> JsValue {
-    let arg_count = func.arg_count as usize;
-    let args: Vec<JsValue> = locals.iter().take(arg_count).copied().collect();
+    let args: Vec<JsValue> = actual_args.to_vec();
     let async_gen_func_ptr = std::ptr::from_ref(func) as usize;
     #[allow(clippy::cast_possible_truncation)]
     let async_gen_callee = JsValue::new_ptr(

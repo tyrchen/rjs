@@ -2970,8 +2970,13 @@ fn call_user_function_with_this(
     // up to `InitialYield` so that parameter destructuring and default values
     // are evaluated during the function call (not deferred to first `.next()`).
     if child_func.is_generator {
-        let gen_obj =
-            crate::generator::make_generator_object(runtime, child_func, child_locals, this_val);
+        let gen_obj = crate::generator::make_generator_object(
+            runtime,
+            child_func,
+            child_locals,
+            this_val,
+            args,
+        );
         prime_generator(gen_obj, state.globals, ctx, runtime)?;
         return Ok(gen_obj);
     }
@@ -4545,16 +4550,26 @@ fn call_parsed_function_with_var_refs(
     // up to `InitialYield` so parameter destructuring and default values are
     // evaluated during the function call.
     if func.is_generator && !func.is_async {
-        let gen_obj =
-            crate::generator::make_generator_object(runtime, func, child_locals, this_val);
+        let gen_obj = crate::generator::make_generator_object(
+            runtime,
+            func,
+            child_locals,
+            this_val,
+            args,
+        );
         prime_generator(gen_obj, state.globals, ctx, runtime)?;
         return Ok(gen_obj);
     }
 
     // Async generator functions: create an async generator object and prime it.
     if func.is_generator && func.is_async {
-        let gen_obj =
-            crate::generator::make_async_generator_object(runtime, func, child_locals, this_val);
+        let gen_obj = crate::generator::make_async_generator_object(
+            runtime,
+            func,
+            child_locals,
+            this_val,
+            args,
+        );
         prime_generator(gen_obj, state.globals, ctx, runtime)?;
         return Ok(gen_obj);
     }
@@ -4675,6 +4690,7 @@ fn call_user_function(
             child_func,
             child_locals,
             JsValue::UNDEFINED,
+            args,
         );
         return Ok(gen_obj);
     }
@@ -4687,6 +4703,7 @@ fn call_user_function(
             child_func,
             child_locals,
             JsValue::UNDEFINED,
+            args,
         );
         return Ok(gen_obj);
     }
