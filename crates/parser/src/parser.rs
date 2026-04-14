@@ -4477,14 +4477,17 @@ impl<'src> Parser<'src> {
         // Determine if this is a method or a field
         if self.check(&Token::LParen) {
             // It's a method
-            let is_ctor =
-                !is_static && !is_private && name == "constructor" && !is_getter && !is_setter;
+            // Methods named "constructor" have special restrictions.
+            let is_named_constructor =
+                !is_static && !is_private && !is_computed && name == "constructor";
 
-            // Constructor cannot be a generator, async, getter, or setter.
-            if is_ctor && (_is_generator || _is_async || is_getter || is_setter) {
+            // "constructor" cannot be a getter, setter, generator, or async method.
+            if is_named_constructor && (is_getter || is_setter || _is_generator || _is_async) {
                 return Err(self
                     .error("class constructor may not be a generator, async, getter, or setter"));
             }
+
+            let is_ctor = is_named_constructor && !is_getter && !is_setter;
 
             // Save outer class state
             let outer_in_class_method = self.in_class_method;
