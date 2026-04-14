@@ -501,6 +501,12 @@ pub enum Op {
     /// Store into a closure variable without keeping on stack: `PutVarRef <u16 index>`.
     PutVarRef = 172,
 
+    /// Declare a global variable binding without overwriting existing values.
+    /// Used for `var` hoisting inside `with` blocks at script level.
+    /// If the global does not exist yet, creates it with value `undefined`.
+    /// Operand: `[u32 atom]`. Stack: unchanged.
+    DeclareGlobalVar = 173,
+
     /// Halt execution (end of script).
     Halt = 255,
 }
@@ -1297,6 +1303,16 @@ impl<'src> Parser<'src> {
             };
 
             if self.eat(&Token::Eq)? {
+                // When a `var` with an initializer is inside a `with` block at
+                // script level, we must pre-declare the global binding (hoisting)
+                // before evaluating the initializer through the with-scope chain.
+                // Otherwise the global may never be created if the `with` object
+                // shadows the name.
+                if use_global && is_var && self.with_depth > 0 {
+                    let atom = self.add_string_constant(&name);
+                    self.emit_op(Op::DeclareGlobalVar);
+                    self.emit_u32(atom);
+                }
                 let func_count_before = self.functions.len();
                 let bc_pos_before = self.bytecode.len();
                 self.parse_assignment_expr()?;

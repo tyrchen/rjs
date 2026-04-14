@@ -700,6 +700,14 @@ fn dispatch_op(
             let val = stack_pop(&mut state.stack)?;
             state.var_refs[idx].borrow_mut().set(val);
         }
+        Some(Op::DeclareGlobalVar) => {
+            // Declare a global variable binding if it does not already exist.
+            // Used for `var` hoisting inside `with` blocks at script level.
+            let atom_idx = read_u32(state)?;
+            let name = get_constant_string_name(state, atom_idx);
+            let globals = unsafe { &mut *state.globals };
+            globals.entry(name).or_insert(JsValue::UNDEFINED);
+        }
         None => {
             return Err(JsError::Internal(format!(
                 "unknown opcode: {op_byte} at pc {}",
@@ -832,6 +840,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         170 => Some(Op::GetVarRef),
         171 => Some(Op::SetVarRef),
         172 => Some(Op::PutVarRef),
+        173 => Some(Op::DeclareGlobalVar),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -4552,13 +4561,8 @@ fn call_parsed_function_with_var_refs(
     // up to `InitialYield` so parameter destructuring and default values are
     // evaluated during the function call.
     if func.is_generator && !func.is_async {
-        let gen_obj = crate::generator::make_generator_object(
-            runtime,
-            func,
-            child_locals,
-            this_val,
-            args,
-        );
+        let gen_obj =
+            crate::generator::make_generator_object(runtime, func, child_locals, this_val, args);
         prime_generator(gen_obj, state.globals, ctx, runtime)?;
         return Ok(gen_obj);
     }
