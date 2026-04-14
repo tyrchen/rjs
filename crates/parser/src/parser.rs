@@ -4524,6 +4524,36 @@ impl<'src> Parser<'src> {
             self.in_class_ctor = is_ctor;
             self.in_derived_ctor = is_ctor && self.current_class_is_derived;
 
+            // Validate getter has zero params, setter has exactly one.
+            if is_getter || is_setter {
+                let saved_pos = self.lexer.save_pos();
+                let saved_current = self.current.clone();
+                let saved_prev = self.previous.clone();
+                let saved_nl = self.had_newline;
+                self.advance()?; // skip (
+                if is_getter && !self.check(&Token::RParen) {
+                    return Err(self.error("getter must have zero parameters"));
+                }
+                if is_setter {
+                    if self.check(&Token::RParen) {
+                        return Err(self.error("setter must have exactly one parameter"));
+                    }
+                    // Skip the single parameter
+                    self.advance()?;
+                    if self.eat(&Token::Eq)? {
+                        // Skip default value
+                        self.parse_assignment_expr()?;
+                    }
+                    if !self.check(&Token::RParen) {
+                        return Err(self.error("setter must have exactly one parameter"));
+                    }
+                }
+                self.lexer.restore_pos(saved_pos);
+                self.current = saved_current;
+                self.previous = saved_prev;
+                self.had_newline = saved_nl;
+            }
+
             let func_name = if is_ctor {
                 name.clone()
             } else if is_getter {
