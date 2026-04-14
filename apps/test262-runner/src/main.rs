@@ -576,7 +576,10 @@ fn run_positive_test(source: &str, meta: &TestMetadata, harness: &str) -> TestRe
             if expect_runtime_error {
                 TestResult::Pass
             } else {
-                TestResult::Fail("unexpected exception thrown (test assertion failed)".into())
+                let exc_info = ctx
+                    .get_exception()
+                    .map_or_else(|| "no exception value".to_string(), |v| format!("{v:?}"));
+                TestResult::Fail(format!("unexpected exception thrown [{exc_info}]"))
             }
         }
         Err(e) => {

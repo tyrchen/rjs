@@ -631,6 +631,7 @@ fn dispatch_op(
         Some(Op::ClassSetup) => exec_class_setup(state, runtime)?,
         Some(Op::DefineClassMethod) => exec_define_class_method(state)?,
         Some(Op::SuperCall) => exec_super_call(state, ctx, runtime)?,
+        Some(Op::SuperCallSpread) => exec_super_call_spread(state, ctx, runtime)?,
         Some(Op::SuperGet) => exec_super_get(state)?,
         Some(Op::SuperSet) => exec_super_set(state)?,
         Some(Op::PrivateGet) => exec_private_get(state, ctx, runtime)?,
@@ -805,6 +806,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         139 => Some(Op::CallNewSpread),
         140 => Some(Op::ReturnAsync),
         141 => Some(Op::Await),
+        144 => Some(Op::SuperCallSpread),
         142 => Some(Op::CallMethod),
         143 => Some(Op::CallMethodSpread),
         150 => Some(Op::Regexp),
@@ -15955,6 +15957,42 @@ fn exec_super_call(
     let result = call_constructor_with_this(parent_ctor, this_val, &args, state, ctx, runtime)?;
 
     // The result of super() is the new `this`
+    if result.is_object() {
+        state.this_val = result;
+    }
+    state.stack.push(state.this_val);
+    Ok(())
+}
+
+/// `SuperCallSpread` -- call the parent constructor with a spread args array.
+///
+/// Stack: ... argsArr -> ... this
+fn exec_super_call_spread(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let args_arr = stack_pop(&mut state.stack)?;
+    let args = if args_arr.is_object()
+        && let Some(ptr) = args_arr.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        collect_array_elements(obj)
+    } else {
+        Vec::new()
+    };
+
+    let parent_ctor = find_parent_constructor(state);
+
+    if parent_ctor.is_undefined() {
+        return Err(JsError::Type(
+            "super() called without parent constructor".into(),
+        ));
+    }
+
+    let this_val = state.this_val;
+    let result = call_constructor_with_this(parent_ctor, this_val, &args, state, ctx, runtime)?;
+
     if result.is_object() {
         state.this_val = result;
     }

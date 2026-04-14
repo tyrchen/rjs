@@ -288,6 +288,10 @@ pub enum Op {
     /// `CallMethod` variant for spread-argument calls. The stack layout is
     /// `... receiver method argsArr`; pops argsArr, method, and receiver.
     CallMethodSpread = 143,
+    /// Call super constructor with spread arguments.
+    /// Stack: ... argsArr -> ... this
+    /// No additional operands.
+    SuperCallSpread = 144,
     /// Call with `new`: `New <u16 argc>`.
     CallNew = 71,
     /// Return from function.
@@ -6424,13 +6428,6 @@ impl<'src> Parser<'src> {
         }
     }
 
-    fn parse_arguments(&mut self) -> Result<u16, ParseError> {
-        match self.parse_arguments_maybe_spread()? {
-            Some(n) => Ok(n),
-            None => Err(self.error("spread arguments are not supported in `new` expressions")),
-        }
-    }
-
     fn expect_identifier_or_keyword(&mut self) -> Result<String, ParseError> {
         // Allow keywords and contextual keywords as property names
         let name = match &self.current {
@@ -7405,10 +7402,17 @@ impl<'src> Parser<'src> {
             }
             // super(...args) - constructor call
             self.advance()?; // skip '('
-            let argc = self.parse_arguments()?;
-            self.expect(&Token::RParen)?;
-            self.emit_op(Op::SuperCall);
-            self.emit_u16(argc);
+            match self.parse_arguments_maybe_spread()? {
+                Some(argc) => {
+                    self.expect(&Token::RParen)?;
+                    self.emit_op(Op::SuperCall);
+                    self.emit_u16(argc);
+                }
+                None => {
+                    self.expect(&Token::RParen)?;
+                    self.emit_op(Op::SuperCallSpread);
+                }
+            }
         } else if self.eat(&Token::Dot)? {
             // super.prop is only valid in class methods.
             if !self.in_class_method {
