@@ -4288,7 +4288,8 @@ impl<'src> Parser<'src> {
         let mut has_constructor = false;
         // Track private names for duplicate detection.
         // Each entry: (name, has_getter, has_setter, has_other).
-        let mut private_names: Vec<(String, bool, bool, bool)> = Vec::new();
+        // (name, is_static, has_getter, has_setter, has_other)
+        let mut private_names: Vec<(String, bool, bool, bool, bool)> = Vec::new();
 
         while !self.check(&Token::RBrace) && !self.check(&Token::Eof) {
             // Skip semicolons between class elements
@@ -4328,16 +4329,24 @@ impl<'src> Parser<'src> {
                     ClassElementKind::PrivateSetter | ClassElementKind::StaticPrivateSetter
                 );
                 let is_other = !is_getter && !is_setter;
+                let elem_is_static = matches!(
+                    elem.kind,
+                    ClassElementKind::StaticPrivateMethod
+                        | ClassElementKind::StaticPrivateGetter
+                        | ClassElementKind::StaticPrivateSetter
+                        | ClassElementKind::StaticPrivateField
+                );
 
                 if let Some(entry) = private_names
                     .iter_mut()
-                    .find(|(n, _, _, _)| *n == elem.name)
+                    .find(|(n, is_static, _, _, _)| *n == elem.name && *is_static == elem_is_static)
                 {
-                    // Duplicate is allowed only for a getter+setter pair.
+                    // Duplicate is allowed only for a getter+setter pair
+                    // with the same static-ness.
                     let conflict = if is_getter {
-                        entry.1 || entry.3 // already has getter or other
+                        entry.2 || entry.4 // already has getter or other
                     } else if is_setter {
-                        entry.2 || entry.3 // already has setter or other
+                        entry.3 || entry.4 // already has setter or other
                     } else {
                         true // method/field always conflicts
                     };
@@ -4347,11 +4356,26 @@ impl<'src> Parser<'src> {
                             elem.name
                         )));
                     }
-                    entry.1 |= is_getter;
-                    entry.2 |= is_setter;
-                    entry.3 |= is_other;
+                    entry.2 |= is_getter;
+                    entry.3 |= is_setter;
+                    entry.4 |= is_other;
+                } else if private_names
+                    .iter()
+                    .any(|(n, _, _, _, _)| *n == elem.name)
+                {
+                    // Same name but different static-ness — always a conflict.
+                    return Err(self.error(&format!(
+                        "duplicate private name '#{}' in class body",
+                        elem.name
+                    )));
                 } else {
-                    private_names.push((elem.name.clone(), is_getter, is_setter, is_other));
+                    private_names.push((
+                        elem.name.clone(),
+                        elem_is_static,
+                        is_getter,
+                        is_setter,
+                        is_other,
+                    ));
                 }
             }
 
@@ -4604,8 +4628,12 @@ impl<'src> Parser<'src> {
             let kind = if is_ctor {
                 ClassElementKind::Constructor
             } else if is_private {
-                if is_getter {
+                if is_getter && is_static {
+                    ClassElementKind::StaticPrivateGetter
+                } else if is_getter {
                     ClassElementKind::PrivateGetter
+                } else if is_setter && is_static {
+                    ClassElementKind::StaticPrivateSetter
                 } else if is_setter {
                     ClassElementKind::PrivateSetter
                 } else if is_static {
