@@ -4497,9 +4497,7 @@ fn call_user_function(
 fn needs_to_object(m: MethodId) -> bool {
     matches!(
         m,
-        MethodId::ToString
-            | MethodId::ValueOf
-            | MethodId::HasOwnProperty
+        MethodId::HasOwnProperty
             | MethodId::PropertyIsEnumerable
             | MethodId::ArrayPush
             | MethodId::ArrayPop
