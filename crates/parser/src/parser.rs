@@ -2545,6 +2545,11 @@ impl<'src> Parser<'src> {
             self.emit_op(Op::EnterFinally);
             self.parse_block()?;
             self.emit_op(Op::LeaveFinally);
+        } else {
+            // Even without an explicit finally block, emit LeaveFinally so
+            // that pending abrupt jumps (break/continue inside the try body
+            // that used SetAbruptJump) are properly consumed.
+            self.emit_op(Op::LeaveFinally);
         }
 
         if !has_catch && !has_finally {
