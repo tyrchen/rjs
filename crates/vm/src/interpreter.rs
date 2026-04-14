@@ -288,6 +288,8 @@ impl Interpreter {
             var_refs: Vec::new(),
             local_var_refs: Vec::new(),
             is_strict: func.is_strict,
+            mapped_arguments_obj: JsValue::UNDEFINED,
+            mapped_arg_count: 0,
         };
 
         let result = run_vm_loop(&mut state, ctx, runtime);
@@ -1102,6 +1104,20 @@ fn exec_set_local(state: &mut VmState<'_>) -> Result<(), JsError> {
         )));
     }
     state.locals[idx] = val;
+    // Mapped arguments: mirror parameter writes to the arguments object so
+    // that `arguments[i]` reflects the current value of the named parameter.
+    // Skip if the property has been made non-writable (mapping is broken).
+    if idx < state.mapped_arg_count as usize
+        && !state.mapped_arguments_obj.is_undefined()
+        && let Some(ptr) = state.mapped_arguments_obj.as_ptr()
+    {
+        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        let key = idx.to_string();
+        let flags = obj.get_property_flags(&key);
+        if flags.contains(PropertyFlags::WRITABLE) {
+            obj.set_property_by_name(key, val);
+        }
+    }
     // Clear the property receiver: storing a value into a local breaks the
     // receiver chain. A subsequent `GetLocal` + `Call` should not reuse a
     // stale receiver from a prior `GetProp`/`GetElem`.
@@ -2613,6 +2629,20 @@ fn exec_set_elem(
             return Ok(());
         }
         obj.set_property_by_name(key_name.clone(), val);
+        // Mapped arguments: if writing to arguments[i] for a mapped param,
+        // mirror the value back to the corresponding local variable slot.
+        // Only sync if the property is still writable (mapping intact).
+        if !state.mapped_arguments_obj.is_undefined()
+            && obj_val.as_ptr() == state.mapped_arguments_obj.as_ptr()
+            && let Ok(idx) = key_name.parse::<usize>()
+            && idx < state.mapped_arg_count as usize
+            && idx < state.locals.len()
+        {
+            let flags = obj.get_property_flags(&key_name);
+            if flags.contains(PropertyFlags::WRITABLE) {
+                state.locals[idx] = val;
+            }
+        }
         // If this is an array and the key is a numeric index, update length.
         if obj.class_id() == rjs_core::CLASS_ARRAY
             && let Ok(idx) = key_name.parse::<i32>()
@@ -2895,6 +2925,8 @@ fn call_user_function_with_this(
         var_refs: Vec::new(),
         local_var_refs: Vec::new(),
         is_strict: child_func.is_strict,
+        mapped_arguments_obj: JsValue::UNDEFINED,
+        mapped_arg_count: 0,
     };
 
     run_vm_loop(&mut child_state, ctx, runtime)
@@ -4492,6 +4524,17 @@ fn call_parsed_function_with_var_refs(
         var_refs: var_refs.unwrap_or_default(),
         local_var_refs: Vec::new(),
         is_strict: func.is_strict,
+        mapped_arguments_obj: if !func.is_strict && func.has_simple_params {
+            arguments_obj
+        } else {
+            JsValue::UNDEFINED
+        },
+        #[allow(clippy::cast_possible_truncation)]
+        mapped_arg_count: if !func.is_strict && func.has_simple_params {
+            std::cmp::min(func.arg_count as usize, args.len()) as u16
+        } else {
+            0
+        },
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -4621,6 +4664,17 @@ fn call_user_function(
         var_refs: Vec::new(),
         local_var_refs: Vec::new(),
         is_strict: child_func.is_strict,
+        mapped_arguments_obj: if !child_func.is_strict && child_func.has_simple_params {
+            arguments_obj
+        } else {
+            JsValue::UNDEFINED
+        },
+        #[allow(clippy::cast_possible_truncation)]
+        mapped_arg_count: if !child_func.is_strict && child_func.has_simple_params {
+            std::cmp::min(child_func.arg_count as usize, args.len()) as u16
+        } else {
+            0
+        },
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -10355,6 +10409,8 @@ fn call_eval(
         var_refs: Vec::new(),
         local_var_refs: Vec::new(),
         is_strict: func.is_strict,
+        mapped_arguments_obj: JsValue::UNDEFINED,
+        mapped_arg_count: 0,
     };
 
     run_vm_loop(&mut eval_state, ctx, runtime)
@@ -12688,6 +12744,17 @@ fn exec_call_new(
             var_refs: Vec::new(),
             local_var_refs: Vec::new(),
             is_strict: child_func.is_strict,
+            mapped_arguments_obj: if !child_func.is_strict && child_func.has_simple_params {
+                arguments_obj
+            } else {
+                JsValue::UNDEFINED
+            },
+            #[allow(clippy::cast_possible_truncation)]
+            mapped_arg_count: if !child_func.is_strict && child_func.has_simple_params {
+                std::cmp::min(child_func.arg_count as usize, args.len()) as u16
+            } else {
+                0
+            },
         };
 
         let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -12887,6 +12954,17 @@ fn exec_call_new_spread(
             var_refs: Vec::new(),
             local_var_refs: Vec::new(),
             is_strict: child_func.is_strict,
+            mapped_arguments_obj: if !child_func.is_strict && child_func.has_simple_params {
+                arguments_obj
+            } else {
+                JsValue::UNDEFINED
+            },
+            #[allow(clippy::cast_possible_truncation)]
+            mapped_arg_count: if !child_func.is_strict && child_func.has_simple_params {
+                std::cmp::min(child_func.arg_count as usize, args.len()) as u16
+            } else {
+                0
+            },
         };
         let result = run_vm_loop(&mut child_state, ctx, runtime);
         let globals = unsafe { &mut *state.globals };
@@ -16268,6 +16346,17 @@ fn call_parsed_function_with_this(
         var_refs: Vec::new(),
         local_var_refs: Vec::new(),
         is_strict: func.is_strict,
+        mapped_arguments_obj: if !func.is_strict && func.has_simple_params {
+            arguments_obj
+        } else {
+            JsValue::UNDEFINED
+        },
+        #[allow(clippy::cast_possible_truncation)]
+        mapped_arg_count: if !func.is_strict && func.has_simple_params {
+            std::cmp::min(func.arg_count as usize, args.len()) as u16
+        } else {
+            0
+        },
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -16620,6 +16709,8 @@ fn exec_class_field_init(
             var_refs: Vec::new(),
             local_var_refs: Vec::new(),
             is_strict: init_func.is_strict,
+            mapped_arguments_obj: JsValue::UNDEFINED,
+            mapped_arg_count: 0,
         };
         let _ = run_vm_loop(&mut init_state, ctx, runtime);
     }

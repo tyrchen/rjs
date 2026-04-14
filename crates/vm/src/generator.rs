@@ -216,6 +216,8 @@ pub fn resume_generator(
         var_refs: Vec::new(),
         local_var_refs: Vec::new(),
         is_strict: saved.is_strict,
+        mapped_arguments_obj: JsValue::UNDEFINED,
+        mapped_arg_count: 0,
     };
 
     let result = crate::interpreter::run_vm_loop(&mut frame, ctx, runtime);
@@ -326,6 +328,8 @@ pub fn resume_generator_abrupt(
         var_refs: Vec::new(),
         local_var_refs: Vec::new(),
         is_strict: saved.is_strict,
+        mapped_arguments_obj: JsValue::UNDEFINED,
+        mapped_arg_count: 0,
     };
 
     let result = crate::interpreter::run_vm_loop(&mut frame, ctx, runtime);

@@ -203,4 +203,12 @@ pub struct CallFrame<'a> {
     pub local_var_refs: Vec<Option<Rc<RefCell<VarRef>>>>,
     /// Whether this frame is executing in strict mode.
     pub is_strict: bool,
+    /// The arguments object for mapped arguments (sloppy mode with simple
+    /// params). `UNDEFINED` when not applicable. When set, writes to
+    /// `locals[i]` for `i < mapped_arg_count` are mirrored to the arguments
+    /// object, and vice versa.
+    pub mapped_arguments_obj: JsValue,
+    /// Number of formal parameters that are mapped between the arguments
+    /// object and local variable slots.
+    pub mapped_arg_count: u16,
 }
