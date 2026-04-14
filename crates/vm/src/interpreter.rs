@@ -1088,37 +1088,63 @@ fn exec_set_local(state: &mut VmState<'_>) -> Result<(), JsError> {
 /// Look up a property name in the with-scope chain (innermost first).
 ///
 /// Returns `Some(value)` if any object in the chain has the property.
-fn lookup_with_stack(with_stack: &[JsValue], name: &str) -> Option<JsValue> {
+/// Result of looking up a property in the with-scope chain.
+enum WithLookup {
+    /// Not found in any with-scope object.
+    NotFound,
+    /// Found as a data property.
+    Data(JsValue),
+    /// Found as an accessor property — contains `(with_object, getter_fn)`.
+    Accessor(JsValue, JsValue),
+}
+
+fn lookup_with_stack(with_stack: &[JsValue], name: &str) -> WithLookup {
     for obj_val in with_stack.iter().rev() {
         if obj_val.is_object()
             && let Some(ptr) = obj_val.as_ptr()
         {
             let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+            // Check accessor properties first (getter/setter)
+            if let Some((getter, _setter)) = obj.get_accessor(name) {
+                return WithLookup::Accessor(*obj_val, getter);
+            }
             if let Some(val) = obj.get_property_by_name(name) {
-                return Some(val);
+                return WithLookup::Data(val);
             }
         }
     }
-    None
+    WithLookup::NotFound
+}
+
+/// Result of setting a property in the with-scope chain.
+enum WithSetResult {
+    /// Not found in any with-scope object.
+    NotFound,
+    /// Set as a data property.
+    Set,
+    /// Found as an accessor property — contains `(with_object, setter_fn)`.
+    Accessor(JsValue, JsValue),
 }
 
 /// Set a property on the first with-scope object that already has it.
-///
-/// Returns `true` if the property was found and set on a with-scope object.
-fn set_with_stack_property(with_stack: &[JsValue], name: &str, val: JsValue) -> bool {
+fn set_with_stack_property(with_stack: &[JsValue], name: &str, val: JsValue) -> WithSetResult {
     for obj_val in with_stack.iter().rev() {
         if obj_val.is_object()
             && let Some(ptr) = obj_val.as_ptr()
         {
             let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+            // Check accessor properties first (setter)
+            if let Some((_getter, setter)) = obj.get_accessor(name) {
+                return WithSetResult::Accessor(*obj_val, setter);
+            }
             if obj.get_property_by_name(name).is_some() {
                 let obj_mut: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
                 obj_mut.set_property_by_name(name.to_owned(), val);
-                return true;
+                return WithSetResult::Set;
             }
         }
     }
-    false
+    WithSetResult::NotFound
 }
 
 /// Look up a property on the global `this` object.
@@ -1345,16 +1371,24 @@ fn is_known_global(name: &str) -> bool {
 
 fn exec_get_global(
     state: &mut VmState<'_>,
-    _ctx: &mut JsContext,
-    _runtime: &mut JsRuntime,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
 ) -> Result<(), JsError> {
     let atom_idx = read_u32(state)?;
     let name = get_constant_string_name(state, atom_idx);
 
     // Check with-scope chain first (reverse order = innermost first)
-    if let Some(val) = lookup_with_stack(&state.with_stack, &name) {
-        state.stack.push(val);
-        return Ok(());
+    match lookup_with_stack(&state.with_stack, &name) {
+        WithLookup::Data(val) => {
+            state.stack.push(val);
+            return Ok(());
+        }
+        WithLookup::Accessor(obj_val, getter) => {
+            let result = invoke_callable(getter, obj_val, &[], state, ctx, runtime)?;
+            state.stack.push(result);
+            return Ok(());
+        }
+        WithLookup::NotFound => {}
     }
 
     // Check user-defined globals (so harness overrides take effect)
@@ -1383,16 +1417,21 @@ fn exec_get_global(
 
 fn exec_set_global(
     state: &mut VmState<'_>,
-    _ctx: &mut JsContext,
-    _runtime: &mut JsRuntime,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
 ) -> Result<(), JsError> {
     let atom_idx = read_u32(state)?;
     let val = stack_peek(&state.stack)?;
     let name = get_constant_string_name(state, atom_idx);
 
     // If any object in the with-scope chain has this property, set it there.
-    if set_with_stack_property(&state.with_stack, &name, val) {
-        return Ok(());
+    match set_with_stack_property(&state.with_stack, &name, val) {
+        WithSetResult::Set => return Ok(()),
+        WithSetResult::Accessor(obj_val, setter) => {
+            invoke_callable(setter, obj_val, &[val], state, ctx, runtime)?;
+            return Ok(());
+        }
+        WithSetResult::NotFound => {}
     }
 
     // Reify function values so they survive context switches when called
@@ -1414,16 +1453,24 @@ fn exec_set_global(
 /// first, then falling through to the normal global resolution path.
 fn exec_with_get_var(
     state: &mut VmState<'_>,
-    _ctx: &mut JsContext,
-    _runtime: &mut JsRuntime,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
 ) -> Result<(), JsError> {
     let atom_idx = read_u32(state)?;
     let name = get_constant_string_name(state, atom_idx);
 
     // Check with-scope chain first (innermost first)
-    if let Some(val) = lookup_with_stack(&state.with_stack, &name) {
-        state.stack.push(val);
-        return Ok(());
+    match lookup_with_stack(&state.with_stack, &name) {
+        WithLookup::Data(val) => {
+            state.stack.push(val);
+            return Ok(());
+        }
+        WithLookup::Accessor(obj_val, getter) => {
+            let result = invoke_callable(getter, obj_val, &[], state, ctx, runtime)?;
+            state.stack.push(result);
+            return Ok(());
+        }
+        WithLookup::NotFound => {}
     }
 
     // Fall through to normal global resolution
@@ -1451,16 +1498,21 @@ fn exec_with_get_var(
 /// first, then falling through to the normal global assignment path.
 fn exec_with_put_var(
     state: &mut VmState<'_>,
-    _ctx: &mut JsContext,
-    _runtime: &mut JsRuntime,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
 ) -> Result<(), JsError> {
     let atom_idx = read_u32(state)?;
     let val = stack_peek(&state.stack)?;
     let name = get_constant_string_name(state, atom_idx);
 
     // Check with-scope chain first
-    if set_with_stack_property(&state.with_stack, &name, val) {
-        return Ok(());
+    match set_with_stack_property(&state.with_stack, &name, val) {
+        WithSetResult::Set => return Ok(()),
+        WithSetResult::Accessor(obj_val, setter) => {
+            invoke_callable(setter, obj_val, &[val], state, ctx, runtime)?;
+            return Ok(());
+        }
+        WithSetResult::NotFound => {}
     }
 
     // Fall through to normal global assignment
