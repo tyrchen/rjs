@@ -2941,6 +2941,7 @@ fn bigint_binary_op(a: JsValue, b: JsValue, op: BigIntOp) -> Result<Option<JsVal
 /// 1. If `Symbol.toPrimitive` exists, call it with the hint.
 /// 2. Otherwise try `valueOf` then `toString` (number hint) or
 ///    `toString` then `valueOf` (string hint).
+///
 /// Returns the first primitive result or throws `TypeError`.
 fn to_primitive_call(
     val: JsValue,
@@ -2990,15 +2991,12 @@ fn to_primitive_hint(
             return Ok(result);
         }
         if !to_prim_fn.is_undefined() && !to_prim_fn.is_null() {
-            return Err(JsError::Type(
-                "Symbol.toPrimitive is not a function".into(),
-            ));
+            return Err(JsError::Type("Symbol.toPrimitive is not a function".into()));
         }
     }
 
-    // 2. OrdinaryToPrimitive — try valueOf/toString methods.
-    //    For "string" hint: toString first, then valueOf.
-    //    For "number" or "default": valueOf first, then toString.
+    // 2. OrdinaryToPrimitive — try valueOf/toString methods. For "string" hint: toString first,
+    //    then valueOf. For "number" or "default": valueOf first, then toString.
     let try_string_first = hint == "string";
     let (first_name, second_name) = if try_string_first {
         ("toString", "valueOf")
@@ -3020,17 +3018,17 @@ fn ordinary_to_primitive(
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     // Try first method.
-    if let Some(result) = try_call_method_on_obj(val, obj, first_name, state, ctx, runtime)? {
-        if !result.is_object() {
-            return Ok(result);
-        }
+    if let Some(result) = try_call_method_on_obj(val, obj, first_name, state, ctx, runtime)?
+        && !result.is_object()
+    {
+        return Ok(result);
     }
 
     // Try second method.
-    if let Some(result) = try_call_method_on_obj(val, obj, second_name, state, ctx, runtime)? {
-        if !result.is_object() {
-            return Ok(result);
-        }
+    if let Some(result) = try_call_method_on_obj(val, obj, second_name, state, ctx, runtime)?
+        && !result.is_object()
+    {
+        return Ok(result);
     }
 
     Err(JsError::Type(

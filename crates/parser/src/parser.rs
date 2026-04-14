@@ -4359,10 +4359,7 @@ impl<'src> Parser<'src> {
                     entry.2 |= is_getter;
                     entry.3 |= is_setter;
                     entry.4 |= is_other;
-                } else if private_names
-                    .iter()
-                    .any(|(n, _, _, _, _)| *n == elem.name)
-                {
+                } else if private_names.iter().any(|(n, _, _, _, _)| *n == elem.name) {
                     // Same name but different static-ness — always a conflict.
                     return Err(self.error(&format!(
                         "duplicate private name '#{}' in class body",
@@ -4862,7 +4859,10 @@ impl<'src> Parser<'src> {
         // Only check scopes above the current one — the current scope may
         // still be collecting declarations.
         let depth = self.private_name_scopes.len();
-        for scope in self.private_name_scopes[..depth.saturating_sub(1)].iter().rev() {
+        for scope in self.private_name_scopes[..depth.saturating_sub(1)]
+            .iter()
+            .rev()
+        {
             if scope.iter().any(|(n, _)| n == name) {
                 return Ok(());
             }
@@ -6804,12 +6804,8 @@ impl<'src> Parser<'src> {
                 }
                 // Tagged template: expr`...` or expr`...${...}...`
                 // Reject tagged templates in optional chains (ES spec early error).
-                Token::TemplateNoSub { .. } | Token::TemplateHead { .. }
-                    if in_optional_chain =>
-                {
-                    return Err(
-                        self.error("tagged template cannot be used in an optional chain")
-                    );
+                Token::TemplateNoSub { .. } | Token::TemplateHead { .. } if in_optional_chain => {
+                    return Err(self.error("tagged template cannot be used in an optional chain"));
                 }
                 Token::TemplateNoSub { .. } | Token::TemplateHead { .. } => {
                     self.parse_tagged_template()?;
