@@ -2182,9 +2182,7 @@ fn get_object_property_with_accessors(
         return Ok(JsValue::UNDEFINED);
     }
     // Walk prototype chain for data properties.
-    Ok(obj
-        .get_property_by_name(name)
-        .unwrap_or(JsValue::UNDEFINED))
+    Ok(obj.get_property_by_name(name).unwrap_or(JsValue::UNDEFINED))
 }
 
 /// Collect array elements from a JsObject, invoking accessor getters.
@@ -2203,8 +2201,7 @@ fn collect_array_elements_with_accessors(
     let mut elements = Vec::with_capacity(len);
     for i in 0..len {
         let name = i.to_string();
-        let val =
-            get_object_property_with_accessors(obj, obj_val, &name, state, ctx, runtime)?;
+        let val = get_object_property_with_accessors(obj, obj_val, &name, state, ctx, runtime)?;
         elements.push(val);
     }
     Ok(elements)
@@ -2667,10 +2664,11 @@ fn resolve_function_property(
             // strict-mode functions have poisoned "caller" and "arguments"
             // accessors that throw TypeError on access.
             // For simplicity, all functions in rjs throw TypeError for these.
-            Err(JsError::Type(format!(
-                "'caller', 'callee', and 'arguments' properties may not be accessed on \
-                 strict mode functions or the arguments objects for calls to them",
-            )))
+            Err(JsError::Type(
+                "'caller', 'callee', and 'arguments' properties may not be accessed on strict \
+                 mode functions or the arguments objects for calls to them"
+                    .to_owned(),
+            ))
         }
         _ => Ok(JsValue::UNDEFINED),
     }
@@ -7815,8 +7813,7 @@ fn dispatch_array_map(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements =
-        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     let mut results = Vec::with_capacity(elements.len());
     for (i, elem) in elements.iter().enumerate() {
@@ -7845,8 +7842,7 @@ fn dispatch_array_filter(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements =
-        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     let mut results = Vec::new();
     for (i, elem) in elements.iter().enumerate() {
@@ -7877,8 +7873,7 @@ fn dispatch_array_foreach(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements =
-        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     for (i, elem) in elements.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -8128,8 +8123,7 @@ fn dispatch_array_every(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements =
-        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     for (i, elem) in elements.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -8159,8 +8153,7 @@ fn dispatch_array_some(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements =
-        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     for (i, elem) in elements.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -8189,8 +8182,7 @@ fn dispatch_array_reduce(
 ) -> Result<JsValue, JsError> {
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements =
-        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     if elements.is_empty() && args.len() < 2 {
         return Err(JsError::Type(
@@ -8227,8 +8219,7 @@ fn dispatch_array_reduce_right(
 ) -> Result<JsValue, JsError> {
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements =
-        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     if elements.is_empty() && args.len() < 2 {
         return Err(JsError::Type(
@@ -8339,8 +8330,7 @@ fn dispatch_array_find(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements =
-        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     for (i, elem) in elements.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -8370,8 +8360,7 @@ fn dispatch_array_find_index(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements =
-        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     for (i, elem) in elements.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -8402,8 +8391,7 @@ fn dispatch_array_find_last(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements =
-        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     for i in (0..elements.len()).rev() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -8433,8 +8421,7 @@ fn dispatch_array_find_last_index(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements =
-        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     for i in (0..elements.len()).rev() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -9876,7 +9863,14 @@ fn resolve_descriptor_accessors(
     let desc: &JsObject = unsafe { &*desc_ptr.cast::<JsObject>() };
 
     // Check if any standard descriptor key is an accessor property.
-    const DESC_KEYS: &[&str] = &["value", "writable", "enumerable", "configurable", "get", "set"];
+    const DESC_KEYS: &[&str] = &[
+        "value",
+        "writable",
+        "enumerable",
+        "configurable",
+        "get",
+        "set",
+    ];
     let has_accessor_desc_key = DESC_KEYS
         .iter()
         .any(|k| desc.get_own_accessor(k).is_some() || desc.get_accessor(k).is_some());
@@ -9891,9 +9885,7 @@ fn resolve_descriptor_accessors(
 
     for key in DESC_KEYS {
         if desc.has_property_by_name(key) {
-            let val = get_object_property_with_accessors(
-                desc, desc_val, key, state, ctx, runtime,
-            )?;
+            let val = get_object_property_with_accessors(desc, desc_val, key, state, ctx, runtime)?;
             new_desc.set_property_by_name((*key).to_owned(), val);
         }
     }
@@ -9921,10 +9913,7 @@ fn materialize_func_as_object(
     let g = unsafe { &*globals };
     let props: Vec<(String, JsValue)> = g
         .iter()
-        .filter_map(|(k, v)| {
-            k.strip_prefix(&prefix)
-                .map(|name| (name.to_owned(), *v))
-        })
+        .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|name| (name.to_owned(), *v)))
         .collect();
     for (name, val) in props {
         obj.set_property_by_name(name, val);
