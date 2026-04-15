@@ -5603,11 +5603,13 @@ fn dispatch_method(
         MethodId::ObjectKeys => dispatch_object_keys(runtime, args),
         MethodId::ObjectValues => dispatch_object_values(runtime, args, state, ctx),
         MethodId::ObjectEntries => dispatch_object_entries(runtime, args, state, ctx),
-        MethodId::ObjectCreate => dispatch_object_create(runtime, args),
+        MethodId::ObjectCreate => dispatch_object_create(runtime, args, state, ctx),
         MethodId::ObjectDefineProperty => {
             dispatch_object_define_property(runtime, args, state, ctx)
         }
-        MethodId::ObjectDefineProperties => dispatch_object_define_properties(runtime, args),
+        MethodId::ObjectDefineProperties => {
+            dispatch_object_define_properties(runtime, args, state, ctx)
+        }
         MethodId::ObjectGetOwnPropertyDescriptor => {
             dispatch_object_get_own_property_descriptor(runtime, args, state, ctx)
         }
@@ -9737,7 +9739,12 @@ fn dispatch_object_entries(
     Ok(build_array_from_vec(runtime, &entries))
 }
 
-fn dispatch_object_create(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_object_create(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+) -> Result<JsValue, JsError> {
     let proto_val = args.first().copied().unwrap_or(JsValue::NULL);
     if !proto_val.is_object() && !proto_val.is_null() {
         return Err(JsError::Type(
@@ -9764,7 +9771,7 @@ fn dispatch_object_create(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<J
             return Err(JsError::Type("Cannot convert null to object".into()));
         }
         if props_val.is_object() {
-            define_properties_from(created, props_val, runtime)?;
+            define_properties_from(created, props_val, state, ctx, runtime)?;
         }
         // Non-object primitives: ToObject creates a wrapper with no
         // own enumerable descriptor properties, so nothing to define.
@@ -9778,6 +9785,8 @@ fn dispatch_object_create(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<J
 fn define_properties_from(
     target: JsValue,
     props_val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<(), JsError> {
     let target_ptr = target
@@ -9792,6 +9801,14 @@ fn define_properties_from(
     let keys: Vec<String> = props_obj.own_enumerable_keys();
     for key in keys {
         if let Some(desc) = props_obj.get_own_property_by_name(&key) {
+            // Materialize FunctionBytecode descriptors and resolve accessor
+            // properties on the descriptor, just like defineProperty does.
+            let desc = if desc.tag() == JsTag::FunctionBytecode as i32 {
+                materialize_func_as_object(desc, state.globals, runtime)
+            } else {
+                desc
+            };
+            let desc = resolve_descriptor_accessors(desc, state, ctx, runtime)?;
             apply_property_descriptor(target_obj, &key, desc, runtime)?;
         }
     }
@@ -10171,6 +10188,8 @@ fn apply_property_descriptor(
 fn dispatch_object_define_properties(
     runtime: &mut JsRuntime,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let props_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
@@ -10212,6 +10231,13 @@ fn dispatch_object_define_properties(
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        // Materialize FunctionBytecode descriptors and resolve accessor props.
+        let desc_val = if desc_val.tag() == JsTag::FunctionBytecode as i32 {
+            materialize_func_as_object(desc_val, state.globals, runtime)
+        } else {
+            desc_val
+        };
+        let desc_val = resolve_descriptor_accessors(desc_val, state, ctx, runtime)?;
         apply_property_descriptor(obj, &key, desc_val, runtime)?;
     }
 
