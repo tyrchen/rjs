@@ -13945,6 +13945,8 @@ fn create_error_object(runtime: &mut JsRuntime, error_type_id: usize, args: &[Js
         format!("{name}: {msg_str}\n    at <anonymous>:0:0")
     };
     obj.set_property_by_name("stack".to_owned(), make_string_value(&stack_str));
+    // Set the prototype so `instanceof TypeError` etc. works.
+    set_builtin_proto(&mut obj, error_type_id, runtime);
     leak_object(runtime, obj)
 }
 
