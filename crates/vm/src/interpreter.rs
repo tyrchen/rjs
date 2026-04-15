@@ -102,6 +102,8 @@ enum BuiltinFn {
     BigUint64Array = 52,
     /// Abstract %TypedArray% intrinsic -- always throws TypeError when invoked.
     TypedArray = 53,
+    /// Iterator constructor (ES2025 Iterator Helpers).
+    Iterator = 54,
     // RegExp constructor
     RegExp = 55,
     // Reflect namespace
@@ -1376,6 +1378,7 @@ fn resolve_builtin_global(name: &str) -> Option<JsValue> {
         "BigInt64Array" => Some(make_builtin_fn_value(BuiltinFn::BigInt64Array)),
         "BigUint64Array" => Some(make_builtin_fn_value(BuiltinFn::BigUint64Array)),
         "TypedArray" => Some(make_builtin_fn_value(BuiltinFn::TypedArray)),
+        "Iterator" => Some(make_builtin_fn_value(BuiltinFn::Iterator)),
         "encodeURIComponent" => Some(methods::make_method_value(MethodId::EncodeURIComponent)),
         "decodeURIComponent" => Some(methods::make_method_value(MethodId::DecodeURIComponent)),
         "encodeURI" => Some(methods::make_method_value(MethodId::EncodeURI)),
@@ -1602,6 +1605,7 @@ fn is_known_global(name: &str) -> bool {
             | "BigInt64Array"
             | "BigUint64Array"
             | "TypedArray"
+            | "Iterator"
             | "globalThis"
             | "AggregateError"
     )
@@ -2252,6 +2256,8 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
         "$$arraybuffer_proto_proxy"
     } else if builtin_id == BuiltinFn::TypedArray as usize {
         "$$typedarray_proto_proxy"
+    } else if builtin_id == BuiltinFn::Iterator as usize {
+        "$$iterator_proto_proxy"
     } else if is_error_builtin(builtin_id) {
         "$$error_proto_proxy"
     } else {
@@ -2595,6 +2601,10 @@ fn resolve_builtin_object_prop(builtin_id: usize, name: &str) -> Option<JsValue>
     if builtin_id == BuiltinFn::TypedArray as usize {
         return resolve_abstract_typed_array_prop(name);
     }
+    // Iterator constructor properties
+    if builtin_id == BuiltinFn::Iterator as usize {
+        return resolve_iterator_prop(name);
+    }
     None
 }
 
@@ -2609,6 +2619,16 @@ fn resolve_abstract_typed_array_prop(name: &str) -> Option<JsValue> {
         "name" => Some(methods::make_string_value("TypedArray")),
         "length" => Some(JsValue::new_int(0)),
         // "prototype" is handled by make_builtin_prototype_proxy in the caller
+        _ => None,
+    }
+}
+
+/// Resolve property access on the `Iterator` constructor.
+fn resolve_iterator_prop(name: &str) -> Option<JsValue> {
+    match name {
+        "name" => Some(methods::make_string_value("Iterator")),
+        "length" => Some(JsValue::new_int(0)),
+        // "prototype" is handled by make_builtin_prototype_proxy
         _ => None,
     }
 }
@@ -10467,6 +10487,7 @@ fn builtin_constructor_length(builtin_id: usize) -> JsValue {
         id if id == BuiltinFn::BigInt64Array as usize => 3,
         id if id == BuiltinFn::BigUint64Array as usize => 3,
         id if id == BuiltinFn::TypedArray as usize => 0,
+        id if id == BuiltinFn::Iterator as usize => 0,
         id if id == BuiltinFn::WeakRef as usize => 1,
         id if id == BuiltinFn::FinalizationRegistry as usize => 1,
         id if id == BuiltinFn::IsNaN as usize => 1,
@@ -10522,6 +10543,7 @@ fn builtin_constructor_name(builtin_id: usize) -> &'static str {
         id if id == BuiltinFn::BigInt64Array as usize => "BigInt64Array",
         id if id == BuiltinFn::BigUint64Array as usize => "BigUint64Array",
         id if id == BuiltinFn::TypedArray as usize => "TypedArray",
+        id if id == BuiltinFn::Iterator as usize => "Iterator",
         id if id == BuiltinFn::WeakRef as usize => "WeakRef",
         id if id == BuiltinFn::FinalizationRegistry as usize => "FinalizationRegistry",
         id if id == BuiltinFn::IsNaN as usize => "isNaN",
