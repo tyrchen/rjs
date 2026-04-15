@@ -2253,6 +2253,8 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
         "$$promise_proto_proxy"
     } else if builtin_id == BuiltinFn::ArrayBuffer as usize {
         "$$arraybuffer_proto_proxy"
+    } else if builtin_id == BuiltinFn::TypedArray as usize {
+        "$$typedarray_proto_proxy"
     } else if is_error_builtin(builtin_id) {
         "$$error_proto_proxy"
     } else {
@@ -2468,6 +2470,40 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
             ("normalize", MethodId::StringNormalize),
             ("codePointAt", MethodId::StringCodePointAt),
         ]
+    } else if builtin_id == BuiltinFn::TypedArray as usize {
+        &[
+            ("set", MethodId::TypedArraySet),
+            ("subarray", MethodId::TypedArraySubarray),
+            ("slice", MethodId::TypedArraySlice),
+            ("fill", MethodId::TypedArrayFill),
+            ("copyWithin", MethodId::TypedArrayCopyWithin),
+            ("indexOf", MethodId::TypedArrayIndexOf),
+            ("lastIndexOf", MethodId::TypedArrayLastIndexOf),
+            ("includes", MethodId::TypedArrayIncludes),
+            ("join", MethodId::TypedArrayJoin),
+            ("reverse", MethodId::TypedArrayReverse),
+            ("forEach", MethodId::TypedArrayForEach),
+            ("keys", MethodId::TypedArrayKeys),
+            ("values", MethodId::TypedArrayValues),
+            ("entries", MethodId::TypedArrayEntries),
+            ("map", MethodId::TypedArrayMap),
+            ("filter", MethodId::TypedArrayFilter),
+            ("reduce", MethodId::TypedArrayReduce),
+            ("reduceRight", MethodId::TypedArrayReduceRight),
+            ("every", MethodId::TypedArrayEvery),
+            ("some", MethodId::TypedArraySome),
+            ("find", MethodId::TypedArrayFind),
+            ("findIndex", MethodId::TypedArrayFindIndex),
+            ("findLast", MethodId::TypedArrayFindLast),
+            ("findLastIndex", MethodId::TypedArrayFindLastIndex),
+            ("sort", MethodId::TypedArraySort),
+            ("toSorted", MethodId::TypedArrayToSorted),
+            ("toReversed", MethodId::TypedArrayToReversed),
+            ("with", MethodId::TypedArrayWith),
+            ("at", MethodId::TypedArrayAt),
+            ("toString", MethodId::TypedArrayToString),
+            ("toLocaleString", MethodId::TypedArrayToLocaleString),
+        ]
     } else if is_error_builtin(builtin_id) {
         &[("toString", MethodId::ErrorToString)]
     } else {
@@ -2575,7 +2611,7 @@ fn resolve_abstract_typed_array_prop(name: &str) -> Option<JsValue> {
         "of" => Some(make_method_value(MethodId::TypedArrayOf)),
         "name" => Some(methods::make_string_value("TypedArray")),
         "length" => Some(JsValue::new_int(0)),
-        "prototype" => None,
+        // "prototype" is handled by make_builtin_prototype_proxy in the caller
         _ => None,
     }
 }
