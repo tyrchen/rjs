@@ -9751,6 +9751,18 @@ fn apply_property_descriptor(
             .get_property_by_name("set")
             .unwrap_or(JsValue::UNDEFINED);
 
+        // Per spec 8.10.5 step 7b/8b: getter/setter must be callable or undefined
+        if has_get && !getter.is_undefined() && !is_callable(getter) {
+            return Err(JsError::Type(
+                "Getter must be a function".into(),
+            ));
+        }
+        if has_set && !setter.is_undefined() && !is_callable(setter) {
+            return Err(JsError::Type(
+                "Setter must be a function".into(),
+            ));
+        }
+
         // If converting from data to accessor, remove the data property
         if existing
             && !obj
