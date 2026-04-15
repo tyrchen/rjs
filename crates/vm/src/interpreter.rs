@@ -2110,15 +2110,22 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
     };
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
-    obj.set_property_by_name(marker.to_owned(), JsValue::TRUE);
+    // Internal marker: non-enumerable, non-configurable.
+    let non_enum = rjs_core::PropertyFlags::from_raw(
+        rjs_core::PropertyFlags::WRITABLE.bits() | rjs_core::PropertyFlags::CONFIGURABLE.bits(),
+    );
+    obj.set_property_with_flags(marker.to_owned(), JsValue::TRUE, non_enum);
     // Set `constructor` on the prototype so `instance.constructor === BuiltinCtor`
     // works when walking the prototype chain (e.g. `[].constructor === Array`).
-    obj.set_property_by_name(
+    // Per spec, constructor is writable + configurable, NOT enumerable.
+    obj.set_property_with_flags(
         "constructor".to_owned(),
         make_builtin_fn_value_usize(builtin_id),
+        non_enum,
     );
     // Populate prototype with method values so that e.g.
     // `Map.prototype.get` resolves to the correct built-in method.
+    // All builtin prototype methods are non-enumerable per spec.
     populate_prototype_methods(&mut obj, builtin_id);
     let val = leak_object(runtime, obj);
     runtime.builtin_prototype_cache.insert(builtin_id, val);
@@ -2304,35 +2311,44 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
         &[]
     };
 
+    // All builtin prototype methods are non-enumerable per spec
+    // (writable + configurable, NOT enumerable).
+    let non_enum = rjs_core::PropertyFlags::from_raw(
+        rjs_core::PropertyFlags::WRITABLE.bits() | rjs_core::PropertyFlags::CONFIGURABLE.bits(),
+    );
     for (name, method_id) in methods {
-        obj.set_property_by_name(name.to_string(), make_method_value(*method_id));
+        obj.set_property_with_flags(name.to_string(), make_method_value(*method_id), non_enum);
     }
     // Set @@iterator (Symbol.iterator) for Array, Set, and Map prototypes.
     // This allows `arr[Symbol.iterator]()` to work and makes these types
     // properly iterable via user-visible Symbol.iterator access.
     let iterator_key = format!("@@symbol_{SYM_ITERATOR}");
     if builtin_id == BuiltinFn::Array as usize {
-        obj.set_property_by_name(
+        obj.set_property_with_flags(
             iterator_key,
             make_method_value(methods::MethodId::ArrayValues),
+            non_enum,
         );
     } else if builtin_id == BuiltinFn::Set as usize {
-        obj.set_property_by_name(
+        obj.set_property_with_flags(
             iterator_key,
             make_method_value(methods::MethodId::SetValues),
+            non_enum,
         );
     } else if builtin_id == BuiltinFn::Map as usize {
-        obj.set_property_by_name(
+        obj.set_property_with_flags(
             iterator_key,
             make_method_value(methods::MethodId::MapEntries),
+            non_enum,
         );
     } else if builtin_id == BuiltinFn::StringFn as usize {
         // String.prototype[Symbol.iterator] produces a string character iterator.
         // Use ArrayValues as a proxy since string iteration is handled by
         // get_iterator directly.
-        obj.set_property_by_name(
+        obj.set_property_with_flags(
             iterator_key,
             make_method_value(methods::MethodId::ArrayValues),
+            non_enum,
         );
     }
 }
@@ -4109,7 +4125,14 @@ fn make_string_value(s: &str) -> JsValue {
 /// Create a new empty JavaScript object and push it onto the stack.
 fn exec_new_object(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result<(), JsError> {
     let shape = rjs_core::Shape::new(None);
-    let obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    // Set __proto__ to Object.prototype so that inherited methods
+    // (e.g. constructor, hasOwnProperty, toString) are accessible.
+    if let Some(obj_proto) = make_builtin_prototype_proxy(BuiltinFn::Object as usize, runtime)
+        && let Some(ptr) = obj_proto.as_ptr()
+    {
+        obj.set_proto(ptr.cast::<JsObject>());
+    }
     state.stack.push(leak_object(runtime, obj));
     Ok(())
 }
