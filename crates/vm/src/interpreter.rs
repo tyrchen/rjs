@@ -9713,8 +9713,48 @@ fn dispatch_object_define_property(
         .ok_or_else(|| JsError::Type("not an object".into()))?;
     let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
 
+    // Functions are objects in JS; materialize FunctionBytecode descriptors
+    // into proper JsObjects so apply_property_descriptor can read their props.
+    let desc_val = if desc_val.tag() == JsTag::FunctionBytecode as i32 {
+        materialize_func_as_object(desc_val, state.globals, runtime)
+    } else {
+        desc_val
+    };
+
     apply_property_descriptor(obj, &prop_name, desc_val, runtime)?;
     Ok(obj_val)
+}
+
+/// Materialize a `FunctionBytecode`-tagged value into a plain `JsObject`.
+///
+/// Functions in rjs store user-defined properties in the globals side-channel
+/// under `$$func_prop:{idx}:{name}`. This helper collects those properties
+/// into a real `JsObject` so that code expecting `&JsObject` (like
+/// `apply_property_descriptor`) can read them uniformly.
+fn materialize_func_as_object(
+    func_val: JsValue,
+    globals: *mut HashMap<String, JsValue>,
+    runtime: &mut JsRuntime,
+) -> JsValue {
+    let func_idx = func_val.as_ptr().map_or(0, |p| p as usize);
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+
+    // Copy user-defined properties from the globals side-channel.
+    let prefix = format!("$$func_prop:{func_idx}:");
+    let g = unsafe { &*globals };
+    let props: Vec<(String, JsValue)> = g
+        .iter()
+        .filter_map(|(k, v)| {
+            k.strip_prefix(&prefix)
+                .map(|name| (name.to_owned(), *v))
+        })
+        .collect();
+    for (name, val) in props {
+        obj.set_property_by_name(name, val);
+    }
+
+    leak_object(runtime, obj)
 }
 
 /// Apply a property descriptor from a JS descriptor object to the target
