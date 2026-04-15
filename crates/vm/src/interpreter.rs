@@ -711,7 +711,7 @@ fn dispatch_op(
         Some(Op::AddBrand) => exec_add_brand(state)?,
         Some(Op::ClassFieldInit) => exec_class_field_init(state, ctx, runtime)?,
         Some(Op::TemplateObject) => exec_template_object(state, runtime)?,
-        Some(Op::ObjectSpread) => exec_object_spread(state)?,
+        Some(Op::ObjectSpread) => exec_object_spread(state, ctx, runtime)?,
         Some(Op::DefineGetter) => exec_define_getter(state)?,
         Some(Op::DefineSetter) => exec_define_setter(state)?,
         Some(Op::DeleteProp) => exec_delete_prop(state)?,
@@ -13893,7 +13893,11 @@ fn exec_delete_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
 
 /// Object spread: copy all own enumerable properties from source to target.
 /// Stack: ... obj src -> ... obj
-fn exec_object_spread(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_object_spread(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let src_val = stack_pop(&mut state.stack)?;
     let obj_val = stack_peek(&state.stack)?;
 
@@ -13917,11 +13921,13 @@ fn exec_object_spread(state: &mut VmState<'_>) -> Result<(), JsError> {
     }
 
     // If source is an object, copy its own enumerable properties.
+    // Per spec (CopyDataProperties), accessor properties have their getters
+    // invoked and the result is stored as a data property.
     if src_val.is_object()
         && let Some(src_ptr) = src_val.as_ptr()
     {
         let src: &JsObject = unsafe { &*src_ptr.cast::<JsObject>() };
-        // Collect key-value pairs first (avoid aliasing issues).
+        // Collect data key-value pairs first (avoid aliasing issues).
         let pairs: Vec<(String, JsValue)> = src
             .simple_props()
             .iter()
@@ -13934,11 +13940,42 @@ fn exec_object_spread(state: &mut VmState<'_>) -> Result<(), JsError> {
             .map(|(k, v)| (k.clone(), *v))
             .collect();
 
+        // Collect accessor keys that need getter invocation
+        let accessor_keys: Vec<(String, JsValue)> = if let Some(acc_iter) = src.accessor_keys() {
+            acc_iter
+                .filter(|k| {
+                    !k.starts_with("$$") && !k.starts_with("@@") && {
+                        let flags = src.get_property_flags(k);
+                        flags.contains(PropertyFlags::ENUMERABLE)
+                            || !src.simple_prop_flags_contains(k)
+                    }
+                })
+                .filter_map(|k| {
+                    src.get_own_accessor(k)
+                        .map(|(getter, _)| (k.clone(), getter))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Invoke getters to get values
+        let mut getter_pairs: Vec<(String, JsValue)> = Vec::new();
+        for (key, getter) in accessor_keys {
+            if !getter.is_undefined() {
+                let val = invoke_callable(getter, src_val, &[], state, ctx, runtime)?;
+                getter_pairs.push((key, val));
+            }
+        }
+
         if let Some(obj_ptr) = obj_val.as_ptr()
             && obj_val.is_object()
         {
             let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
             for (key, value) in pairs {
+                obj.set_property_by_name(key, value);
+            }
+            for (key, value) in getter_pairs {
                 obj.set_property_by_name(key, value);
             }
         }
