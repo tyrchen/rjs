@@ -2177,6 +2177,16 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
         make_builtin_fn_value_usize(builtin_id),
         non_enum,
     );
+    // Per spec, certain prototypes carry internal primitive data:
+    // Number.prototype.[[NumberData]] = +0, Boolean.prototype.[[BooleanData]] = false,
+    // String.prototype.[[StringData]] = ""
+    if builtin_id == BuiltinFn::Number as usize {
+        obj.set_property_by_name("$$primitive_value".to_owned(), JsValue::new_int(0));
+    } else if builtin_id == BuiltinFn::Boolean as usize {
+        obj.set_property_by_name("$$primitive_value".to_owned(), JsValue::FALSE);
+    } else if builtin_id == BuiltinFn::StringFn as usize {
+        obj.set_property_by_name("$$primitive_value".to_owned(), make_string_value(""));
+    }
     // Populate prototype with method values so that e.g.
     // `Map.prototype.get` resolves to the correct built-in method.
     // All builtin prototype methods are non-enumerable per spec.
