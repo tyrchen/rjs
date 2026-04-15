@@ -3035,9 +3035,19 @@ fn to_primitive_hint(
     let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
 
     // 1. Check for Symbol.toPrimitive (stored as @@symbol_4).
-    let exotic_to_prim = obj
-        .get_property_by_name(&format!("@@symbol_{SYM_TO_PRIMITIVE}"))
-        .or_else(|| resolve_object_method(obj, &format!("@@symbol_{SYM_TO_PRIMITIVE}")));
+    let sym_key = format!("@@symbol_{SYM_TO_PRIMITIVE}");
+    // Check accessor property first (e.g. Object.defineProperty with get/set)
+    let exotic_to_prim = if let Some((getter, _setter)) = obj.get_accessor(&sym_key) {
+        if !getter.is_undefined() {
+            let result = invoke_callable(getter, val, &[], state, ctx, runtime)?;
+            Some(result)
+        } else {
+            None
+        }
+    } else {
+        obj.get_property_by_name(&sym_key)
+            .or_else(|| resolve_object_method(obj, &sym_key))
+    };
     if let Some(to_prim_fn) = exotic_to_prim {
         if is_callable(to_prim_fn) {
             let hint_val = make_string_value(hint);
