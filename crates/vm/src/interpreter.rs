@@ -5297,7 +5297,7 @@ fn dispatch_method(
         }
         MethodId::ObjectGetPrototypeOf => dispatch_object_get_prototype_of(args),
         MethodId::ObjectSetPrototypeOf => dispatch_object_set_prototype_of(args),
-        MethodId::ObjectAssign => dispatch_object_assign(args),
+        MethodId::ObjectAssign => dispatch_object_assign(args, state, ctx, runtime),
         MethodId::ObjectIs => dispatch_object_is(args),
         MethodId::ObjectHasOwn => dispatch_object_has_own(args),
         MethodId::ObjectFreeze => dispatch_object_freeze(args),
@@ -10148,7 +10148,12 @@ fn dispatch_object_get_prototype_of(args: &[JsValue]) -> Result<JsValue, JsError
     }
 }
 
-fn dispatch_object_assign(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_object_assign(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !target.is_object() {
         return Err(JsError::Type("Object.assign called on non-object".into()));
@@ -10165,7 +10170,7 @@ fn dispatch_object_assign(args: &[JsValue]) -> Result<JsValue, JsError> {
             && let Some(src_ptr) = source_val.as_ptr()
         {
             let src: &JsObject = unsafe { &*src_ptr.cast::<JsObject>() };
-            // Collect enumerable own properties
+            // Collect enumerable own data properties
             let entries: Vec<(String, JsValue)> = src
                 .simple_props()
                 .iter()
@@ -10177,8 +10182,37 @@ fn dispatch_object_assign(args: &[JsValue]) -> Result<JsValue, JsError> {
                 })
                 .map(|(k, v)| (k.clone(), *v))
                 .collect();
+            // Collect accessor keys to invoke getters
+            let accessor_entries: Vec<(String, JsValue)> =
+                if let Some(acc_iter) = src.accessor_keys() {
+                    acc_iter
+                        .filter(|k| {
+                            !k.starts_with("$$") && !k.starts_with("@@") && {
+                                let flags = src.get_property_flags(k);
+                                flags.contains(PropertyFlags::ENUMERABLE)
+                                    || !src.simple_prop_flags_contains(k)
+                            }
+                        })
+                        .filter_map(|k| {
+                            src.get_own_accessor(k)
+                                .map(|(getter, _)| (k.clone(), getter))
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            let mut getter_pairs: Vec<(String, JsValue)> = Vec::new();
+            for (key, getter) in accessor_entries {
+                if !getter.is_undefined() {
+                    let val = invoke_callable(getter, *source_val, &[], state, ctx, runtime)?;
+                    getter_pairs.push((key, val));
+                }
+            }
             let target_obj: &mut JsObject = unsafe { &mut *target_ptr.cast::<JsObject>() };
             for (key, val) in entries {
+                target_obj.set_property_by_name(key, val);
+            }
+            for (key, val) in getter_pairs {
                 target_obj.set_property_by_name(key, val);
             }
         }
