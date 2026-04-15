@@ -2694,7 +2694,7 @@ fn exec_get_elem(
                 return Ok(());
             }
         }
-        let name = js_value_to_property_key(key);
+        let name = to_property_key(key, state, ctx, runtime)?;
         // Check for accessor property (getter)
         if let Some((getter, _setter)) = obj.get_accessor(&name) {
             if !getter.is_undefined() {
@@ -2809,7 +2809,7 @@ fn exec_set_elem(
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
         // Check for accessor property (setter) first
-        let key_name = js_value_to_property_key(key);
+        let key_name = to_property_key(key, state, ctx, runtime)?;
         if let Some((_getter, setter)) = obj.get_accessor(&key_name) {
             if !setter.is_undefined() {
                 invoke_callable(setter, obj_val, &[val], state, ctx, runtime)?;
@@ -4188,6 +4188,24 @@ fn js_value_to_property_key(key: JsValue) -> String {
         return value_to_string(key);
     }
     "undefined".to_owned()
+}
+
+/// Convert a JS value to a property key, invoking `ToPrimitive` on objects
+/// so that user-defined `toString`/`valueOf` methods are called (ES spec
+/// 7.1.14 `ToPropertyKey`).
+fn to_property_key(
+    key: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<String, JsError> {
+    // Fast path: non-objects don't need ToPrimitive
+    if !key.is_object() || as_symbol(key).is_some() {
+        return Ok(js_value_to_property_key(key));
+    }
+    // Call ToPrimitive with "string" hint
+    let prim = to_primitive_hint(key, "string", state, ctx, runtime)?;
+    Ok(js_value_to_property_key(prim))
 }
 
 fn exec_void(state: &mut VmState<'_>) -> Result<(), JsError> {
