@@ -8470,7 +8470,7 @@ impl<'src> Parser<'src> {
                     self.compile_assign_target(&p.target)?;
                 }
                 if let Some(rest_name) = rest {
-                    self.emit_object_rest(source_slot, properties, rest_name)?;
+                    self.emit_object_rest(source_slot, properties, rest_name, true)?;
                 }
             }
         }
@@ -8811,7 +8811,7 @@ impl<'src> Parser<'src> {
                     self.compile_target_assign(&p.target)?;
                 }
                 if let Some(rest_name) = rest {
-                    self.emit_object_rest(source_slot, properties, rest_name)?;
+                    self.emit_object_rest(source_slot, properties, rest_name, false)?;
                 }
             }
         }
@@ -9268,6 +9268,7 @@ impl<'src> Parser<'src> {
         source_slot: u16,
         excluded_props: &[ObjectPatternProperty],
         rest_name: &str,
+        is_assignment: bool,
     ) -> Result<(), ParseError> {
         // Strategy: result = {}; keys = Object.keys(source);
         // for (i = 0; i < keys.length; i++) {
@@ -9376,13 +9377,21 @@ impl<'src> Parser<'src> {
 
         self.patch_label(exit_label);
 
-        // Assign result to rest_name local
+        // Assign result to rest target.
         self.emit_op(Op::GetLocal);
         self.emit_u16(result_slot);
-        let rest_idx = self.declare_local(rest_name);
-        self.emit_op(Op::SetLocal);
-        self.emit_u16(rest_idx);
-        self.emit_op(Op::Pop);
+        if is_assignment {
+            // For destructuring assignment, use the same variable
+            // resolution as regular assignments (handles globals, closure
+            // vars, and locals correctly).
+            self.compile_assign_target(&BindingTarget::Ident(rest_name.to_owned()))?;
+        } else {
+            // For destructuring declarations, declare a new local.
+            let rest_idx = self.declare_local(rest_name);
+            self.emit_op(Op::SetLocal);
+            self.emit_u16(rest_idx);
+            self.emit_op(Op::Pop);
+        }
         Ok(())
     }
 
