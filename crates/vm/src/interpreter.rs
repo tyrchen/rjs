@@ -6637,12 +6637,11 @@ fn json_stringify_object(
     let keys: Vec<String> = match replacer {
         JsonReplacer::AllowList(list) => list.clone(),
         _ => {
-            // Collect own enumerable string keys, sorted for determinism
-            let mut k: Vec<String> = obj
-                .simple_props()
-                .keys()
-                .filter(|k| !k.starts_with("$$"))
-                .cloned()
+            // Collect own enumerable string keys (data + accessor), sorted
+            let all = obj.own_enumerable_keys();
+            let mut k: Vec<String> = all
+                .into_iter()
+                .filter(|k| !k.starts_with("$$") && !k.starts_with("@@"))
                 .collect();
             k.sort();
             k
@@ -6651,7 +6650,18 @@ fn json_stringify_object(
 
     let mut parts = Vec::new();
     for key in &keys {
-        let mut prop_val = obj.get_property_by_name(key).unwrap_or(JsValue::UNDEFINED);
+        // Get value from data property or invoke getter for accessor property
+        let mut prop_val = if let Some(val) = obj.get_own_property_by_name(key) {
+            val
+        } else if let Some((getter, _)) = obj.get_own_accessor(key) {
+            if !getter.is_undefined() {
+                invoke_callable(getter, holder, &[], state, ctx, runtime)?
+            } else {
+                JsValue::UNDEFINED
+            }
+        } else {
+            obj.get_property_by_name(key).unwrap_or(JsValue::UNDEFINED)
+        };
 
         // If replacer is a function, call it
         if let JsonReplacer::Function(func) = replacer {
