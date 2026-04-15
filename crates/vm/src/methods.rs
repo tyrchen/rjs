@@ -1213,6 +1213,81 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
         }
     }
 
+    // Date.prototype proxy (returned from `Date.prototype` access)
+    if obj.has_own_property_by_name("$$date_proto_proxy")
+        && let Some(v) = resolve_date_method(name)
+    {
+        return Some(v);
+    }
+
+    // Map.prototype proxy (returned from `Map.prototype` access)
+    if obj.has_own_property_by_name("$$map_proto_proxy") {
+        match name {
+            "get" => return Some(make_method_value(MethodId::MapGet)),
+            "set" => return Some(make_method_value(MethodId::MapSet)),
+            "has" => return Some(make_method_value(MethodId::MapHas)),
+            "delete" => return Some(make_method_value(MethodId::MapDelete)),
+            "clear" => return Some(make_method_value(MethodId::MapClear)),
+            "keys" => return Some(make_method_value(MethodId::MapKeys)),
+            "values" => return Some(make_method_value(MethodId::MapValues)),
+            "entries" => return Some(make_method_value(MethodId::MapEntries)),
+            "forEach" => return Some(make_method_value(MethodId::MapForEach)),
+            _ => {}
+        }
+    }
+
+    // Set.prototype proxy (returned from `Set.prototype` access)
+    if obj.has_own_property_by_name("$$set_proto_proxy") {
+        match name {
+            "add" => return Some(make_method_value(MethodId::SetAdd)),
+            "has" => return Some(make_method_value(MethodId::SetHas)),
+            "delete" => return Some(make_method_value(MethodId::SetDelete)),
+            "clear" => return Some(make_method_value(MethodId::SetClear)),
+            "values" | "keys" => return Some(make_method_value(MethodId::SetValues)),
+            "entries" => return Some(make_method_value(MethodId::SetEntries)),
+            "forEach" => return Some(make_method_value(MethodId::SetForEach)),
+            _ => {}
+        }
+    }
+
+    // RegExp.prototype proxy (returned from `RegExp.prototype` access)
+    if obj.has_own_property_by_name("$$regexp_proto_proxy") {
+        match name {
+            "test" => return Some(make_method_value(MethodId::RegExpTest)),
+            "exec" => return Some(make_method_value(MethodId::RegExpExec)),
+            "toString" => return Some(make_method_value(MethodId::RegExpToString)),
+            _ => {}
+        }
+    }
+
+    // Promise.prototype proxy (returned from `Promise.prototype` access)
+    if obj.has_own_property_by_name("$$promise_proto_proxy")
+        && let Some(v) = resolve_promise_instance_method(name)
+    {
+        return Some(v);
+    }
+
+    // WeakMap.prototype proxy (returned from `WeakMap.prototype` access)
+    if obj.has_own_property_by_name("$$weakmap_proto_proxy") {
+        match name {
+            "get" => return Some(make_method_value(MethodId::WeakMapGet)),
+            "set" => return Some(make_method_value(MethodId::WeakMapSet)),
+            "has" => return Some(make_method_value(MethodId::WeakMapHas)),
+            "delete" => return Some(make_method_value(MethodId::WeakMapDelete)),
+            _ => {}
+        }
+    }
+
+    // WeakSet.prototype proxy (returned from `WeakSet.prototype` access)
+    if obj.has_own_property_by_name("$$weakset_proto_proxy") {
+        match name {
+            "add" => return Some(make_method_value(MethodId::WeakSetAdd)),
+            "has" => return Some(make_method_value(MethodId::WeakSetHas)),
+            "delete" => return Some(make_method_value(MethodId::WeakSetDelete)),
+            _ => {}
+        }
+    }
+
     // Promise instance methods (detected via the `$$promise_state` marker)
     if obj.has_own_property_by_name("$$promise_state")
         && let Some(v) = resolve_promise_instance_method(name)
