@@ -692,6 +692,9 @@ struct LoopContext {
     continue_label: Option<u32>,
     /// Optional user-provided label name (for labeled statements).
     name: Option<String>,
+    /// For for-of loops: the local slot holding the iterator object.
+    /// When set, `break` emits `IteratorClose` before jumping.
+    for_of_iter_slot: Option<u16>,
 }
 
 /// Kind of a class element (method, field, accessor, etc.)
@@ -1645,6 +1648,10 @@ impl<'src> Parser<'src> {
         };
 
         if let Some(ctx) = ctx {
+            // If breaking out of a for-of loop, close the iterator.
+            if let Some(iter_slot) = ctx.for_of_iter_slot {
+                self.emit_iterator_close_for_break(iter_slot);
+            }
             if let Some(&(finally_label, needs_pop_catch)) = self.finally_scope_stack.last() {
                 // Break crosses a try/finally boundary: store the actual
                 // target in pending_abrupt_jump, optionally pop the catch
@@ -1758,6 +1765,7 @@ impl<'src> Parser<'src> {
             continue_target: Some(loop_start),
             continue_label: None,
             name: self.pending_label.take(),
+            for_of_iter_slot: None,
         });
 
         self.parse_iteration_body()?;
@@ -1791,6 +1799,7 @@ impl<'src> Parser<'src> {
             continue_target: None,
             continue_label: Some(continue_label),
             name: self.pending_label.take(),
+            for_of_iter_slot: None,
         });
 
         self.parse_iteration_body()?;
@@ -1902,6 +1911,7 @@ impl<'src> Parser<'src> {
             continue_target: None,
             continue_label: Some(continue_label),
             name: self.pending_label.take(),
+            for_of_iter_slot: None,
         });
 
         // Body
@@ -2301,6 +2311,7 @@ impl<'src> Parser<'src> {
             continue_target: None,
             continue_label: Some(continue_label),
             name: self.pending_label.take(),
+            for_of_iter_slot: Some(iter_slot),
         });
 
         self.parse_iteration_body()?;
@@ -2315,7 +2326,6 @@ impl<'src> Parser<'src> {
         self.emit_i32(offset);
 
         self.patch_label(break_label);
-        // Stack is clean here — no extra values to pop.
         Ok(())
     }
 
@@ -2382,6 +2392,7 @@ impl<'src> Parser<'src> {
             continue_target: None,
             continue_label: Some(continue_label),
             name: self.pending_label.take(),
+            for_of_iter_slot: Some(iter_slot),
         });
 
         self.parse_iteration_body()?;
@@ -2395,7 +2406,6 @@ impl<'src> Parser<'src> {
         self.emit_i32(offset);
 
         self.patch_label(break_label);
-        // Stack is clean here — no extra values to pop.
         Ok(())
     }
 
@@ -2477,6 +2487,7 @@ impl<'src> Parser<'src> {
             continue_target: None,
             continue_label: Some(continue_label),
             name: self.pending_label.take(),
+            for_of_iter_slot: None,
         });
 
         self.parse_iteration_body()?;
@@ -2547,6 +2558,7 @@ impl<'src> Parser<'src> {
             continue_target: None,
             continue_label: Some(continue_label),
             name: self.pending_label.take(),
+            for_of_iter_slot: None,
         });
 
         // Parse body.
@@ -2783,6 +2795,7 @@ impl<'src> Parser<'src> {
             continue_target: None, // switch does not support continue
             continue_label: None,
             name: self.pending_label.take(),
+            for_of_iter_slot: None,
         });
 
         // The compilation strategy follows QuickJS: case comparisons and
@@ -5529,6 +5542,7 @@ impl<'src> Parser<'src> {
                 continue_target: None,
                 continue_label: None,
                 name: Some(label_name),
+                for_of_iter_slot: None,
             });
             self.parse_non_lexical_statement()?;
             self.loop_stack.pop();
@@ -9258,6 +9272,47 @@ impl<'src> Parser<'src> {
         self.patch_label(done_label);
 
         self.patch_label(skip_label);
+    }
+
+    /// Emit IteratorClose for a for-of break: call `iter.return()` if it
+    /// exists. This is called when `break` exits a for-of loop, to close
+    /// the iterator per ES2024 14.7.5.13 step 4.b.
+    fn emit_iterator_close_for_break(&mut self, iter_slot: u16) {
+        // Get iter.return
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(iter_slot);
+        let return_idx = self.add_string_constant("return");
+        self.emit_op(Op::GetProp);
+        self.emit_u32(return_idx);
+        // Check if return method exists (is not undefined/null)
+        self.emit_op(Op::Dup);
+        self.emit_op(Op::LoadUndefined);
+        self.emit_op(Op::StrictEq);
+        let no_return_label = self.emit_label();
+        self.emit_op(Op::JumpIfTrue);
+        self.emit_jump_placeholder(no_return_label);
+        // Also check for null
+        self.emit_op(Op::Dup);
+        self.emit_op(Op::LoadNull);
+        self.emit_op(Op::StrictEq);
+        let null_label = self.emit_label();
+        self.emit_op(Op::JumpIfTrue);
+        self.emit_jump_placeholder(null_label);
+        // Call iter.return() with receiver
+        self.emit_op(Op::GetLocal);
+        self.emit_u16(iter_slot);
+        self.emit_op(Op::Swap);
+        self.emit_op(Op::CallMethod);
+        self.emit_u16(0);
+        self.emit_op(Op::Pop);
+        let done_label = self.emit_label();
+        self.emit_op(Op::Jump);
+        self.emit_jump_placeholder(done_label);
+        // No return method: pop the duplicate
+        self.patch_label(no_return_label);
+        self.patch_label(null_label);
+        self.emit_op(Op::Pop);
+        self.patch_label(done_label);
     }
 
     /// Emit code that creates a rest object from `source`, excluding the
