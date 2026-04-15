@@ -4337,6 +4337,7 @@ fn exec_for_in_keys(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result<
 
     for _ in 0..1000 {
         let obj: &JsObject = unsafe { &*current };
+        // Enumerate data properties
         for k in obj.simple_props().keys() {
             if k.starts_with("$$") {
                 continue;
@@ -4357,6 +4358,26 @@ fn exec_for_in_keys(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result<
                 numeric_keys.push(n);
             } else {
                 string_keys.push(k.clone());
+            }
+        }
+        // Enumerate accessor properties (getters/setters)
+        if let Some(acc_keys) = obj.accessor_keys() {
+            for k in acc_keys {
+                if k.starts_with("$$") || k.starts_with("@@") {
+                    continue;
+                }
+                if !seen.insert(k.clone()) {
+                    continue;
+                }
+                let flags = obj.get_property_flags(k);
+                if !flags.contains(PropertyFlags::ENUMERABLE) && obj.simple_prop_flags_contains(k) {
+                    continue;
+                }
+                if let Ok(n) = k.parse::<usize>() {
+                    numeric_keys.push(n);
+                } else {
+                    string_keys.push(k.clone());
+                }
             }
         }
         match obj.get_proto() {

@@ -917,6 +917,11 @@ impl JsObject {
         self.proto = None;
     }
 
+    /// Check if explicit property flags exist for a given key.
+    pub fn simple_prop_flags_contains(&self, name: &str) -> bool {
+        self.simple_prop_flags.contains_key(name)
+    }
+
     /// Get the prototype pointer of this object, if any.
     #[inline]
     pub fn get_proto(&self) -> Option<*mut JsObject> {
