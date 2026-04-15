@@ -305,6 +305,7 @@ impl Interpreter {
             && let Some(err_val) = globals.get("$$test262_failed")
             && !err_val.is_undefined()
         {
+            ctx.throw_exception(*err_val);
             return Err(JsError::Exception);
         }
         result
@@ -4800,8 +4801,10 @@ fn call_parsed_function_with_var_refs(
     if func.is_async {
         return Ok(match result {
             Ok(val) => promise_create_resolved(runtime, val),
-            Err(_) => {
-                let reason = ctx.clear_exception().unwrap_or(JsValue::UNDEFINED);
+            Err(ref e) => {
+                let reason = ctx
+                    .clear_exception()
+                    .unwrap_or_else(|| js_error_to_value(runtime, e));
                 promise_create_rejected(runtime, reason)
             }
         });
@@ -4944,8 +4947,10 @@ fn call_user_function(
     if child_func.is_async {
         return Ok(match result {
             Ok(val) => promise_create_resolved(runtime, val),
-            Err(_) => {
-                let reason = ctx.clear_exception().unwrap_or(JsValue::UNDEFINED);
+            Err(ref e) => {
+                let reason = ctx
+                    .clear_exception()
+                    .unwrap_or_else(|| js_error_to_value(runtime, e));
                 promise_create_rejected(runtime, reason)
             }
         });
@@ -14758,8 +14763,10 @@ fn dispatch_generator_next(
                 let ir = make_iter_result(runtime, v, true);
                 Ok(promise_create_resolved(runtime, ir))
             }
-            Err(_) => {
-                let reason = ctx.clear_exception().unwrap_or(JsValue::UNDEFINED);
+            Err(ref e) => {
+                let reason = ctx
+                    .clear_exception()
+                    .unwrap_or_else(|| js_error_to_value(runtime, e));
                 Ok(promise_create_rejected(runtime, reason))
             }
         }
@@ -14821,8 +14828,10 @@ fn dispatch_generator_return(
                 let ir = make_iter_result(runtime, v, true);
                 Ok(promise_create_resolved(runtime, ir))
             }
-            Err(_) => {
-                let reason = ctx.clear_exception().unwrap_or(JsValue::UNDEFINED);
+            Err(ref e) => {
+                let reason = ctx
+                    .clear_exception()
+                    .unwrap_or_else(|| js_error_to_value(runtime, e));
                 Ok(promise_create_rejected(runtime, reason))
             }
         }
@@ -14877,8 +14886,10 @@ fn dispatch_generator_throw(
                 let ir = make_iter_result(runtime, v, true);
                 Ok(promise_create_resolved(runtime, ir))
             }
-            Err(_) => {
-                let reason = ctx.clear_exception().unwrap_or(JsValue::UNDEFINED);
+            Err(ref e) => {
+                let reason = ctx
+                    .clear_exception()
+                    .unwrap_or_else(|| js_error_to_value(runtime, e));
                 Ok(promise_create_rejected(runtime, reason))
             }
         }
