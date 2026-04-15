@@ -100,6 +100,8 @@ enum BuiltinFn {
     Float64Array = 50,
     BigInt64Array = 51,
     BigUint64Array = 52,
+    /// Abstract %TypedArray% intrinsic -- always throws TypeError when invoked.
+    TypedArray = 53,
     // RegExp constructor
     RegExp = 55,
     // Reflect namespace
@@ -1373,6 +1375,7 @@ fn resolve_builtin_global(name: &str) -> Option<JsValue> {
         "Float64Array" => Some(make_builtin_fn_value(BuiltinFn::Float64Array)),
         "BigInt64Array" => Some(make_builtin_fn_value(BuiltinFn::BigInt64Array)),
         "BigUint64Array" => Some(make_builtin_fn_value(BuiltinFn::BigUint64Array)),
+        "TypedArray" => Some(make_builtin_fn_value(BuiltinFn::TypedArray)),
         "encodeURIComponent" => Some(methods::make_method_value(MethodId::EncodeURIComponent)),
         "decodeURIComponent" => Some(methods::make_method_value(MethodId::DecodeURIComponent)),
         "encodeURI" => Some(methods::make_method_value(MethodId::EncodeURI)),
@@ -1598,6 +1601,7 @@ fn is_known_global(name: &str) -> bool {
             | "Float64Array"
             | "BigInt64Array"
             | "BigUint64Array"
+            | "TypedArray"
             | "globalThis"
             | "AggregateError"
     )
@@ -2493,7 +2497,26 @@ fn resolve_builtin_object_prop(builtin_id: usize, name: &str) -> Option<JsValue>
     if let Some(kind) = TypedArrayKind::from_builtin(builtin_id) {
         return resolve_typed_array_ctor_prop(kind, name);
     }
+    // Abstract %TypedArray% intrinsic properties
+    if builtin_id == BuiltinFn::TypedArray as usize {
+        return resolve_abstract_typed_array_prop(name);
+    }
     None
+}
+
+/// Resolve property access on the abstract `%TypedArray%` intrinsic.
+///
+/// Exposes `from`, `of`, `name`, and `prototype` so that test262 tests
+/// referencing the `TypedArray` global can access its static methods.
+fn resolve_abstract_typed_array_prop(name: &str) -> Option<JsValue> {
+    match name {
+        "from" => Some(make_method_value(MethodId::TypedArrayFrom)),
+        "of" => Some(make_method_value(MethodId::TypedArrayOf)),
+        "name" => Some(methods::make_string_value("TypedArray")),
+        "length" => Some(JsValue::new_int(0)),
+        "prototype" => None,
+        _ => None,
+    }
 }
 
 /// Resolve property access on a TypedArray constructor (e.g., `Uint8Array.from`).
@@ -10163,6 +10186,7 @@ fn builtin_constructor_length(builtin_id: usize) -> JsValue {
         id if id == BuiltinFn::Float64Array as usize => 3,
         id if id == BuiltinFn::BigInt64Array as usize => 3,
         id if id == BuiltinFn::BigUint64Array as usize => 3,
+        id if id == BuiltinFn::TypedArray as usize => 0,
         id if id == BuiltinFn::WeakRef as usize => 1,
         id if id == BuiltinFn::FinalizationRegistry as usize => 1,
         id if id == BuiltinFn::IsNaN as usize => 1,
@@ -10217,6 +10241,7 @@ fn builtin_constructor_name(builtin_id: usize) -> &'static str {
         id if id == BuiltinFn::Float64Array as usize => "Float64Array",
         id if id == BuiltinFn::BigInt64Array as usize => "BigInt64Array",
         id if id == BuiltinFn::BigUint64Array as usize => "BigUint64Array",
+        id if id == BuiltinFn::TypedArray as usize => "TypedArray",
         id if id == BuiltinFn::WeakRef as usize => "WeakRef",
         id if id == BuiltinFn::FinalizationRegistry as usize => "FinalizationRegistry",
         id if id == BuiltinFn::IsNaN as usize => "isNaN",
@@ -11382,6 +11407,12 @@ fn call_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<
             .unwrap_or_else(|| "Invalid Date".to_owned());
             Ok(make_string_value(&s))
         }
+        id if id == BuiltinFn::TypedArray as usize => {
+            // %TypedArray% is an abstract class -- always throws TypeError
+            Err(JsError::Type(
+                "%TypedArray% is not a constructor and cannot be called directly".into(),
+            ))
+        }
         _ => Err(JsError::Type("not a function".into())),
     }
 }
@@ -11786,6 +11817,12 @@ fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<J
             let kind = TypedArrayKind::from_builtin(id)
                 .ok_or_else(|| JsError::Type("invalid typed array kind".into()))?;
             construct_typed_array(runtime, kind, args)
+        }
+        id if id == BuiltinFn::TypedArray as usize => {
+            // %TypedArray% is an abstract class -- always throws TypeError
+            Err(JsError::Type(
+                "%TypedArray% is not a constructor and cannot be called directly".into(),
+            ))
         }
         _ => Err(JsError::Type("not a constructor".into())),
     }
