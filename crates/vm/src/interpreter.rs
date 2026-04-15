@@ -12019,6 +12019,9 @@ fn make_typed_array_view(
         "BYTES_PER_ELEMENT".to_owned(),
         JsValue::new_int(elem_size as i32),
     );
+    // Set Symbol.toStringTag to the constructor name (e.g. "Int32Array")
+    let tag_key = format!("@@symbol_{SYM_TO_STRING_TAG}");
+    obj.set_property_by_name(tag_key, make_string_value(kind.js_name()));
     // Set prototype so `instanceof` works (e.g. `ta.slice() instanceof Int32Array`)
     set_builtin_proto(&mut obj, kind.to_builtin(), runtime);
     leak_object(runtime, obj)
