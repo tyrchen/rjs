@@ -566,6 +566,9 @@ pub enum Op {
     /// not already declared. Used for assignments (not declarations)
     /// inside strict-mode functions.
     SetGlobalStrict = 175,
+    /// Convert TOS to a numeric value (Number or BigInt), preserving BigInt.
+    /// Unlike `Pos` (unary `+`), this does not throw for BigInt.
+    ToNumeric = 176,
 
     /// Halt execution (end of script).
     Halt = 255,
@@ -5971,7 +5974,25 @@ impl<'src> Parser<'src> {
                 self.emit_op(Op::SetProp);
                 self.emit_u32(atom_idx);
             }
-            LhsTarget::PrivateProperty { .. } | LhsTarget::Element { .. } | LhsTarget::Unknown => {
+            LhsTarget::Element { elem_start } => {
+                // Before: [obj_code, key_code, GetElem]
+                // Truncate GetElem, re-emit as:
+                //   [obj_code, key_code] → stack: ..., obj, key
+                //   Dup2 → obj, key, obj, key
+                //   GetElem → obj, key, old_value
+                //   Inc/Dec → obj, key, new_value
+                //   SetElem pushes new_value
+                self.bytecode.truncate(elem_start);
+                self.emit_op(Op::Dup2);
+                self.emit_op(Op::GetElem);
+                if increment {
+                    self.emit_op(Op::Inc);
+                } else {
+                    self.emit_op(Op::Dec);
+                }
+                self.emit_op(Op::SetElem);
+            }
+            LhsTarget::PrivateProperty { .. } | LhsTarget::Unknown => {
                 // Fallback: just emit Inc/Dec without store-back
                 if increment {
                     self.emit_op(Op::Inc);
@@ -6007,8 +6028,8 @@ impl<'src> Parser<'src> {
             LhsTarget::Local(idx) => {
                 // Stack has: old_value
                 // We need: old_value on stack, new_value stored in local
-                // First coerce to number (postfix returns ToNumber(old))
-                self.emit_op(Op::Pos);
+                // First coerce to numeric (postfix returns ToNumeric(old))
+                self.emit_op(Op::ToNumeric);
                 self.emit_op(Op::Dup);
                 if increment {
                     self.emit_op(Op::Inc);
@@ -6018,10 +6039,10 @@ impl<'src> Parser<'src> {
                 self.emit_op(Op::SetLocal);
                 self.emit_u16(idx);
                 self.emit_op(Op::Pop);
-                // Stack: old_value (as number)
+                // Stack: old_value (as numeric)
             }
             LhsTarget::VarRef(idx) => {
-                self.emit_op(Op::Pos);
+                self.emit_op(Op::ToNumeric);
                 self.emit_op(Op::Dup);
                 if increment {
                     self.emit_op(Op::Inc);
@@ -6033,7 +6054,7 @@ impl<'src> Parser<'src> {
                 self.emit_op(Op::Pop);
             }
             LhsTarget::Global(atom_idx) | LhsTarget::WithVar(atom_idx) => {
-                self.emit_op(Op::Pos);
+                self.emit_op(Op::ToNumeric);
                 self.emit_op(Op::Dup);
                 if increment {
                     self.emit_op(Op::Inc);
@@ -6066,8 +6087,8 @@ impl<'src> Parser<'src> {
                 // GetProp → obj, value
                 self.emit_op(Op::GetProp);
                 self.emit_u32(atom_idx);
-                // Pos (coerce to number)
-                self.emit_op(Op::Pos);
+                // ToNumeric (coerce to numeric, preserving BigInt)
+                self.emit_op(Op::ToNumeric);
                 // Stack: obj, old_number. Swap → old_number, obj
                 self.emit_op(Op::Swap);
                 // Re-emit obj_code to push another obj reference

@@ -588,6 +588,7 @@ fn dispatch_op(
         Some(Op::Delete) => exec_delete(state)?,
         Some(Op::Inc) => exec_inc_dec(state, true)?,
         Some(Op::Dec) => exec_inc_dec(state, false)?,
+        Some(Op::ToNumeric) => exec_to_numeric(state, ctx, runtime)?,
         Some(Op::Jump) => exec_jump(state)?,
         Some(Op::JumpIfFalse) => exec_jump_if(state, false)?,
         Some(Op::JumpIfTrue) => exec_jump_if(state, true)?,
@@ -907,6 +908,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         173 => Some(Op::DeclareGlobalVar),
         174 => Some(Op::SilentPop),
         175 => Some(Op::SetGlobalStrict),
+        176 => Some(Op::ToNumeric),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -4075,6 +4077,31 @@ fn exec_pos(
             ));
         }
         state.stack.push(number_value(to_number(a)));
+    }
+    Ok(())
+}
+
+/// `ToNumeric` — convert TOS to a Number or BigInt, preserving BigInt.
+/// Unlike `Pos` (unary `+`), this does not throw for BigInt values.
+fn exec_to_numeric(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let a = stack_pop(&mut state.stack)?;
+    if a.is_number() || a.is_int() || get_bigint_value(a).is_some() {
+        state.stack.push(a);
+    } else {
+        let a = to_primitive_call(a, state, ctx, runtime)?;
+        if get_bigint_value(a).is_some() {
+            state.stack.push(a);
+        } else if a.tag() == JsTag::Symbol as i32 {
+            return Err(JsError::Type(
+                "cannot convert a Symbol value to a number".into(),
+            ));
+        } else {
+            state.stack.push(number_value(to_number(a)));
+        }
     }
     Ok(())
 }
