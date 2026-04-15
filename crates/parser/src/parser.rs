@@ -664,6 +664,8 @@ pub struct ParsedFunction {
     /// no destructuring). Sloppy-mode functions with simple parameters use a
     /// mapped arguments object; all others use an unmapped one.
     pub has_simple_params: bool,
+    /// Whether this is an arrow function (not constructable with `new`).
+    pub is_arrow: bool,
 }
 
 /// Information about a declared local variable.
@@ -1041,6 +1043,7 @@ impl<'src> Parser<'src> {
             closure_vars: Vec::new(),
             captured_locals: Vec::new(),
             has_simple_params: true,
+            is_arrow: false,
         })
     }
 
@@ -3630,6 +3633,7 @@ impl<'src> Parser<'src> {
             closure_vars: std::mem::take(&mut self.current_closure_vars),
             captured_locals: std::mem::take(&mut self.current_captured_locals),
             has_simple_params: true, // updated below if non-simple
+            is_arrow: true,
         };
 
         self.pop_parent_scope(
@@ -3931,6 +3935,7 @@ impl<'src> Parser<'src> {
             closure_vars: std::mem::take(&mut self.current_closure_vars),
             captured_locals: std::mem::take(&mut self.current_captured_locals),
             has_simple_params: simple_params,
+            is_arrow: false,
         };
 
         // Pop the parent scope we pushed when entering this function and
@@ -5018,6 +5023,7 @@ impl<'src> Parser<'src> {
             closure_vars: Vec::new(),
             captured_locals: Vec::new(),
             has_simple_params: true,
+            is_arrow: false,
         };
 
         // Restore outer state
@@ -5110,6 +5116,7 @@ impl<'src> Parser<'src> {
             closure_vars: std::mem::take(&mut self.current_closure_vars),
             captured_locals: std::mem::take(&mut self.current_captured_locals),
             has_simple_params: true, // updated below if non-simple
+            is_arrow: false,
         };
 
         self.pop_parent_scope(
@@ -5268,6 +5275,7 @@ impl<'src> Parser<'src> {
             closure_vars: Vec::new(),
             captured_locals: Vec::new(),
             has_simple_params: true,
+            is_arrow: false,
         };
 
         self.bytecode = outer_bytecode;
@@ -5414,6 +5422,7 @@ impl<'src> Parser<'src> {
             closure_vars: Vec::new(),
             captured_locals: Vec::new(),
             has_simple_params: true,
+            is_arrow: false,
         };
 
         self.bytecode = outer_bytecode;
@@ -7602,6 +7611,7 @@ impl<'src> Parser<'src> {
             closure_vars: std::mem::take(&mut self.current_closure_vars),
             captured_locals: std::mem::take(&mut self.current_captured_locals),
             has_simple_params: true, // updated below if non-simple
+            is_arrow: false,
         };
 
         self.pop_parent_scope(

@@ -2123,9 +2123,7 @@ fn coerce_this_for_call(
 /// to an array prototype method via `.call`/`.apply`.
 fn receiver_as_object(receiver: JsValue) -> Result<&'static JsObject, JsError> {
     if !receiver.is_object() {
-        return Err(JsError::Type(
-            "method called on non-object receiver".into(),
-        ));
+        return Err(JsError::Type("method called on non-object receiver".into()));
     }
     let ptr = receiver
         .as_ptr()
@@ -11325,9 +11323,7 @@ fn call_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<
                 let shape = rjs_core::Shape::new(None);
                 let obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
                 Ok(leak_object(runtime, obj))
-            } else if arg0.is_object()
-                || arg0.tag() == JsTag::FunctionBytecode as i32
-            {
+            } else if arg0.is_object() || arg0.tag() == JsTag::FunctionBytecode as i32 {
                 // Functions are already objects; return as-is
                 Ok(arg0)
             } else {
@@ -13744,6 +13740,11 @@ fn exec_call_new(
 
         // Reified closure used as constructor — call it with a new `this` object
         if func_idx >= CLOSURE_PTR_THRESHOLD {
+            // Arrow functions are not constructable
+            let func = unsafe { resolve_closure_func(func_idx) };
+            if func.is_arrow {
+                return Err(JsError::Type("not a constructor".into()));
+            }
             let proto_val = get_or_create_func_prototype(func_idx, state, runtime);
             let shape = rjs_core::Shape::new(None);
             let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
@@ -13813,6 +13814,10 @@ fn exec_call_new(
             )));
         }
         let child_func = &state.functions[func_idx];
+        // Arrow functions are not constructable
+        if child_func.is_arrow {
+            return Err(JsError::Type("not a constructor".into()));
+        }
 
         let proto_val = get_or_create_func_prototype(func_idx, state, runtime);
         let shape = rjs_core::Shape::new(None);
