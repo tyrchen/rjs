@@ -1736,7 +1736,15 @@ pub fn get_array_length(obj: &JsObject) -> i32 {
         if i <= 0 { 0 } else { i }
     } else if let Some(f) = v.as_float64() {
         to_length_i32(f)
+    } else if let Some(b) = v.as_bool() {
+        // ToLength(true) = 1, ToLength(false) = 0
+        i32::from(b)
+    } else if v.is_string() {
+        // ToLength coerces string to number first
+        let s = js_value_to_rust_string(v);
+        s.trim().parse::<f64>().map_or(0, to_length_i32)
     } else {
+        // null, undefined, and other types all coerce to 0
         0
     }
 }
