@@ -5285,6 +5285,50 @@ fn call_user_function(
     result
 }
 
+/// Return `true` for method IDs whose spec algorithm includes
+/// `RequireObjectCoercible(this)` or `ToObject(this)`, meaning
+/// `null` and `undefined` receivers must be rejected with TypeError.
+///
+/// This is a superset of `needs_to_object` -- it additionally covers
+/// String prototype methods that operate on `ToString(this)` but still
+/// require the receiver to be non-nullish.
+fn requires_object_coercible(m: MethodId) -> bool {
+    needs_to_object(m) || is_string_method(m)
+}
+
+/// Return `true` for String prototype methods.
+fn is_string_method(m: MethodId) -> bool {
+    matches!(
+        m,
+        MethodId::StringCharAt
+            | MethodId::StringCharCodeAt
+            | MethodId::StringIndexOf
+            | MethodId::StringSlice
+            | MethodId::StringToUpperCase
+            | MethodId::StringToLowerCase
+            | MethodId::StringTrim
+            | MethodId::StringSplit
+            | MethodId::StringReplace
+            | MethodId::StringIncludes
+            | MethodId::StringStartsWith
+            | MethodId::StringEndsWith
+            | MethodId::StringSubstring
+            | MethodId::StringLastIndexOf
+            | MethodId::StringRepeat
+            | MethodId::StringPadStart
+            | MethodId::StringPadEnd
+            | MethodId::StringTrimStart
+            | MethodId::StringTrimEnd
+            | MethodId::StringAt
+            | MethodId::StringConcat
+            | MethodId::StringReplaceAll
+            | MethodId::StringSearch
+            | MethodId::StringMatch
+            | MethodId::StringNormalize
+            | MethodId::StringCodePointAt
+    )
+}
+
 /// Return `true` for method IDs whose spec algorithm starts with
 /// "Let O be ? ToObject(this value)".  These methods must accept primitive
 /// receivers (boolean, number, string, symbol) by auto-boxing them.
@@ -5343,9 +5387,16 @@ fn dispatch_method(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    // Per ECMAScript spec, most Array/Object/String prototype methods begin
-    // with "Let O be ? ToObject(this value)".  Convert primitive receivers
-    // (boolean, number, string, symbol) to their wrapper objects so that
+    // Per ECMAScript spec, most prototype methods begin with either
+    // "Let O be ? ToObject(this value)" or "? RequireObjectCoercible(this)".
+    // Both reject null/undefined receivers with TypeError.
+    if requires_object_coercible(method_id) && receiver.is_null_or_undefined() {
+        return Err(JsError::Type(
+            "cannot convert undefined or null to object".into(),
+        ));
+    }
+
+    // Convert primitive receivers to their wrapper objects so that
     // downstream helpers that call `receiver_as_object` succeed.
     let receiver = if needs_to_object(method_id) && !receiver.is_object() {
         to_object_value(runtime, receiver)?
