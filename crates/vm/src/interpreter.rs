@@ -11293,6 +11293,16 @@ fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<J
             let shape = rjs_core::Shape::new(None);
             let mut obj = JsObject::new(shape, rjs_core::CLASS_STRING);
             obj.set_property_by_name("$$primitive_value".to_owned(), make_string_value(&str_val));
+            // String wrapper objects expose indexed character properties and
+            // `length`, matching ECMAScript [[StringData]] semantics.
+            for (i, ch) in str_val.chars().enumerate() {
+                let mut buf = [0u8; 4];
+                let ch_str = ch.encode_utf8(&mut buf);
+                obj.set_property_by_name(i.to_string(), make_string_value(ch_str));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let len = str_val.chars().count() as i32;
+            obj.set_property_by_name("length".to_owned(), JsValue::new_int(len));
             set_builtin_proto(&mut obj, BuiltinFn::StringFn as usize, runtime);
             Ok(leak_object(runtime, obj))
         }
