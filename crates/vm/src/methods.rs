@@ -1740,9 +1740,36 @@ pub fn get_array_length(obj: &JsObject) -> i32 {
         // ToLength(true) = 1, ToLength(false) = 0
         i32::from(b)
     } else if v.is_string() {
-        // ToLength coerces string to number first
+        // ToLength coerces string to number first (including hex literals)
         let s = js_value_to_rust_string(v);
-        s.trim().parse::<f64>().map_or(0, to_length_i32)
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            0
+        } else if let Some(rest) = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+        {
+            i64::from_str_radix(rest, 16).map_or(0, |n| to_length_i32(n as f64))
+        } else {
+            trimmed.parse::<f64>().map_or(0, to_length_i32)
+        }
+    } else if v.is_object() {
+        // Object with $$primitive_value (Number/Boolean wrappers)
+        if let Some(ptr) = v.as_ptr() {
+            let len_obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+            if let Some(prim) = len_obj.get_property_by_name("$$primitive_value") {
+                if let Some(i) = prim.as_int() {
+                    return if i <= 0 { 0 } else { i };
+                }
+                if let Some(f) = prim.as_float64() {
+                    return to_length_i32(f);
+                }
+                if let Some(b) = prim.as_bool() {
+                    return i32::from(b);
+                }
+            }
+        }
+        0
     } else {
         // null, undefined, and other types all coerce to 0
         0
