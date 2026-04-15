@@ -4768,7 +4768,7 @@ fn dispatch_any_callable(
         if func_idx >= BUILTIN_FN_MARKER {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             if builtin_id == BuiltinFn::Eval as usize {
-                let result = call_eval(&args, state.globals, ctx, runtime)?;
+                let result = call_eval(&args, state.globals, state.this_val, &state.with_stack, ctx, runtime)?;
                 state.stack.push(result);
                 return Ok(());
             }
@@ -4868,7 +4868,7 @@ fn exec_call(
         if func_idx >= BUILTIN_FN_MARKER {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             if builtin_id == BuiltinFn::Eval as usize {
-                let result = call_eval(&args, state.globals, ctx, runtime)?;
+                let result = call_eval(&args, state.globals, state.this_val, &state.with_stack, ctx, runtime)?;
                 state.stack.push(result);
                 return Ok(());
             }
@@ -11329,6 +11329,8 @@ fn convert_to_bigint(val: JsValue) -> Result<JsValue, JsError> {
 fn call_eval(
     args: &[JsValue],
     globals: *mut HashMap<String, JsValue>,
+    caller_this: JsValue,
+    caller_with_stack: &[JsValue],
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
@@ -11362,8 +11364,8 @@ fn call_eval(
         last_pop: JsValue::UNDEFINED,
         functions: &func.functions,
         globals,
-        this_val: JsValue::UNDEFINED,
-        with_stack: Vec::new(),
+        this_val: caller_this,
+        with_stack: caller_with_stack.to_vec(),
         last_prop_receiver: JsValue::UNDEFINED,
         kind: FrameKind::Script,
         suspended: false,
@@ -14080,7 +14082,7 @@ fn exec_call_spread(
         if func_idx >= BUILTIN_FN_MARKER {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             if builtin_id == BuiltinFn::Eval as usize {
-                let result = call_eval(&args, state.globals, ctx, runtime)?;
+                let result = call_eval(&args, state.globals, state.this_val, &state.with_stack, ctx, runtime)?;
                 state.stack.push(result);
                 return Ok(());
             }
