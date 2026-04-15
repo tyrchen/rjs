@@ -2371,6 +2371,8 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
             ("normalize", MethodId::StringNormalize),
             ("codePointAt", MethodId::StringCodePointAt),
         ]
+    } else if is_error_builtin(builtin_id) {
+        &[("toString", MethodId::ErrorToString)]
     } else {
         &[]
     };
@@ -5285,6 +5287,7 @@ fn dispatch_method(
         MethodId::ToString => dispatch_to_string(receiver),
         MethodId::BooleanToString => dispatch_boolean_to_string(receiver),
         MethodId::StringWrapperToString => dispatch_string_wrapper_to_string(receiver),
+        MethodId::ErrorToString => dispatch_error_to_string(receiver),
         MethodId::ValueOf => Ok(dispatch_value_of(receiver)),
         MethodId::HasOwnProperty => dispatch_has_own_property(receiver, args),
         MethodId::ArrayPush => dispatch_array_push(receiver, args),
@@ -7293,22 +7296,6 @@ fn dispatch_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
     {
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
 
-        // Error objects: return "name: message"
-        if obj.class_id() == rjs_core::CLASS_ERROR {
-            let name = obj
-                .get_property_by_name("name")
-                .map_or_else(|| "Error".to_owned(), value_to_string);
-            let msg = obj
-                .get_property_by_name("message")
-                .filter(|v| !v.is_undefined())
-                .map(value_to_string);
-            return if let Some(m) = msg {
-                Ok(make_string_value(&format!("{name}: {m}")))
-            } else {
-                Ok(make_string_value(&name))
-            };
-        }
-
         // Check for Symbol.toStringTag property
         let tag_key = format!("@@symbol_{SYM_TO_STRING_TAG}");
         if let Some(tag_val) = obj.get_property_by_name(&tag_key)
@@ -7333,19 +7320,11 @@ fn dispatch_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
         } else if class == rjs_core::CLASS_BOOLEAN {
             "Boolean"
         } else if class == rjs_core::CLASS_ERROR {
-            // Error objects: return "name: message" (not "[object Error]")
-            let name = obj
-                .get_property_by_name("name")
-                .map_or_else(|| "Error".to_owned(), value_to_string);
-            let msg = obj
-                .get_property_by_name("message")
-                .filter(|v| !v.is_undefined())
-                .map(value_to_string);
-            return if let Some(m) = msg {
-                Ok(make_string_value(&format!("{name}: {m}")))
-            } else {
-                Ok(make_string_value(&name))
-            };
+            "Error"
+        } else if obj.has_own_property_by_name("$$map_data") {
+            "Map"
+        } else if obj.has_own_property_by_name("$$set_data") {
+            "Set"
         } else if obj.has_own_property_by_name("$$is_arguments") {
             "Arguments"
         } else if obj.has_own_property_by_name("$$closure_func_ptr")
@@ -7399,6 +7378,35 @@ fn dispatch_string_wrapper_to_string(receiver: JsValue) -> Result<JsValue, JsErr
     Err(JsError::Type(
         "String.prototype.toString requires a String".into(),
     ))
+}
+
+/// `Error.prototype.toString()` - returns "name: message" format.
+fn dispatch_error_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
+    if receiver.is_object()
+        && let Some(ptr) = receiver.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        let name = obj
+            .get_property_by_name("name")
+            .filter(|v| !v.is_undefined())
+            .map_or_else(|| "Error".to_owned(), value_to_string);
+        let msg = obj
+            .get_property_by_name("message")
+            .filter(|v| !v.is_undefined())
+            .map(value_to_string);
+        return if let Some(m) = msg {
+            if name.is_empty() {
+                Ok(make_string_value(&m))
+            } else {
+                Ok(make_string_value(&format!("{name}: {m}")))
+            }
+        } else if name.is_empty() {
+            Ok(make_string_value(""))
+        } else {
+            Ok(make_string_value(&name))
+        };
+    }
+    Err(JsError::Type("not an Error object".into()))
 }
 
 fn dispatch_value_of(receiver: JsValue) -> JsValue {

@@ -359,6 +359,7 @@ pub enum MethodId {
     // Type-specific toString methods (distinct from Object.prototype.toString)
     BooleanToString = 830,
     StringWrapperToString = 831,
+    ErrorToString = 832,
 }
 
 /// Return the JavaScript name and expected argument count for a built-in
@@ -695,6 +696,7 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::ReflectSetPrototypeOf => ("setPrototypeOf", 2),
         MethodId::BooleanToString => ("toString", 0),
         MethodId::StringWrapperToString => ("toString", 0),
+        MethodId::ErrorToString => ("toString", 0),
     }
 }
 
@@ -1016,6 +1018,7 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         822 => Some(MethodId::ReflectSetPrototypeOf),
         830 => Some(MethodId::BooleanToString),
         831 => Some(MethodId::StringWrapperToString),
+        832 => Some(MethodId::ErrorToString),
         _ => None,
     }
 }
@@ -1280,6 +1283,11 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
             "unregister" => return Some(make_method_value(MethodId::FinRegUnregister)),
             _ => {}
         }
+    }
+
+    // Error instance methods
+    if obj.class_id() == CLASS_ERROR && name == "toString" {
+        return Some(make_method_value(MethodId::ErrorToString));
     }
 
     // RegExp instance methods
