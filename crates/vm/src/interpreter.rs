@@ -4341,13 +4341,16 @@ fn exec_for_in_keys(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result<
             if k.starts_with("$$") {
                 continue;
             }
+            // Always mark the key as seen so that non-enumerable own
+            // properties shadow enumerable prototype properties (spec
+            // §14.7.5.9 EnumerateObjectProperties).
+            if !seen.insert(k.clone()) {
+                continue;
+            }
             if !obj
                 .get_property_flags(k)
                 .contains(PropertyFlags::ENUMERABLE)
             {
-                continue;
-            }
-            if !seen.insert(k.clone()) {
                 continue;
             }
             if let Ok(n) = k.parse::<usize>() {
