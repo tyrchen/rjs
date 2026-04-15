@@ -10904,13 +10904,16 @@ fn dispatch_number_to_fixed(receiver: JsValue, args: &[JsValue]) -> Result<JsVal
     let num = get_number_value(receiver);
     let digits_arg = args.first().copied().unwrap_or(JsValue::new_int(0));
     let digits_f = to_number(digits_arg);
-    if !(0.0..=100.0).contains(&digits_f) {
+    // ToInteger(NaN) → 0, ToInteger(+/-0) → 0
+    #[allow(clippy::cast_possible_truncation)]
+    let digits_i = if digits_f.is_nan() { 0 } else { digits_f as i64 };
+    if !(0..=100).contains(&digits_i) {
         return Err(JsError::Range(
             "toFixed() digits argument must be between 0 and 100".into(),
         ));
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let digits = digits_f as usize;
+    #[allow(clippy::cast_sign_loss)]
+    let digits = digits_i as usize;
     if num.is_nan() {
         return Ok(make_string_value("NaN"));
     }
@@ -10943,11 +10946,16 @@ fn dispatch_number_to_exponential(receiver: JsValue, args: &[JsValue]) -> Result
         // No argument: let Rust determine the minimum digits
         let result = format!("{num:e}");
         // Rust formats as "1.23e4" but JS wants "1.23e+4"
-        let result = result
-            .replace("e-", "e-MINUS-")
-            .replace('e', "e+")
-            .replace("e+MINUS+", "e-MINUS-")
-            .replace("e-MINUS-", "e-");
+        let result = if let Some(pos) = result.find('e') {
+            let (mantissa, exp) = result.split_at(pos);
+            if exp.starts_with("e-") {
+                result
+            } else {
+                format!("{mantissa}e+{}", &exp[1..])
+            }
+        } else {
+            result
+        };
         Ok(make_string_value(&result))
     } else {
         let frac_f = to_number(frac_arg);
@@ -10959,11 +10967,16 @@ fn dispatch_number_to_exponential(receiver: JsValue, args: &[JsValue]) -> Result
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let frac = frac_f as usize;
         let result = format!("{num:.frac$e}");
-        let result = result
-            .replace("e-", "e-MINUS-")
-            .replace('e', "e+")
-            .replace("e+MINUS+", "e-MINUS-")
-            .replace("e-MINUS-", "e-");
+        let result = if let Some(pos) = result.find('e') {
+            let (mantissa, exp) = result.split_at(pos);
+            if exp.starts_with("e-") {
+                result
+            } else {
+                format!("{mantissa}e+{}", &exp[1..])
+            }
+        } else {
+            result
+        };
         Ok(make_string_value(&result))
     }
 }
@@ -11080,13 +11093,16 @@ fn dispatch_number_to_precision(receiver: JsValue, args: &[JsValue]) -> Result<J
         return Ok(make_string_value(&number_to_display_string(num)));
     }
     let prec_f = to_number(args[0]);
-    if !(1.0..=100.0).contains(&prec_f) {
+    // ToIntegerOrInfinity: NaN → 0
+    #[allow(clippy::cast_possible_truncation)]
+    let prec_i = if prec_f.is_nan() { 0 } else { prec_f as i64 };
+    if !(1..=100).contains(&prec_i) {
         return Err(JsError::Range(
             "toPrecision() argument must be between 1 and 100".into(),
         ));
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let prec = prec_f as usize;
+    #[allow(clippy::cast_sign_loss)]
+    let prec = prec_i as usize;
     if num.is_nan() {
         return Ok(make_string_value("NaN"));
     }
