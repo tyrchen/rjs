@@ -7402,7 +7402,22 @@ fn dispatch_array_index_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValu
     let search = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
     let elements = collect_array_elements(obj);
-    for (i, elem) in elements.iter().enumerate() {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let len = elements.len() as i32;
+    let from_index = if args.len() >= 2 {
+        let raw = value_to_number(args[1]);
+        if raw.is_nan() {
+            0
+        } else {
+            #[allow(clippy::cast_possible_truncation)]
+            let idx = raw as i32;
+            if idx < 0 { (len + idx).max(0) } else { idx }
+        }
+    } else {
+        0
+    };
+    #[allow(clippy::cast_sign_loss)]
+    for (i, elem) in elements.iter().enumerate().skip(from_index as usize) {
         if strict_equal(*elem, search) {
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             return Ok(JsValue::new_int(i as i32));
@@ -7415,7 +7430,22 @@ fn dispatch_array_includes(receiver: JsValue, args: &[JsValue]) -> Result<JsValu
     let search = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
     let elements = collect_array_elements(obj);
-    for elem in &elements {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let len = elements.len() as i32;
+    let from_index = if args.len() >= 2 {
+        let raw = value_to_number(args[1]);
+        if raw.is_nan() {
+            0
+        } else {
+            #[allow(clippy::cast_possible_truncation)]
+            let idx = raw as i32;
+            if idx < 0 { (len + idx).max(0) } else { idx }
+        }
+    } else {
+        0
+    };
+    #[allow(clippy::cast_sign_loss)]
+    for elem in elements.iter().skip(from_index as usize) {
         if strict_equal(*elem, search) {
             return Ok(JsValue::TRUE);
         }
