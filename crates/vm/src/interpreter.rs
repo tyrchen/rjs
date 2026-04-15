@@ -1927,7 +1927,7 @@ fn exec_get_prop(
         if name == "toString" {
             state
                 .stack
-                .push(methods::make_method_value(MethodId::ToString));
+                .push(methods::make_method_value(MethodId::BooleanToString));
         } else if name == "valueOf" {
             state
                 .stack
@@ -5278,6 +5278,8 @@ fn dispatch_method(
     };
     match method_id {
         MethodId::ToString => dispatch_to_string(receiver),
+        MethodId::BooleanToString => dispatch_boolean_to_string(receiver),
+        MethodId::StringWrapperToString => dispatch_string_wrapper_to_string(receiver),
         MethodId::ValueOf => Ok(dispatch_value_of(receiver)),
         MethodId::HasOwnProperty => dispatch_has_own_property(receiver, args),
         MethodId::ArrayPush => dispatch_array_push(receiver, args),
@@ -7253,6 +7255,20 @@ fn dispatch_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
     if receiver.is_undefined() {
         return Ok(make_string_value("[object Undefined]"));
     }
+    // Primitives: Object.prototype.toString.call(primitive) returns
+    // [object Boolean], [object Number], [object String] per spec.
+    if receiver.is_bool() {
+        return Ok(make_string_value("[object Boolean]"));
+    }
+    if receiver.is_int() || receiver.is_float64() {
+        return Ok(make_string_value("[object Number]"));
+    }
+    if receiver.is_string() {
+        return Ok(make_string_value("[object String]"));
+    }
+    if receiver.is_symbol() {
+        return Ok(make_string_value("[object Symbol]"));
+    }
     // Handle built-in namespace objects (Math, JSON, etc.) that are stored
     // as BuiltinFn values rather than real JsObject instances.
     if receiver.tag() == JsTag::FunctionBytecode as i32 {
@@ -7288,11 +7304,6 @@ fn dispatch_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
             };
         }
 
-        // Check for $$primitive_value (wrapper objects)
-        if let Some(prim) = obj.get_own_property_by_name("$$primitive_value") {
-            return Ok(methods::make_string_value(&value_to_string(prim)));
-        }
-
         // Check for Symbol.toStringTag property
         let tag_key = format!("@@symbol_{SYM_TO_STRING_TAG}");
         if let Some(tag_val) = obj.get_property_by_name(&tag_key)
@@ -7302,7 +7313,7 @@ fn dispatch_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
             return Ok(make_string_value(&format!("[object {tag}]")));
         }
 
-        // Default object toString
+        // Object.prototype.toString returns "[object Type]" based on class
         let class = obj.class_id();
         let tag = if class == rjs_core::CLASS_ARRAY {
             "Array"
@@ -7310,12 +7321,79 @@ fn dispatch_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
             "Date"
         } else if class == rjs_core::CLASS_REGEXP {
             "RegExp"
+        } else if class == rjs_core::CLASS_STRING {
+            "String"
+        } else if class == rjs_core::CLASS_NUMBER {
+            "Number"
+        } else if class == rjs_core::CLASS_BOOLEAN {
+            "Boolean"
+        } else if class == rjs_core::CLASS_ERROR {
+            // Error objects: return "name: message" (not "[object Error]")
+            let name = obj
+                .get_property_by_name("name")
+                .map_or_else(|| "Error".to_owned(), value_to_string);
+            let msg = obj
+                .get_property_by_name("message")
+                .filter(|v| !v.is_undefined())
+                .map(value_to_string);
+            return if let Some(m) = msg {
+                Ok(make_string_value(&format!("{name}: {m}")))
+            } else {
+                Ok(make_string_value(&name))
+            };
+        } else if obj.has_own_property_by_name("$$is_arguments") {
+            "Arguments"
+        } else if obj.has_own_property_by_name("$$closure_func_ptr")
+            || obj.has_own_property_by_name("$$class_func_ptr")
+            || obj.has_own_property_by_name("$$bound_target")
+        {
+            "Function"
         } else {
             "Object"
         };
         return Ok(make_string_value(&format!("[object {tag}]")));
     }
     Ok(methods::make_string_value(&value_to_string(receiver)))
+}
+
+/// `Boolean.prototype.toString()` - returns "true" or "false".
+fn dispatch_boolean_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
+    if let Some(b) = receiver.as_bool() {
+        return Ok(make_string_value(if b { "true" } else { "false" }));
+    }
+    if receiver.is_object()
+        && let Some(ptr) = receiver.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(prim) = obj.get_own_property_by_name("$$primitive_value")
+            && let Some(b) = prim.as_bool()
+        {
+            return Ok(make_string_value(if b { "true" } else { "false" }));
+        }
+    }
+    Err(JsError::Type(
+        "Boolean.prototype.toString requires a Boolean".into(),
+    ))
+}
+
+/// `String.prototype.toString()` - returns the string value.
+fn dispatch_string_wrapper_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
+    if receiver.is_string() {
+        return Ok(receiver);
+    }
+    if receiver.is_object()
+        && let Some(ptr) = receiver.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(prim) = obj.get_own_property_by_name("$$primitive_value")
+            && prim.is_string()
+        {
+            return Ok(prim);
+        }
+    }
+    Err(JsError::Type(
+        "String.prototype.toString requires a String".into(),
+    ))
 }
 
 fn dispatch_value_of(receiver: JsValue) -> JsValue {

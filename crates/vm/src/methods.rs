@@ -356,6 +356,9 @@ pub enum MethodId {
     ReflectPreventExtensions = 820,
     ReflectSet = 821,
     ReflectSetPrototypeOf = 822,
+    // Type-specific toString methods (distinct from Object.prototype.toString)
+    BooleanToString = 830,
+    StringWrapperToString = 831,
 }
 
 /// Return the JavaScript name and expected argument count for a built-in
@@ -690,6 +693,8 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::ReflectPreventExtensions => ("preventExtensions", 1),
         MethodId::ReflectSet => ("set", 3),
         MethodId::ReflectSetPrototypeOf => ("setPrototypeOf", 2),
+        MethodId::BooleanToString => ("toString", 0),
+        MethodId::StringWrapperToString => ("toString", 0),
     }
 }
 
@@ -1009,6 +1014,8 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         820 => Some(MethodId::ReflectPreventExtensions),
         821 => Some(MethodId::ReflectSet),
         822 => Some(MethodId::ReflectSetPrototypeOf),
+        830 => Some(MethodId::BooleanToString),
+        831 => Some(MethodId::StringWrapperToString),
         _ => None,
     }
 }
@@ -1055,7 +1062,7 @@ pub fn resolve_string_method(val: JsValue, name: &str) -> Option<JsValue> {
         "codePointAt" => Some(make_method_value(MethodId::StringCodePointAt)),
         "localeCompare" => Some(make_method_value(MethodId::StringLocaleCompare)),
         "substr" => Some(make_method_value(MethodId::StringSubstr)),
-        "toString" => Some(make_method_value(MethodId::ToString)),
+        "toString" => Some(make_method_value(MethodId::StringWrapperToString)),
         "valueOf" => Some(make_method_value(MethodId::ValueOf)),
         _ => None,
     }
@@ -1092,7 +1099,7 @@ fn resolve_string_method_name(name: &str) -> Option<JsValue> {
         "codePointAt" => Some(make_method_value(MethodId::StringCodePointAt)),
         "localeCompare" => Some(make_method_value(MethodId::StringLocaleCompare)),
         "substr" => Some(make_method_value(MethodId::StringSubstr)),
-        "toString" => Some(make_method_value(MethodId::ToString)),
+        "toString" => Some(make_method_value(MethodId::StringWrapperToString)),
         "valueOf" => Some(make_method_value(MethodId::ValueOf)),
         _ => None,
     }
@@ -1194,10 +1201,10 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
         return Some(v);
     }
 
-    // Boolean.prototype proxy: only toString / valueOf are relevant.
+    // Boolean.prototype proxy: toString returns "true"/"false", not "[object Boolean]"
     if obj.has_own_property_by_name("$$boolean_proto_proxy") {
         match name {
-            "toString" => return Some(make_method_value(MethodId::ToString)),
+            "toString" => return Some(make_method_value(MethodId::BooleanToString)),
             "valueOf" => return Some(make_method_value(MethodId::ValueOf)),
             _ => {}
         }
