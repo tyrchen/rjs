@@ -1029,8 +1029,12 @@ pub fn resolve_string_method(val: JsValue, name: &str) -> Option<JsValue> {
         "indexOf" => Some(make_method_value(MethodId::StringIndexOf)),
         "slice" => Some(make_method_value(MethodId::StringSlice)),
         "substring" => Some(make_method_value(MethodId::StringSubstring)),
-        "toUpperCase" => Some(make_method_value(MethodId::StringToUpperCase)),
-        "toLowerCase" => Some(make_method_value(MethodId::StringToLowerCase)),
+        "toUpperCase" | "toLocaleUpperCase" => {
+            Some(make_method_value(MethodId::StringToUpperCase))
+        }
+        "toLowerCase" | "toLocaleLowerCase" => {
+            Some(make_method_value(MethodId::StringToLowerCase))
+        }
         "trim" => Some(make_method_value(MethodId::StringTrim)),
         "split" => Some(make_method_value(MethodId::StringSplit)),
         "replace" => Some(make_method_value(MethodId::StringReplace)),
@@ -1066,8 +1070,12 @@ fn resolve_string_method_name(name: &str) -> Option<JsValue> {
         "indexOf" => Some(make_method_value(MethodId::StringIndexOf)),
         "slice" => Some(make_method_value(MethodId::StringSlice)),
         "substring" => Some(make_method_value(MethodId::StringSubstring)),
-        "toUpperCase" => Some(make_method_value(MethodId::StringToUpperCase)),
-        "toLowerCase" => Some(make_method_value(MethodId::StringToLowerCase)),
+        "toUpperCase" | "toLocaleUpperCase" => {
+            Some(make_method_value(MethodId::StringToUpperCase))
+        }
+        "toLowerCase" | "toLocaleLowerCase" => {
+            Some(make_method_value(MethodId::StringToLowerCase))
+        }
         "trim" => Some(make_method_value(MethodId::StringTrim)),
         "split" => Some(make_method_value(MethodId::StringSplit)),
         "replace" => Some(make_method_value(MethodId::StringReplace)),
