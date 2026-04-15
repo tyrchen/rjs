@@ -5431,7 +5431,7 @@ fn dispatch_method(
         MethodId::ObjectGetOwnPropertyNames => {
             dispatch_object_get_own_property_names(runtime, args)
         }
-        MethodId::ObjectGetPrototypeOf => dispatch_object_get_prototype_of(args),
+        MethodId::ObjectGetPrototypeOf => dispatch_object_get_prototype_of(args, runtime),
         MethodId::ObjectSetPrototypeOf => dispatch_object_set_prototype_of(args),
         MethodId::ObjectAssign => dispatch_object_assign(args, state, ctx, runtime),
         MethodId::ObjectIs => dispatch_object_is(args),
@@ -10623,8 +10623,25 @@ fn dispatch_is_prototype_of(receiver: JsValue, args: &[JsValue]) -> Result<JsVal
     }
 }
 
-fn dispatch_object_get_prototype_of(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_object_get_prototype_of(
+    args: &[JsValue],
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    // Functions (FunctionBytecode tag) are objects per spec — their
+    // [[Prototype]] is Function.prototype.
+    if obj_val.tag() == JsTag::FunctionBytecode as i32 {
+        let idx = obj_val.as_ptr().map_or(0, |p| p as usize);
+        // Built-in namespace objects (Math, JSON, etc.) have their
+        // [[Prototype]] as Object.prototype.
+        let is_builtin_namespace = (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&idx);
+        let builtin_id = if is_builtin_namespace {
+            BuiltinFn::Object as usize
+        } else {
+            BuiltinFn::Function as usize
+        };
+        return Ok(make_builtin_prototype_proxy(builtin_id, runtime).unwrap_or(JsValue::NULL));
+    }
     if !obj_val.is_object() {
         return Ok(JsValue::NULL);
     }
