@@ -10580,8 +10580,22 @@ fn call_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<
         id if id == BuiltinFn::ParseInt as usize => call_parse_int(args),
         id if id == BuiltinFn::ParseFloat as usize => call_parse_float(arg0),
         id if id == BuiltinFn::Boolean as usize => Ok(JsValue::new_bool(is_truthy(arg0))),
-        id if id == BuiltinFn::Number as usize => Ok(number_value(to_number(arg0))),
-        id if id == BuiltinFn::StringFn as usize => Ok(make_string_value(&to_string(arg0))),
+        id if id == BuiltinFn::Number as usize => {
+            // Number() with no arguments returns +0
+            if args.is_empty() {
+                Ok(JsValue::new_int(0))
+            } else {
+                Ok(number_value(to_number(arg0)))
+            }
+        }
+        id if id == BuiltinFn::StringFn as usize => {
+            // String() with no arguments returns ""
+            if args.is_empty() {
+                Ok(make_string_value(""))
+            } else {
+                Ok(make_string_value(&to_string(arg0)))
+            }
+        }
         id if id == BuiltinFn::Object as usize => {
             // Object() as function: converts to object or creates empty object
             if arg0.is_null_or_undefined() {
@@ -10964,24 +10978,28 @@ fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<J
             Ok(leak_object(runtime, obj))
         }
         id if id == BuiltinFn::Number as usize => {
-            let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+            // new Number() with no arguments wraps +0, not NaN
+            let num_val = if args.is_empty() {
+                0.0
+            } else {
+                to_number(args[0])
+            };
             let shape = rjs_core::Shape::new(None);
             let mut obj = JsObject::new(shape, rjs_core::CLASS_NUMBER);
-            obj.set_property_by_name(
-                "$$primitive_value".to_owned(),
-                number_value(to_number(arg0)),
-            );
+            obj.set_property_by_name("$$primitive_value".to_owned(), number_value(num_val));
             set_builtin_proto(&mut obj, BuiltinFn::Number as usize, runtime);
             Ok(leak_object(runtime, obj))
         }
         id if id == BuiltinFn::StringFn as usize => {
-            let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+            // new String() with no arguments wraps "", not "undefined"
+            let str_val = if args.is_empty() {
+                String::new()
+            } else {
+                to_string(args[0])
+            };
             let shape = rjs_core::Shape::new(None);
             let mut obj = JsObject::new(shape, rjs_core::CLASS_STRING);
-            obj.set_property_by_name(
-                "$$primitive_value".to_owned(),
-                make_string_value(&to_string(arg0)),
-            );
+            obj.set_property_by_name("$$primitive_value".to_owned(), make_string_value(&str_val));
             set_builtin_proto(&mut obj, BuiltinFn::StringFn as usize, runtime);
             Ok(leak_object(runtime, obj))
         }
