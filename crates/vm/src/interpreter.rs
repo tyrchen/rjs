@@ -2271,6 +2271,7 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
             ("toString", MethodId::NumberToStringRadix),
             ("valueOf", MethodId::ValueOf),
             ("toPrecision", MethodId::NumberToPrecision),
+            ("toExponential", MethodId::NumberToExponential),
         ]
     } else if builtin_id == BuiltinFn::StringFn as usize {
         &[
@@ -5258,6 +5259,7 @@ fn dispatch_method(
         MethodId::NumberToFixed => dispatch_number_to_fixed(receiver, args),
         MethodId::NumberToStringRadix => dispatch_number_to_string_radix(receiver, args),
         MethodId::NumberToPrecision => dispatch_number_to_precision(receiver, args),
+        MethodId::NumberToExponential => dispatch_number_to_exponential(receiver, args),
         MethodId::StringFromCharCode => dispatch_string_from_char_code(args),
         MethodId::StringFromCodePoint => dispatch_string_from_code_point(args),
         MethodId::StringRaw => dispatch_string_raw(runtime, args),
@@ -10299,6 +10301,44 @@ fn dispatch_number_to_fixed(receiver: JsValue, args: &[JsValue]) -> Result<JsVal
     }
     let result = format!("{num:.digits$}");
     Ok(make_string_value(&result))
+}
+
+/// `Number.prototype.toExponential(fractionDigits)` — exponential notation.
+fn dispatch_number_to_exponential(
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let num = get_number_value(receiver);
+    if num.is_nan() {
+        return Ok(make_string_value("NaN"));
+    }
+    if num.is_infinite() {
+        return if num > 0.0 {
+            Ok(make_string_value("Infinity"))
+        } else {
+            Ok(make_string_value("-Infinity"))
+        };
+    }
+    let frac_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if frac_arg.is_undefined() {
+        // No argument: let Rust determine the minimum digits
+        let result = format!("{num:e}");
+        // Rust formats as "1.23e4" but JS wants "1.23e+4"
+        let result = result.replace("e-", "e-MINUS-").replace('e', "e+").replace("e+MINUS+", "e-MINUS-").replace("e-MINUS-", "e-");
+        Ok(make_string_value(&result))
+    } else {
+        let frac_f = to_number(frac_arg);
+        if !(0.0..=100.0).contains(&frac_f) {
+            return Err(JsError::Range(
+                "toExponential() argument must be between 0 and 100".into(),
+            ));
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let frac = frac_f as usize;
+        let result = format!("{num:.frac$e}");
+        let result = result.replace("e-", "e-MINUS-").replace('e', "e+").replace("e+MINUS+", "e-MINUS-").replace("e-MINUS-", "e-");
+        Ok(make_string_value(&result))
+    }
 }
 
 /// `Number.prototype.toString(radix)` — convert number to string with optional radix.

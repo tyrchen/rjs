@@ -150,6 +150,7 @@ pub enum MethodId {
     NumberToFixed = 96,
     NumberToStringRadix = 97,
     NumberToPrecision = 98,
+    NumberToExponential = 99,
     // String static methods
     StringFromCharCode = 100,
     // Promise static methods
@@ -487,6 +488,7 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::NumberToFixed => ("toFixed", 1),
         MethodId::NumberToStringRadix => ("toString", 1),
         MethodId::NumberToPrecision => ("toPrecision", 1),
+        MethodId::NumberToExponential => ("toExponential", 1),
         // Promise static methods
         MethodId::PromiseResolve => ("resolve", 1),
         MethodId::PromiseReject => ("reject", 1),
@@ -834,6 +836,7 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         96 => Some(MethodId::NumberToFixed),
         97 => Some(MethodId::NumberToStringRadix),
         98 => Some(MethodId::NumberToPrecision),
+        99 => Some(MethodId::NumberToExponential),
         100 => Some(MethodId::StringFromCharCode),
         101 => Some(MethodId::StringFromCodePoint),
         102 => Some(MethodId::StringRaw),
@@ -1546,6 +1549,7 @@ pub fn resolve_number_method(name: &str) -> Option<JsValue> {
         "valueOf" => Some(make_method_value(MethodId::ValueOf)),
         "toLocaleString" => Some(make_method_value(MethodId::ToString)),
         "toPrecision" => Some(make_method_value(MethodId::NumberToPrecision)),
+        "toExponential" => Some(make_method_value(MethodId::NumberToExponential)),
         "constructor" => None,
         _ => None,
     }
