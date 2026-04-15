@@ -3123,6 +3123,18 @@ fn try_call_method_on_obj(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<Option<JsValue>, JsError> {
+    // Check accessor properties first (getters defined via Object.defineProperty)
+    if let Some((getter, _setter)) = obj.get_accessor(name) {
+        if !getter.is_undefined() {
+            let method = invoke_callable(getter, this, &[], state, ctx, runtime)?;
+            if is_callable(method) {
+                let result = invoke_callable(method, this, &[], state, ctx, runtime)?;
+                return Ok(Some(result));
+            }
+            return Ok(None);
+        }
+    }
+
     // Look up own + prototype properties.
     let method = obj
         .get_property_by_name(name)
