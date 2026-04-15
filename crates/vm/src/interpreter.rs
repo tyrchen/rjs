@@ -1947,7 +1947,7 @@ fn exec_get_prop(
         }
         // Handle function property access (e.g., assert.sameValue)
         // by looking up properties stored via the globals-based side channel.
-        let resolved = resolve_function_property(&name, func_idx, state, runtime);
+        let resolved = resolve_function_property(&name, func_idx, state, runtime)?;
         state.stack.push(resolved);
     } else if obj_val.is_number() {
         // Number property access (e.g., (42).toString(), (42).toFixed(2))
@@ -2538,29 +2538,44 @@ fn resolve_typed_array_ctor_prop(kind: TypedArrayKind, name: &str) -> Option<JsV
 /// Function objects in rjs are represented as raw `FunctionBytecode` pointers,
 /// not as full objects, so they cannot carry user-defined properties. Returns
 /// UNDEFINED for any property access on user functions.
+///
+/// Per ES spec, accessing `caller` or `arguments` on strict-mode functions
+/// (or any non-simple parameter list function) throws TypeError via a
+/// poisoned accessor.
 fn resolve_function_property(
     name: &str,
     func_idx: usize,
     state: &VmState<'_>,
     runtime: &mut JsRuntime,
-) -> JsValue {
+) -> Result<JsValue, JsError> {
     // Check for user-defined properties stored via the globals side channel
     let key = format!("$$func_prop:{func_idx}:{name}");
     let globals = unsafe { &*state.globals };
     if let Some(val) = globals.get(&key) {
-        return *val;
+        return Ok(*val);
     }
     match name {
-        "call" => make_method_value(MethodId::FunctionCall),
-        "apply" => make_method_value(MethodId::FunctionApply),
-        "bind" => make_method_value(MethodId::FunctionBind),
-        "toString" => make_method_value(MethodId::FunctionToString),
-        "name" => resolve_function_name(func_idx, state),
-        "length" => resolve_function_length(func_idx, state),
-        "prototype" => get_or_create_func_prototype(func_idx, state, runtime),
+        "call" => Ok(make_method_value(MethodId::FunctionCall)),
+        "apply" => Ok(make_method_value(MethodId::FunctionApply)),
+        "bind" => Ok(make_method_value(MethodId::FunctionBind)),
+        "toString" => Ok(make_method_value(MethodId::FunctionToString)),
+        "name" => Ok(resolve_function_name(func_idx, state)),
+        "length" => Ok(resolve_function_length(func_idx, state)),
+        "prototype" => Ok(get_or_create_func_prototype(func_idx, state, runtime)),
         // Object.prototype methods inherited by all functions
-        "hasOwnProperty" => make_method_value(MethodId::HasOwnProperty),
-        _ => JsValue::UNDEFINED,
+        "hasOwnProperty" => Ok(make_method_value(MethodId::HasOwnProperty)),
+        "constructor" => Ok(make_builtin_fn_value(BuiltinFn::Function)),
+        "caller" | "arguments" => {
+            // Per ES spec §10.2.4 / AddRestrictedFunctionProperties:
+            // strict-mode functions have poisoned "caller" and "arguments"
+            // accessors that throw TypeError on access.
+            // For simplicity, all functions in rjs throw TypeError for these.
+            Err(JsError::Type(format!(
+                "'caller', 'callee', and 'arguments' properties may not be accessed on \
+                 strict mode functions or the arguments objects for calls to them",
+            )))
+        }
+        _ => Ok(JsValue::UNDEFINED),
     }
 }
 
@@ -2900,7 +2915,7 @@ fn exec_get_elem(
                 return Ok(());
             }
         }
-        let resolved = resolve_function_property(&name, func_idx, state, runtime);
+        let resolved = resolve_function_property(&name, func_idx, state, runtime)?;
         state.stack.push(resolved);
     } else if obj_val.is_number() {
         let name = js_value_to_property_key(key);
