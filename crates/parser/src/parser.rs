@@ -570,6 +570,11 @@ pub enum Op {
     /// Unlike `Pos` (unary `+`), this does not throw for BigInt.
     ToNumeric = 176,
 
+    /// Set a variable through the with-scope chain, falling back to a local
+    /// slot if not found. Operand: `[u32 atom] [u16 local_idx]`.
+    /// Stack: ..., value → ..., value (keeps value on stack, like SetLocal).
+    WithPutLocal = 177,
+
     /// Halt execution (end of script).
     Halt = 255,
 }
@@ -902,6 +907,10 @@ pub struct Parser<'src> {
     /// accesses must use `WithGetVar`/`WithPutVar` opcodes that consult the
     /// runtime with-scope chain before falling through to globals.
     with_depth: u32,
+    /// Nesting depth of `with` statements that are directly in the current
+    /// function scope (NOT inherited from parent). Used to determine whether
+    /// `var` assignments should go through the with-scope chain.
+    direct_with_depth: u32,
     /// Stack of enclosing function scopes for closure capture analysis.
     /// When parsing an inner function, the parent's scope is pushed here
     /// so variable resolution can detect cross-scope references.
@@ -959,6 +968,7 @@ impl<'src> Parser<'src> {
             block_lexical_scopes: Vec::new(),
             finally_scope_stack: Vec::new(),
             with_depth: 0,
+            direct_with_depth: 0,
             parent_scopes: Vec::new(),
             current_closure_vars: Vec::new(),
             current_captured_locals: Vec::new(),
@@ -1414,6 +1424,13 @@ impl<'src> Parser<'src> {
                 self.try_set_function_name(&name, func_count_before, bc_pos_before);
                 if use_global {
                     self.emit_set_global(&name);
+                } else if is_var && self.direct_with_depth > 0 {
+                    // Inside a direct with block (same function scope):
+                    // check with-scope first, fall back to local slot.
+                    let atom = self.add_string_constant(&name);
+                    self.emit_op(Op::WithPutLocal);
+                    self.emit_u32(atom);
+                    self.emit_u16(local_idx);
                 } else {
                     self.emit_op(Op::SetLocal);
                     self.emit_u16(local_idx);
@@ -3026,8 +3043,10 @@ impl<'src> Parser<'src> {
         self.expect(&Token::RParen)?;
         self.emit_op(Op::EnterWith);
         self.with_depth += 1;
+        self.direct_with_depth += 1;
         self.parse_non_lexical_statement()?;
         self.with_depth -= 1;
+        self.direct_with_depth -= 1;
         self.emit_op(Op::LeaveWith);
         Ok(())
     }
@@ -3525,6 +3544,7 @@ impl<'src> Parser<'src> {
         let outer_loop_stack = std::mem::take(&mut self.loop_stack);
         let outer_function_depth = self.function_depth;
         let outer_with_depth = self.with_depth;
+        let outer_direct_with_depth = self.direct_with_depth;
         let mut outer_closure_vars = std::mem::take(&mut self.current_closure_vars);
         let mut outer_captured_locals = std::mem::take(&mut self.current_captured_locals);
 
@@ -3553,6 +3573,7 @@ impl<'src> Parser<'src> {
         // caller's with-scope chain at call time.
         let parent_had_with = outer_with_depth > 0;
         self.with_depth = if parent_had_with { 1 } else { 0 };
+        self.direct_with_depth = 0; // Reset: new function scope has no direct with
 
         let is_async = self.in_async;
 
@@ -3622,6 +3643,7 @@ impl<'src> Parser<'src> {
         self.loop_stack = outer_loop_stack;
         self.function_depth = outer_function_depth;
         self.with_depth = outer_with_depth;
+        self.direct_with_depth = outer_direct_with_depth;
         self.current_closure_vars = outer_closure_vars;
         self.current_captured_locals = outer_captured_locals;
 
@@ -3678,6 +3700,7 @@ impl<'src> Parser<'src> {
         let outer_in_generator = self.in_generator;
         let outer_in_async = self.in_async;
         let outer_with_depth = self.with_depth;
+        let outer_direct_with_depth = self.direct_with_depth;
         let mut outer_closure_vars = std::mem::take(&mut self.current_closure_vars);
         let mut outer_captured_locals = std::mem::take(&mut self.current_captured_locals);
         self.in_generator = is_generator;
@@ -3707,6 +3730,7 @@ impl<'src> Parser<'src> {
         self.current_captured_locals = Vec::new();
         let parent_had_with_fn = outer_with_depth > 0;
         self.with_depth = if parent_had_with_fn { 1 } else { 0 };
+        self.direct_with_depth = 0;
 
         let params = self.parse_parameter_list()?;
         self.expect(&Token::RParen)?;
@@ -3923,6 +3947,7 @@ impl<'src> Parser<'src> {
         self.loop_stack = outer_loop_stack;
         self.function_depth = outer_function_depth;
         self.with_depth = outer_with_depth;
+        self.direct_with_depth = outer_direct_with_depth;
         self.in_generator = outer_in_generator;
         self.in_async = outer_in_async;
         self.strict_mode = outer_strict;
@@ -5022,6 +5047,7 @@ impl<'src> Parser<'src> {
         let outer_loop_stack = std::mem::take(&mut self.loop_stack);
         let outer_function_depth = self.function_depth;
         let outer_with_depth = self.with_depth;
+        let outer_direct_with_depth = self.direct_with_depth;
         let mut outer_closure_vars = std::mem::take(&mut self.current_closure_vars);
         let mut outer_captured_locals = std::mem::take(&mut self.current_captured_locals);
 
@@ -5045,6 +5071,7 @@ impl<'src> Parser<'src> {
         self.current_closure_vars = Vec::new();
         self.current_captured_locals = Vec::new();
         self.with_depth = 0;
+        self.direct_with_depth = 0;
 
         self.expect(&Token::LBrace)?;
         while self.current != Token::RBrace && self.current != Token::Eof {
@@ -5097,6 +5124,7 @@ impl<'src> Parser<'src> {
         self.loop_stack = outer_loop_stack;
         self.function_depth = outer_function_depth;
         self.with_depth = outer_with_depth;
+        self.direct_with_depth = outer_direct_with_depth;
         self.current_closure_vars = outer_closure_vars;
         self.current_captured_locals = outer_captured_locals;
 
@@ -7406,6 +7434,7 @@ impl<'src> Parser<'src> {
         let outer_loop_stack = std::mem::take(&mut self.loop_stack);
         let outer_function_depth = self.function_depth;
         let outer_with_depth_gs = self.with_depth;
+        let outer_direct_with_depth_gs = self.direct_with_depth;
         let mut outer_closure_vars_gs = std::mem::take(&mut self.current_closure_vars);
         let mut outer_captured_locals_gs = std::mem::take(&mut self.current_captured_locals);
 
@@ -7430,6 +7459,7 @@ impl<'src> Parser<'src> {
         self.current_captured_locals = Vec::new();
         let parent_had_with_gs = outer_with_depth_gs > 0;
         self.with_depth = if parent_had_with_gs { 1 } else { 0 };
+        self.direct_with_depth = 0;
 
         // Parameters were parsed before the scope switch, so any
         // destructuring-default bytecode references constant indices from the
@@ -7584,6 +7614,7 @@ impl<'src> Parser<'src> {
         self.loop_stack = outer_loop_stack;
         self.function_depth = outer_function_depth;
         self.with_depth = outer_with_depth_gs;
+        self.direct_with_depth = outer_direct_with_depth_gs;
         self.current_closure_vars = outer_closure_vars_gs;
         self.current_captured_locals = outer_captured_locals_gs;
 

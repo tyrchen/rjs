@@ -738,6 +738,7 @@ fn dispatch_op(
         Some(Op::Regexp) => exec_regexp(state, runtime)?,
         Some(Op::WithGetVar) => exec_with_get_var(state, ctx, runtime)?,
         Some(Op::WithPutVar) => exec_with_put_var(state, ctx, runtime)?,
+        Some(Op::WithPutLocal) => exec_with_put_local(state, ctx, runtime)?,
         Some(Op::WithDeleteVar) => exec_with_delete_var(state)?,
         Some(Op::GetVarRef) => {
             let idx = read_u16(state)? as usize;
@@ -923,6 +924,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         172 => Some(Op::PutVarRef),
         173 => Some(Op::DeclareGlobalVar),
         174 => Some(Op::SilentPop),
+        177 => Some(Op::WithPutLocal),
         175 => Some(Op::SetGlobalStrict),
         176 => Some(Op::ToNumeric),
         255 => Some(Op::Halt),
@@ -1792,6 +1794,36 @@ fn exec_with_put_var(
     {
         let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
         obj.set_property_by_name(name, val);
+    }
+    Ok(())
+}
+
+/// `WithPutLocal` — set a variable through the with-scope chain, falling back
+/// to a local slot if not found. Used for `var` assignments inside `with`
+/// blocks that are inside functions.
+fn exec_with_put_local(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let atom_idx = read_u32(state)?;
+    let local_idx = read_u16(state)? as usize;
+    let val = stack_peek(&state.stack)?;
+    let name = get_constant_string_name(state, atom_idx);
+
+    // Check with-scope chain first
+    match set_with_stack_property(&state.with_stack, &name, val) {
+        WithSetResult::Set => return Ok(()),
+        WithSetResult::Accessor(obj_val, setter) => {
+            invoke_callable(setter, obj_val, &[val], state, ctx, runtime)?;
+            return Ok(());
+        }
+        WithSetResult::NotFound => {}
+    }
+
+    // Fall back to local variable slot
+    if local_idx < state.locals.len() {
+        state.locals[local_idx] = val;
     }
     Ok(())
 }
