@@ -10605,8 +10605,8 @@ fn call_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<
             } else if arg0.is_object() {
                 Ok(arg0)
             } else {
-                // ToObject for primitives -- simplified: return as-is for now
-                Ok(arg0)
+                // ToObject: wrap primitives in their corresponding wrapper objects
+                to_object_value(runtime, arg0)
             }
         }
         id if id == BuiltinFn::Array as usize => {
@@ -10960,9 +10960,16 @@ fn get_compiled_regexp(obj: &JsObject) -> Option<&CompiledRegExp> {
 fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
     match id {
         id if id == BuiltinFn::Object as usize => {
-            let shape = rjs_core::Shape::new(None);
-            let obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
-            Ok(leak_object(runtime, obj))
+            let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+            if arg0.is_null_or_undefined() {
+                let shape = rjs_core::Shape::new(None);
+                let obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+                Ok(leak_object(runtime, obj))
+            } else if arg0.is_object() {
+                Ok(arg0)
+            } else {
+                to_object_value(runtime, arg0)
+            }
         }
         id if id == BuiltinFn::Array as usize => construct_array(runtime, args),
         id if id == BuiltinFn::Boolean as usize => {
