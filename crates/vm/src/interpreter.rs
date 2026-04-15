@@ -3772,10 +3772,12 @@ fn exec_instanceof(state: &mut VmState<'_>) -> Result<(), JsError> {
 }
 
 /// Extract the builtin function id from a value, if it is a builtin.
+/// Reified closures (pointers >= `CLOSURE_PTR_THRESHOLD`) must not be
+/// mistaken for builtins even though they exceed `BUILTIN_FN_MARKER`.
 fn extract_builtin_id(val: JsValue) -> Option<usize> {
     if val.tag() == JsTag::FunctionBytecode as i32 {
         let idx = val.as_ptr().map_or(0, |p| p as usize);
-        if idx >= BUILTIN_FN_MARKER {
+        if idx >= BUILTIN_FN_MARKER && idx < CLOSURE_PTR_THRESHOLD {
             return Some(idx - BUILTIN_FN_MARKER);
         }
     }
