@@ -8882,16 +8882,12 @@ fn dispatch_object_keys(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsV
         .as_ptr()
         .ok_or_else(|| JsError::Type("not an object".into()))?;
     let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    // Use own_enumerable_keys which includes both data and accessor properties
+    let all_keys = obj.own_enumerable_keys();
     let mut numeric_keys: Vec<usize> = Vec::new();
     let mut string_keys: Vec<String> = Vec::new();
-    for k in obj.simple_props().keys() {
+    for k in &all_keys {
         if k.starts_with("$$") {
-            continue;
-        }
-        if !obj
-            .get_property_flags(k)
-            .contains(PropertyFlags::ENUMERABLE)
-        {
             continue;
         }
         if let Ok(n) = k.parse::<usize>() {
