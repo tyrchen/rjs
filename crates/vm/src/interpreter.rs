@@ -5262,10 +5262,12 @@ fn dispatch_method(
         MethodId::ObjectValues => dispatch_object_values(runtime, args),
         MethodId::ObjectEntries => dispatch_object_entries(runtime, args),
         MethodId::ObjectCreate => dispatch_object_create(runtime, args),
-        MethodId::ObjectDefineProperty => dispatch_object_define_property(runtime, args),
+        MethodId::ObjectDefineProperty => {
+            dispatch_object_define_property(runtime, args, state, ctx)
+        }
         MethodId::ObjectDefineProperties => dispatch_object_define_properties(runtime, args),
         MethodId::ObjectGetOwnPropertyDescriptor => {
-            dispatch_object_get_own_property_descriptor(runtime, args)
+            dispatch_object_get_own_property_descriptor(runtime, args, state, ctx)
         }
         MethodId::ObjectGetOwnPropertyDescriptors => {
             dispatch_object_get_own_property_descriptors(runtime, args)
@@ -9100,14 +9102,14 @@ fn define_properties_from(
 fn dispatch_object_define_property(
     runtime: &mut JsRuntime,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    // Use property-key coercion: for objects calls toString(), for Symbols
-    // returns the internal `@@symbol_N` key.
-    let prop_name = args
-        .get(1)
-        .copied()
-        .map_or_else(|| "undefined".to_owned(), js_value_to_property_key);
+    // Use property-key coercion with ToPrimitive: for objects calls
+    // toString()/valueOf(), for Symbols returns the internal `@@symbol_N` key.
+    let prop_key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let prop_name = to_property_key(prop_key, state, ctx, runtime)?;
     let desc_val = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
 
     if !obj_val.is_object() {
@@ -9421,13 +9423,14 @@ fn dispatch_object_define_properties(
 fn dispatch_object_get_own_property_descriptor(
     runtime: &mut JsRuntime,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    // Use property-key conversion so Symbol keys round-trip correctly.
-    let prop_name = args
-        .get(1)
-        .copied()
-        .map_or_else(|| "undefined".to_owned(), js_value_to_property_key);
+    // Use property-key conversion with ToPrimitive so object keys
+    // get their toString()/valueOf() called.
+    let prop_key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let prop_name = to_property_key(prop_key, state, ctx, runtime)?;
 
     // Handle function-bytecode values (bound methods, builtin functions,
     // user functions) which are not real JsObjects but expose `.name` and
