@@ -15339,9 +15339,22 @@ fn get_iterator(
         }
 
         // Fallback for types whose prototype may lack a real @@iterator
-        // property but are still iterable by spec (arguments objects).
+        // property but are still iterable by spec.
         if obj.has_own_property_by_name("$$is_arguments") {
             return Ok(make_iterator_object(runtime, ITER_KIND_ARRAY, val));
+        }
+        if obj.has_own_property_by_name("$$is_typed_array") {
+            return Ok(make_iterator_object(
+                runtime,
+                ITER_KIND_TYPED_ARRAY_VALUES,
+                val,
+            ));
+        }
+        if obj.has_own_property_by_name("$$map_data") {
+            return Ok(make_iterator_object(runtime, ITER_KIND_MAP_ENTRIES, val));
+        }
+        if obj.has_own_property_by_name("$$set_data") {
+            return Ok(make_iterator_object(runtime, ITER_KIND_SET_VALUES, val));
         }
     }
     if val.is_string() {
