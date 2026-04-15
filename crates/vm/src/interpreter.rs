@@ -3056,7 +3056,13 @@ fn to_primitive_hint(
 
     // 2. OrdinaryToPrimitive — try valueOf/toString methods. For "string" hint: toString first,
     //    then valueOf. For "number" or "default": valueOf first, then toString.
-    let try_string_first = hint == "string";
+    // Date objects: "default" hint is treated as "string" (ES spec 20.4.4.45).
+    let effective_hint = if hint == "default" && obj.class_id() == rjs_core::CLASS_DATE {
+        "string"
+    } else {
+        hint
+    };
+    let try_string_first = effective_hint == "string";
     let (first_name, second_name) = if try_string_first {
         ("toString", "valueOf")
     } else {
