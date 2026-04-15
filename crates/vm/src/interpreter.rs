@@ -1219,6 +1219,11 @@ fn lookup_with_stack(with_stack: &[JsValue], name: &str) -> WithLookup {
             && let Some(ptr) = obj_val.as_ptr()
         {
             let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+            // Check Symbol.unscopables: if the with-scope object has
+            // @@unscopables[name] truthy, skip this scope object.
+            if is_unscopable(obj, name) {
+                continue;
+            }
             // Check accessor properties first (getter/setter)
             if let Some((getter, _setter)) = obj.get_accessor(name) {
                 return WithLookup::Accessor(*obj_val, getter);
@@ -1229,6 +1234,23 @@ fn lookup_with_stack(with_stack: &[JsValue], name: &str) -> WithLookup {
         }
     }
     WithLookup::NotFound
+}
+
+/// Check if a property name is blocked by `[Symbol.unscopables]` on an
+/// object. Per ES2024 9.1.1.2.1 HasBinding, step 6.
+fn is_unscopable(obj: &JsObject, name: &str) -> bool {
+    let key = format!("@@symbol_{SYM_UNSCOPABLES}");
+    if let Some(unscopables_val) = obj.get_property_by_name(&key) {
+        if unscopables_val.is_object()
+            && let Some(uptr) = unscopables_val.as_ptr()
+        {
+            let unscopables: &JsObject = unsafe { &*uptr.cast::<JsObject>() };
+            if let Some(blocked) = unscopables.get_property_by_name(name) {
+                return is_truthy(blocked);
+            }
+        }
+    }
+    false
 }
 
 /// Result of setting a property in the with-scope chain.
@@ -1248,6 +1270,10 @@ fn set_with_stack_property(with_stack: &[JsValue], name: &str, val: JsValue) -> 
             && let Some(ptr) = obj_val.as_ptr()
         {
             let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+            // Check Symbol.unscopables
+            if is_unscopable(obj, name) {
+                continue;
+            }
             // Check accessor properties first (setter)
             if let Some((_getter, setter)) = obj.get_accessor(name) {
                 return WithSetResult::Accessor(*obj_val, setter);
