@@ -12,7 +12,9 @@ use rjs_core::{
 
 /// Marker base for bound method values. Methods are encoded as
 /// `FunctionBytecode` pointers with value `BOUND_METHOD_MARKER + method_id`.
-pub const BOUND_METHOD_MARKER: usize = 0x7FFF_FE00;
+/// Must be far enough below `BUILTIN_FN_MARKER` (0x7FFF_FF00) to accommodate
+/// all method IDs (currently up to ~832).
+pub const BOUND_METHOD_MARKER: usize = 0x7FFF_F000;
 
 /// Built-in method identifiers for dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
