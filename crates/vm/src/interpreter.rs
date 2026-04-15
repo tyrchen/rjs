@@ -337,10 +337,9 @@ fn hoist_script_functions(state: &mut VmState<'_>) {
             && pc + 10 < bc.len()
             && bc[pc + 10] == OP_POP
         {
-            let func_idx = u32::from_le_bytes([bc[pc + 1], bc[pc + 2], bc[pc + 3], bc[pc + 4]])
-                as usize;
-            let atom_idx =
-                u32::from_le_bytes([bc[pc + 6], bc[pc + 7], bc[pc + 8], bc[pc + 9]]);
+            let func_idx =
+                u32::from_le_bytes([bc[pc + 1], bc[pc + 2], bc[pc + 3], bc[pc + 4]]) as usize;
+            let atom_idx = u32::from_le_bytes([bc[pc + 6], bc[pc + 7], bc[pc + 8], bc[pc + 9]]);
 
             // Only hoist if the function index is in range
             if func_idx < state.functions.len() {
@@ -358,8 +357,7 @@ fn hoist_script_functions(state: &mut VmState<'_>) {
                 };
 
                 // Create the closure value (same as exec_make_closure)
-                let closure_val =
-                    JsValue::new_ptr(JsTag::FunctionBytecode, func_idx as *mut u8);
+                let closure_val = JsValue::new_ptr(JsTag::FunctionBytecode, func_idx as *mut u8);
                 let globals = unsafe { &mut *state.globals };
                 globals.insert(name, closure_val);
             }
@@ -2999,8 +2997,8 @@ fn bigint_binary_op(a: JsValue, b: JsValue, op: BigIntOp) -> Result<Option<JsVal
 ///
 /// Follows the ES spec (7.1.1):
 /// 1. If `Symbol.toPrimitive` exists, call it with the hint.
-/// 2. Otherwise try `valueOf` then `toString` (number hint) or
-///    `toString` then `valueOf` (string hint).
+/// 2. Otherwise try `valueOf` then `toString` (number hint) or `toString` then `valueOf` (string
+///    hint).
 ///
 /// Returns the first primitive result or throws `TypeError`.
 fn to_primitive_call(
@@ -3124,15 +3122,15 @@ fn try_call_method_on_obj(
     runtime: &mut JsRuntime,
 ) -> Result<Option<JsValue>, JsError> {
     // Check accessor properties first (getters defined via Object.defineProperty)
-    if let Some((getter, _setter)) = obj.get_accessor(name) {
-        if !getter.is_undefined() {
-            let method = invoke_callable(getter, this, &[], state, ctx, runtime)?;
-            if is_callable(method) {
-                let result = invoke_callable(method, this, &[], state, ctx, runtime)?;
-                return Ok(Some(result));
-            }
-            return Ok(None);
+    if let Some((getter, _setter)) = obj.get_accessor(name)
+        && !getter.is_undefined()
+    {
+        let method = invoke_callable(getter, this, &[], state, ctx, runtime)?;
+        if is_callable(method) {
+            let result = invoke_callable(method, this, &[], state, ctx, runtime)?;
+            return Ok(Some(result));
         }
+        return Ok(None);
     }
 
     // Look up own + prototype properties.
@@ -10316,10 +10314,7 @@ fn dispatch_number_to_fixed(receiver: JsValue, args: &[JsValue]) -> Result<JsVal
 }
 
 /// `Number.prototype.toExponential(fractionDigits)` — exponential notation.
-fn dispatch_number_to_exponential(
-    receiver: JsValue,
-    args: &[JsValue],
-) -> Result<JsValue, JsError> {
+fn dispatch_number_to_exponential(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
     let num = get_number_value(receiver);
     if num.is_nan() {
         return Ok(make_string_value("NaN"));
@@ -10336,7 +10331,11 @@ fn dispatch_number_to_exponential(
         // No argument: let Rust determine the minimum digits
         let result = format!("{num:e}");
         // Rust formats as "1.23e4" but JS wants "1.23e+4"
-        let result = result.replace("e-", "e-MINUS-").replace('e', "e+").replace("e+MINUS+", "e-MINUS-").replace("e-MINUS-", "e-");
+        let result = result
+            .replace("e-", "e-MINUS-")
+            .replace('e', "e+")
+            .replace("e+MINUS+", "e-MINUS-")
+            .replace("e-MINUS-", "e-");
         Ok(make_string_value(&result))
     } else {
         let frac_f = to_number(frac_arg);
@@ -10348,7 +10347,11 @@ fn dispatch_number_to_exponential(
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let frac = frac_f as usize;
         let result = format!("{num:.frac$e}");
-        let result = result.replace("e-", "e-MINUS-").replace('e', "e+").replace("e+MINUS+", "e-MINUS-").replace("e-MINUS-", "e-");
+        let result = result
+            .replace("e-", "e-MINUS-")
+            .replace('e', "e+")
+            .replace("e+MINUS+", "e-MINUS-")
+            .replace("e-MINUS-", "e-");
         Ok(make_string_value(&result))
     }
 }
