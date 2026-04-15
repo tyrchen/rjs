@@ -2683,12 +2683,20 @@ fn resolve_function_property(
             // Per ES spec §10.2.4 / AddRestrictedFunctionProperties:
             // strict-mode functions have poisoned "caller" and "arguments"
             // accessors that throw TypeError on access.
-            // For simplicity, all functions in rjs throw TypeError for these.
-            Err(JsError::Type(
-                "'caller', 'callee', and 'arguments' properties may not be accessed on strict \
-                 mode functions or the arguments objects for calls to them"
-                    .to_owned(),
-            ))
+            // Only strict-mode functions throw; non-strict return null.
+            if func_idx >= CLOSURE_PTR_THRESHOLD {
+                let func_ptr = func_idx as *const ParsedFunction;
+                let func = unsafe { &*func_ptr };
+                if func.is_strict {
+                    return Err(JsError::Type(
+                        "'caller', 'callee', and 'arguments' properties may not be accessed on \
+                         strict mode functions or the arguments objects for calls to them"
+                            .to_owned(),
+                    ));
+                }
+            }
+            // Non-strict or builtin: return null (legacy .caller/.arguments)
+            Ok(JsValue::NULL)
         }
         _ => Ok(JsValue::UNDEFINED),
     }
