@@ -5279,8 +5279,8 @@ fn dispatch_method(
         MethodId::StringCodePointAt => dispatch_string_code_point_at(receiver, args),
         MethodId::StringLocaleCompare => dispatch_string_locale_compare(receiver, args),
         MethodId::ObjectKeys => dispatch_object_keys(runtime, args),
-        MethodId::ObjectValues => dispatch_object_values(runtime, args),
-        MethodId::ObjectEntries => dispatch_object_entries(runtime, args),
+        MethodId::ObjectValues => dispatch_object_values(runtime, args, state, ctx),
+        MethodId::ObjectEntries => dispatch_object_entries(runtime, args, state, ctx),
         MethodId::ObjectCreate => dispatch_object_create(runtime, args),
         MethodId::ObjectDefineProperty => {
             dispatch_object_define_property(runtime, args, state, ctx)
@@ -8967,7 +8967,56 @@ fn sort_obj_keys_spec_order(pairs: &mut [(String, JsValue)]) {
     });
 }
 
-fn dispatch_object_values(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
+/// Collect all own enumerable key-value pairs from an object, including
+/// accessor properties (invoking getters to get their values).
+fn collect_own_enumerable_pairs(
+    obj: &JsObject,
+    obj_val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<Vec<(String, JsValue)>, JsError> {
+    let mut pairs: Vec<(String, JsValue)> = obj
+        .simple_props()
+        .iter()
+        .filter(|(k, _)| {
+            !k.starts_with("$$")
+                && obj
+                    .get_property_flags(k)
+                    .contains(PropertyFlags::ENUMERABLE)
+        })
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    // Include accessor properties by invoking getters
+    if let Some(acc_iter) = obj.accessor_keys() {
+        let acc_entries: Vec<(String, JsValue)> = acc_iter
+            .filter(|k| {
+                !k.starts_with("$$") && !k.starts_with("@@") && {
+                    let flags = obj.get_property_flags(k);
+                    flags.contains(PropertyFlags::ENUMERABLE) || !obj.simple_prop_flags_contains(k)
+                }
+            })
+            .filter_map(|k| {
+                obj.get_own_accessor(k)
+                    .map(|(getter, _)| (k.clone(), getter))
+            })
+            .collect();
+        for (key, getter) in acc_entries {
+            if !getter.is_undefined() {
+                let val = invoke_callable(getter, obj_val, &[], state, ctx, runtime)?;
+                pairs.push((key, val));
+            }
+        }
+    }
+    Ok(pairs)
+}
+
+fn dispatch_object_values(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if obj_val.is_string() {
         let s = methods::js_value_to_rust_string(obj_val);
@@ -8989,23 +9038,18 @@ fn dispatch_object_values(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<J
         .as_ptr()
         .ok_or_else(|| JsError::Type("not an object".into()))?;
     let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-    let mut pairs: Vec<(String, JsValue)> = obj
-        .simple_props()
-        .iter()
-        .filter(|(k, _)| {
-            !k.starts_with("$$")
-                && obj
-                    .get_property_flags(k)
-                    .contains(PropertyFlags::ENUMERABLE)
-        })
-        .map(|(k, v)| (k.clone(), *v))
-        .collect();
+    let mut pairs = collect_own_enumerable_pairs(obj, obj_val, state, ctx, runtime)?;
     sort_obj_keys_spec_order(&mut pairs);
     let values: Vec<JsValue> = pairs.into_iter().map(|(_, v)| v).collect();
     Ok(build_array_from_vec(runtime, &values))
 }
 
-fn dispatch_object_entries(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_object_entries(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     // ES2015+: Object.entries coerces argument to object first.
     if obj_val.is_string() {
@@ -9028,24 +9072,13 @@ fn dispatch_object_entries(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<
         ));
     }
     if !obj_val.is_object() {
-        // Numbers, booleans — no enumerable own properties
         return Ok(build_array_from_vec(runtime, &[]));
     }
     let ptr = obj_val
         .as_ptr()
         .ok_or_else(|| JsError::Type("not an object".into()))?;
     let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-    let mut pairs: Vec<(String, JsValue)> = obj
-        .simple_props()
-        .iter()
-        .filter(|(k, _)| {
-            !k.starts_with("$$")
-                && obj
-                    .get_property_flags(k)
-                    .contains(PropertyFlags::ENUMERABLE)
-        })
-        .map(|(k, v)| (k.clone(), *v))
-        .collect();
+    let mut pairs = collect_own_enumerable_pairs(obj, obj_val, state, ctx, runtime)?;
     sort_obj_keys_spec_order(&mut pairs);
 
     let entries: Vec<JsValue> = pairs
