@@ -3897,8 +3897,13 @@ impl<'src> Parser<'src> {
     fn parse_class_declaration(&mut self) -> Result<(), ParseError> {
         self.advance()?; // skip 'class'
 
-        // Class name (required for declarations)
-        let name = if let Token::Ident(_) = &self.current {
+        // Class name (required for declarations) — `await` is valid outside
+        // async contexts, but `let`/`yield` are NOT since class bodies are
+        // implicitly strict.
+        let has_name = matches!(&self.current, Token::Ident(_))
+            || (matches!(&self.current, Token::Await) && !self.in_async)
+            || matches!(&self.current, Token::Async);
+        let name = if has_name {
             self.expect_identifier()?
         } else {
             return Err(self.error("class declaration requires a name"));
@@ -3932,9 +3937,15 @@ impl<'src> Parser<'src> {
     fn parse_class_expression(&mut self) -> Result<(), ParseError> {
         self.advance()?; // skip 'class'
 
-        // Optional name
-        let name = if let Token::Ident(_) = &self.current
+        // Optional name — `await` is valid as a class name outside async
+        // contexts, but `let` and `yield` are NOT valid because class
+        // definitions are implicitly strict (ES spec §10.2.1).
+        let has_name = matches!(&self.current, Token::Ident(_))
+            || (matches!(&self.current, Token::Await) && !self.in_async)
+            || matches!(&self.current, Token::Async);
+        let name = if has_name
             && !self.check(&Token::Extends)
+            && !self.check(&Token::LBrace)
         {
             self.expect_identifier()?
         } else {
