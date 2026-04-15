@@ -9793,8 +9793,59 @@ fn dispatch_object_define_property(
         desc_val
     };
 
+    // If the descriptor object has accessor properties for standard descriptor
+    // keys (value, writable, get, set, enumerable, configurable), resolve them
+    // by invoking the getters and create a flattened data-only descriptor.
+    let desc_val = resolve_descriptor_accessors(desc_val, state, ctx, runtime)?;
+
     apply_property_descriptor(obj, &prop_name, desc_val, runtime)?;
     Ok(obj_val)
+}
+
+/// If a descriptor object has accessor properties for standard property
+/// descriptor keys (value, writable, enumerable, configurable, get, set),
+/// invoke their getters and return a new object with the results as data
+/// properties. This implements the ES spec `ToPropertyDescriptor` which
+/// uses `[[Get]]` (invoking getters) to read descriptor fields.
+fn resolve_descriptor_accessors(
+    desc_val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    if !desc_val.is_object() {
+        return Ok(desc_val);
+    }
+    let desc_ptr = match desc_val.as_ptr() {
+        Some(p) => p,
+        None => return Ok(desc_val),
+    };
+    let desc: &JsObject = unsafe { &*desc_ptr.cast::<JsObject>() };
+
+    // Check if any standard descriptor key is an accessor property.
+    const DESC_KEYS: &[&str] = &["value", "writable", "enumerable", "configurable", "get", "set"];
+    let has_accessor_desc_key = DESC_KEYS
+        .iter()
+        .any(|k| desc.get_own_accessor(k).is_some() || desc.get_accessor(k).is_some());
+
+    if !has_accessor_desc_key {
+        return Ok(desc_val);
+    }
+
+    // Create a new object with all descriptor keys resolved via [[Get]].
+    let shape = rjs_core::Shape::new(None);
+    let mut new_desc = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+
+    for key in DESC_KEYS {
+        if desc.has_property_by_name(key) {
+            let val = get_object_property_with_accessors(
+                desc, desc_val, key, state, ctx, runtime,
+            )?;
+            new_desc.set_property_by_name((*key).to_owned(), val);
+        }
+    }
+
+    Ok(leak_object(runtime, new_desc))
 }
 
 /// Materialize a `FunctionBytecode`-tagged value into a plain `JsObject`.
