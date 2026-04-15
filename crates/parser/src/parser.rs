@@ -3943,10 +3943,7 @@ impl<'src> Parser<'src> {
         let has_name = matches!(&self.current, Token::Ident(_))
             || (matches!(&self.current, Token::Await) && !self.in_async)
             || matches!(&self.current, Token::Async);
-        let name = if has_name
-            && !self.check(&Token::Extends)
-            && !self.check(&Token::LBrace)
-        {
+        let name = if has_name && !self.check(&Token::Extends) && !self.check(&Token::LBrace) {
             self.expect_identifier()?
         } else {
             String::new()
