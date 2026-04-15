@@ -9138,7 +9138,12 @@ fn dispatch_string_match(
         }
     }
 
-    let pattern = value_to_string(arg0);
+    // Per spec: if arg is undefined, treat as empty regex pattern
+    let pattern = if arg0.is_undefined() {
+        String::new()
+    } else {
+        value_to_string(arg0)
+    };
     match s.find(&pattern) {
         Some(byte_pos) => {
             let match_val = methods::make_string_value(&pattern);
