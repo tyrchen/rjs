@@ -3777,7 +3777,7 @@ fn exec_instanceof(state: &mut VmState<'_>) -> Result<(), JsError> {
 fn extract_builtin_id(val: JsValue) -> Option<usize> {
     if val.tag() == JsTag::FunctionBytecode as i32 {
         let idx = val.as_ptr().map_or(0, |p| p as usize);
-        if idx >= BUILTIN_FN_MARKER && idx < CLOSURE_PTR_THRESHOLD {
+        if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&idx) {
             return Some(idx - BUILTIN_FN_MARKER);
         }
     }
