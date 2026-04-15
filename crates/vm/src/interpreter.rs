@@ -1809,8 +1809,19 @@ fn exec_get_prop(
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
-        // Check for accessor property (getter)
-        if let Some((getter, _setter)) = obj.get_accessor(&name) {
+        // Check own data property first (takes priority over inherited accessors)
+        if let Some(val) = obj.get_own_property_by_name(&name) {
+            state.stack.push(val);
+        } else if let Some((getter, _setter)) = obj.get_own_accessor(&name) {
+            // Check own accessor property (getter)
+            if !getter.is_undefined() {
+                let result = invoke_callable(getter, obj_val, &[], state, ctx, runtime)?;
+                state.stack.push(result);
+            } else {
+                state.stack.push(JsValue::UNDEFINED);
+            }
+        } else if let Some((getter, _setter)) = obj.get_accessor(&name) {
+            // Check inherited accessor property (getter) from prototype chain
             if !getter.is_undefined() {
                 let result = invoke_callable(getter, obj_val, &[], state, ctx, runtime)?;
                 state.stack.push(result);
@@ -1818,7 +1829,7 @@ fn exec_get_prop(
                 state.stack.push(JsValue::UNDEFINED);
             }
         } else if let Some(val) = obj.get_property_by_name(&name) {
-            // Check own + prototype chain properties
+            // Check inherited data properties from prototype chain
             state.stack.push(val);
         } else if let Some(method_val) = resolve_object_method(obj, &name) {
             // Built-in method for this object type
@@ -2695,8 +2706,17 @@ fn exec_get_elem(
             }
         }
         let name = to_property_key(key, state, ctx, runtime)?;
-        // Check for accessor property (getter)
-        if let Some((getter, _setter)) = obj.get_accessor(&name) {
+        // Check own data property first (takes priority over inherited accessors)
+        if let Some(val) = obj.get_own_property_by_name(&name) {
+            state.stack.push(val);
+        } else if let Some((getter, _setter)) = obj.get_own_accessor(&name) {
+            if !getter.is_undefined() {
+                let result = invoke_callable(getter, obj_val, &[], state, ctx, runtime)?;
+                state.stack.push(result);
+            } else {
+                state.stack.push(JsValue::UNDEFINED);
+            }
+        } else if let Some((getter, _setter)) = obj.get_accessor(&name) {
             if !getter.is_undefined() {
                 let result = invoke_callable(getter, obj_val, &[], state, ctx, runtime)?;
                 state.stack.push(result);
