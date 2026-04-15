@@ -4800,7 +4800,14 @@ fn dispatch_any_callable(
         if func_idx >= BUILTIN_FN_MARKER {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             if builtin_id == BuiltinFn::Eval as usize {
-                let result = call_eval(&args, state.globals, state.this_val, &state.with_stack, ctx, runtime)?;
+                let result = call_eval(
+                    &args,
+                    state.globals,
+                    state.this_val,
+                    &state.with_stack,
+                    ctx,
+                    runtime,
+                )?;
                 state.stack.push(result);
                 return Ok(());
             }
@@ -4900,7 +4907,14 @@ fn exec_call(
         if func_idx >= BUILTIN_FN_MARKER {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             if builtin_id == BuiltinFn::Eval as usize {
-                let result = call_eval(&args, state.globals, state.this_val, &state.with_stack, ctx, runtime)?;
+                let result = call_eval(
+                    &args,
+                    state.globals,
+                    state.this_val,
+                    &state.with_stack,
+                    ctx,
+                    runtime,
+                )?;
                 state.stack.push(result);
                 return Ok(());
             }
@@ -9753,14 +9767,10 @@ fn apply_property_descriptor(
 
         // Per spec 8.10.5 step 7b/8b: getter/setter must be callable or undefined
         if has_get && !getter.is_undefined() && !is_callable(getter) {
-            return Err(JsError::Type(
-                "Getter must be a function".into(),
-            ));
+            return Err(JsError::Type("Getter must be a function".into()));
         }
         if has_set && !setter.is_undefined() && !is_callable(setter) {
-            return Err(JsError::Type(
-                "Setter must be a function".into(),
-            ));
+            return Err(JsError::Type("Setter must be a function".into()));
         }
 
         // If converting from data to accessor, remove the data property
@@ -10734,11 +10744,7 @@ fn js_math_round(x: f64) -> f64 {
     }
     let f = (x + 0.5).floor();
     // Preserve -0: when x is in (-0.5, 0], result is -0
-    if f == 0.0 && x < 0.0 {
-        -0.0_f64
-    } else {
-        f
-    }
+    if f == 0.0 && x < 0.0 { -0.0_f64 } else { f }
 }
 
 fn dispatch_math_unary(args: &[JsValue], f: fn(f64) -> f64) -> Result<JsValue, JsError> {
@@ -10918,7 +10924,11 @@ fn dispatch_number_to_fixed(receiver: JsValue, args: &[JsValue]) -> Result<JsVal
     let digits_f = to_number(digits_arg);
     // ToInteger(NaN) → 0, ToInteger(+/-0) → 0
     #[allow(clippy::cast_possible_truncation)]
-    let digits_i = if digits_f.is_nan() { 0 } else { digits_f as i64 };
+    let digits_i = if digits_f.is_nan() {
+        0
+    } else {
+        digits_f as i64
+    };
     if !(0..=100).contains(&digits_i) {
         return Err(JsError::Range(
             "toFixed() digits argument must be between 0 and 100".into(),
@@ -14168,7 +14178,14 @@ fn exec_call_spread(
         if func_idx >= BUILTIN_FN_MARKER {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             if builtin_id == BuiltinFn::Eval as usize {
-                let result = call_eval(&args, state.globals, state.this_val, &state.with_stack, ctx, runtime)?;
+                let result = call_eval(
+                    &args,
+                    state.globals,
+                    state.this_val,
+                    &state.with_stack,
+                    ctx,
+                    runtime,
+                )?;
                 state.stack.push(result);
                 return Ok(());
             }
@@ -18690,7 +18707,7 @@ mod tests {
 
         // continue in switch inside do-while
         let result3 = eval_ok(
-            "eval('4; do { switch (\"a\") { case \"a\": continue; default: } } while (false)')"
+            "eval('4; do { switch (\"a\") { case \"a\": continue; default: } } while (false)')",
         );
         assert!(
             result3.is_undefined(),

@@ -1673,7 +1673,10 @@ impl<'src> Parser<'src> {
 
         if let Some(ctx) = ctx {
             // Pop switch discriminants for any switch contexts we cross.
-            let switch_pops = self.loop_stack.iter().rev()
+            let switch_pops = self
+                .loop_stack
+                .iter()
+                .rev()
                 .take_while(|c| c.break_label != ctx.break_label)
                 .filter(|c| c.is_switch)
                 .count();
@@ -1745,7 +1748,10 @@ impl<'src> Parser<'src> {
 
         if let Some(ctx) = ctx {
             // Pop switch discriminants for any switch contexts we cross.
-            let switch_pops = self.loop_stack.iter().rev()
+            let switch_pops = self
+                .loop_stack
+                .iter()
+                .rev()
                 .take_while(|c| c.break_label != ctx.break_label)
                 .filter(|c| c.is_switch)
                 .count();
