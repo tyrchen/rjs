@@ -2149,6 +2149,67 @@ fn receiver_as_object_mut(receiver: JsValue) -> Result<&'static mut JsObject, Js
     Ok(unsafe { &mut *ptr.cast::<JsObject>() })
 }
 
+/// Read a property from a `JsObject`, invoking the getter if it is an
+/// accessor property. Falls back to the prototype chain for inherited
+/// accessor properties.
+///
+/// This is the spec-compliant `[[Get]]` for objects -- unlike
+/// `JsObject::get_property_by_name` which only reads data values.
+fn get_object_property_with_accessors(
+    obj: &JsObject,
+    obj_val: JsValue,
+    name: &str,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Check own data property first.
+    if let Some(val) = obj.get_own_property_by_name(name) {
+        return Ok(val);
+    }
+    // Check own accessor property (getter).
+    if let Some((getter, _setter)) = obj.get_own_accessor(name) {
+        if !getter.is_undefined() {
+            return invoke_callable(getter, obj_val, &[], state, ctx, runtime);
+        }
+        return Ok(JsValue::UNDEFINED);
+    }
+    // Check inherited accessor property from prototype chain.
+    if let Some((getter, _setter)) = obj.get_accessor(name) {
+        if !getter.is_undefined() {
+            return invoke_callable(getter, obj_val, &[], state, ctx, runtime);
+        }
+        return Ok(JsValue::UNDEFINED);
+    }
+    // Walk prototype chain for data properties.
+    Ok(obj
+        .get_property_by_name(name)
+        .unwrap_or(JsValue::UNDEFINED))
+}
+
+/// Collect array elements from a JsObject, invoking accessor getters.
+///
+/// This is the accessor-aware version of [`collect_array_elements`] that
+/// properly handles `Object.defineProperty` getters on array indices.
+fn collect_array_elements_with_accessors(
+    obj: &JsObject,
+    obj_val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<Vec<JsValue>, JsError> {
+    let raw_len = get_array_length(obj);
+    let len = raw_len.clamp(0, 0x7FFF_FFFF) as usize;
+    let mut elements = Vec::with_capacity(len);
+    for i in 0..len {
+        let name = i.to_string();
+        let val =
+            get_object_property_with_accessors(obj, obj_val, &name, state, ctx, runtime)?;
+        elements.push(val);
+    }
+    Ok(elements)
+}
+
 /// Build an object that acts as the `prototype` of a builtin constructor
 /// (`Array.prototype`, `Object.prototype`, etc.).
 ///
@@ -7716,7 +7777,8 @@ fn dispatch_array_map(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements(obj);
+    let elements =
+        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     let mut results = Vec::with_capacity(elements.len());
     for (i, elem) in elements.iter().enumerate() {
@@ -7745,7 +7807,8 @@ fn dispatch_array_filter(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements(obj);
+    let elements =
+        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     let mut results = Vec::new();
     for (i, elem) in elements.iter().enumerate() {
@@ -7776,7 +7839,8 @@ fn dispatch_array_foreach(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements(obj);
+    let elements =
+        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     for (i, elem) in elements.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -8026,7 +8090,8 @@ fn dispatch_array_every(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements(obj);
+    let elements =
+        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     for (i, elem) in elements.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -8056,7 +8121,8 @@ fn dispatch_array_some(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements(obj);
+    let elements =
+        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     for (i, elem) in elements.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -8085,7 +8151,8 @@ fn dispatch_array_reduce(
 ) -> Result<JsValue, JsError> {
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements(obj);
+    let elements =
+        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     if elements.is_empty() && args.len() < 2 {
         return Err(JsError::Type(
@@ -8122,7 +8189,8 @@ fn dispatch_array_reduce_right(
 ) -> Result<JsValue, JsError> {
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements(obj);
+    let elements =
+        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     if elements.is_empty() && args.len() < 2 {
         return Err(JsError::Type(
@@ -8233,7 +8301,8 @@ fn dispatch_array_find(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements(obj);
+    let elements =
+        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     for (i, elem) in elements.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -8263,7 +8332,8 @@ fn dispatch_array_find_index(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements(obj);
+    let elements =
+        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     for (i, elem) in elements.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -8294,7 +8364,8 @@ fn dispatch_array_find_last(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements(obj);
+    let elements =
+        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     for i in (0..elements.len()).rev() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -8324,7 +8395,8 @@ fn dispatch_array_find_last_index(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements(obj);
+    let elements =
+        collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
 
     for i in (0..elements.len()).rev() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
