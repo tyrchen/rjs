@@ -5435,11 +5435,11 @@ fn dispatch_method(
         MethodId::MathAbs => dispatch_math_unary(args, f64::abs),
         MethodId::MathFloor => dispatch_math_unary(args, f64::floor),
         MethodId::MathCeil => dispatch_math_unary(args, f64::ceil),
-        MethodId::MathRound => dispatch_math_unary(args, f64::round),
+        MethodId::MathRound => dispatch_math_unary(args, js_math_round),
         MethodId::MathSqrt => dispatch_math_unary(args, f64::sqrt),
         MethodId::MathLog => dispatch_math_unary(args, f64::ln),
         MethodId::MathTrunc => dispatch_math_unary(args, f64::trunc),
-        MethodId::MathSign => dispatch_math_unary(args, f64::signum),
+        MethodId::MathSign => dispatch_math_unary(args, js_math_sign),
         MethodId::MathMax => dispatch_math_max_min(args, true),
         MethodId::MathMin => dispatch_math_max_min(args, false),
         MethodId::MathPow => dispatch_math_pow(args),
@@ -10702,6 +10702,32 @@ fn dispatch_array_is_array(args: &[JsValue]) -> Result<JsValue, JsError> {
 }
 
 // -- Math methods --
+
+/// JavaScript's `Math.sign` preserves zero sign: `Math.sign(-0)` is `-0`.
+fn js_math_sign(x: f64) -> f64 {
+    if x.is_nan() || x == 0.0 {
+        return x;
+    }
+    if x > 0.0 { 1.0 } else { -1.0 }
+}
+
+/// JavaScript's `Math.round` rounds half-integers toward +infinity,
+/// unlike Rust's `f64::round` which rounds half-integers away from zero.
+/// Also preserves -0 per spec: `Math.round(-0.5)` returns `-0`.
+fn js_math_round(x: f64) -> f64 {
+    // floor(x + 0.5), but for negative half-integers return the ceiling
+    // to match ES2024 20.3.2.28 behavior.
+    if x.is_nan() || x.is_infinite() || x == 0.0 {
+        return x;
+    }
+    let f = (x + 0.5).floor();
+    // Preserve -0: when x is in (-0.5, 0], result is -0
+    if f == 0.0 && x < 0.0 {
+        -0.0_f64
+    } else {
+        f
+    }
+}
 
 fn dispatch_math_unary(args: &[JsValue], f: fn(f64) -> f64) -> Result<JsValue, JsError> {
     let n = args.first().copied().map_or(f64::NAN, value_to_number);
