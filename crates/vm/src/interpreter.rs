@@ -2123,7 +2123,9 @@ fn coerce_this_for_call(
 /// to an array prototype method via `.call`/`.apply`.
 fn receiver_as_object(receiver: JsValue) -> Result<&'static JsObject, JsError> {
     if !receiver.is_object() {
-        return Err(JsError::Type("method called on non-object receiver".into()));
+        return Err(JsError::Type(
+            "method called on non-object receiver".into(),
+        ));
     }
     let ptr = receiver
         .as_ptr()
@@ -11323,7 +11325,10 @@ fn call_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<
                 let shape = rjs_core::Shape::new(None);
                 let obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
                 Ok(leak_object(runtime, obj))
-            } else if arg0.is_object() {
+            } else if arg0.is_object()
+                || arg0.tag() == JsTag::FunctionBytecode as i32
+            {
+                // Functions are already objects; return as-is
                 Ok(arg0)
             } else {
                 // ToObject: wrap primitives in their corresponding wrapper objects
