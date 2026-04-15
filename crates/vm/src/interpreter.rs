@@ -1240,14 +1240,13 @@ fn lookup_with_stack(with_stack: &[JsValue], name: &str) -> WithLookup {
 /// object. Per ES2024 9.1.1.2.1 HasBinding, step 6.
 fn is_unscopable(obj: &JsObject, name: &str) -> bool {
     let key = format!("@@symbol_{SYM_UNSCOPABLES}");
-    if let Some(unscopables_val) = obj.get_property_by_name(&key) {
-        if unscopables_val.is_object()
-            && let Some(uptr) = unscopables_val.as_ptr()
-        {
-            let unscopables: &JsObject = unsafe { &*uptr.cast::<JsObject>() };
-            if let Some(blocked) = unscopables.get_property_by_name(name) {
-                return is_truthy(blocked);
-            }
+    if let Some(unscopables_val) = obj.get_property_by_name(&key)
+        && unscopables_val.is_object()
+        && let Some(uptr) = unscopables_val.as_ptr()
+    {
+        let unscopables: &JsObject = unsafe { &*uptr.cast::<JsObject>() };
+        if let Some(blocked) = unscopables.get_property_by_name(name) {
+            return is_truthy(blocked);
         }
     }
     false
