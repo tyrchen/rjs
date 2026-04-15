@@ -172,6 +172,22 @@ impl TypedArrayKind {
         }
     }
 
+    fn to_builtin(self) -> usize {
+        match self {
+            Self::Int8 => BuiltinFn::Int8Array as usize,
+            Self::Uint8 => BuiltinFn::Uint8Array as usize,
+            Self::Uint8Clamped => BuiltinFn::Uint8ClampedArray as usize,
+            Self::Int16 => BuiltinFn::Int16Array as usize,
+            Self::Uint16 => BuiltinFn::Uint16Array as usize,
+            Self::Int32 => BuiltinFn::Int32Array as usize,
+            Self::Uint32 => BuiltinFn::Uint32Array as usize,
+            Self::Float32 => BuiltinFn::Float32Array as usize,
+            Self::Float64 => BuiltinFn::Float64Array as usize,
+            Self::BigInt64 => BuiltinFn::BigInt64Array as usize,
+            Self::BigUint64 => BuiltinFn::BigUint64Array as usize,
+        }
+    }
+
     fn from_builtin(id: usize) -> Option<Self> {
         match id {
             id if id == BuiltinFn::Int8Array as usize => Some(Self::Int8),
@@ -11833,6 +11849,8 @@ fn make_typed_array_view(
         "BYTES_PER_ELEMENT".to_owned(),
         JsValue::new_int(elem_size as i32),
     );
+    // Set prototype so `instanceof` works (e.g. `ta.slice() instanceof Int32Array`)
+    set_builtin_proto(&mut obj, kind.to_builtin(), runtime);
     leak_object(runtime, obj)
 }
 
