@@ -5515,11 +5515,11 @@ fn dispatch_method(
         MethodId::GeneratorNext => dispatch_generator_next(runtime, ctx, state, receiver, args),
         MethodId::GeneratorReturn => dispatch_generator_return(runtime, ctx, state, receiver, args),
         MethodId::GeneratorThrow => dispatch_generator_throw(runtime, ctx, state, receiver, args),
-        MethodId::MapGet => Ok(dispatch_map_get(receiver, args)),
-        MethodId::MapSet => Ok(dispatch_map_set(receiver, args)),
-        MethodId::MapHas => Ok(dispatch_map_has(receiver, args)),
-        MethodId::MapDelete => Ok(dispatch_map_delete(receiver, args)),
-        MethodId::MapClear => Ok(dispatch_map_clear(receiver)),
+        MethodId::MapGet => dispatch_map_get(receiver, args),
+        MethodId::MapSet => dispatch_map_set(receiver, args),
+        MethodId::MapHas => dispatch_map_has(receiver, args),
+        MethodId::MapDelete => dispatch_map_delete(receiver, args),
+        MethodId::MapClear => dispatch_map_clear(receiver),
         MethodId::MapKeys => Ok(make_collection_iterator(
             runtime,
             receiver,
@@ -5536,10 +5536,10 @@ fn dispatch_method(
             ITER_KIND_MAP_ENTRIES,
         )),
         MethodId::MapForEach => dispatch_map_foreach(receiver, args, state, ctx, runtime),
-        MethodId::SetAdd => Ok(dispatch_set_add(receiver, args)),
-        MethodId::SetHas => Ok(dispatch_set_has(receiver, args)),
-        MethodId::SetDelete => Ok(dispatch_set_delete(receiver, args)),
-        MethodId::SetClear => Ok(dispatch_set_clear(receiver)),
+        MethodId::SetAdd => dispatch_set_add(receiver, args),
+        MethodId::SetHas => dispatch_set_has(receiver, args),
+        MethodId::SetDelete => dispatch_set_delete(receiver, args),
+        MethodId::SetClear => dispatch_set_clear(receiver),
         MethodId::SetValues => Ok(make_collection_iterator(
             runtime,
             receiver,
@@ -16174,7 +16174,7 @@ fn construct_map(
         let value = entry_obj
             .get_own_property_by_name("1")
             .unwrap_or(JsValue::UNDEFINED);
-        dispatch_map_set(map, &[key, value]);
+        dispatch_map_set(map, &[key, value])?;
     }
     Ok(map)
 }
@@ -16207,7 +16207,7 @@ fn construct_set(
         let value = result_obj
             .get_own_property_by_name("value")
             .unwrap_or(JsValue::UNDEFINED);
-        dispatch_set_add(set, &[value]);
+        dispatch_set_add(set, &[value])?;
     }
     Ok(set)
 }
@@ -16231,10 +16231,22 @@ fn map_entries(map: JsValue) -> Option<&'static mut JsObject> {
     obj_mut(entries)
 }
 
+fn require_map_entries(map: JsValue) -> Result<&'static mut JsObject, JsError> {
+    map_entries(map).ok_or_else(|| {
+        JsError::Type("Method Map.prototype.* called on incompatible receiver".into())
+    })
+}
+
 fn set_entries(set: JsValue) -> Option<&'static mut JsObject> {
     let set_obj = obj_ref(set)?;
     let entries = set_obj.get_own_property_by_name("$$set_data")?;
     obj_mut(entries)
+}
+
+fn require_set_entries(set: JsValue) -> Result<&'static mut JsObject, JsError> {
+    set_entries(set).ok_or_else(|| {
+        JsError::Type("Method Set.prototype.* called on incompatible receiver".into())
+    })
 }
 
 fn map_find_key(entries: &JsObject, key: JsValue) -> Option<i32> {
@@ -16252,30 +16264,24 @@ fn map_find_key(entries: &JsObject, key: JsValue) -> Option<i32> {
     None
 }
 
-fn dispatch_map_get(receiver: JsValue, args: &[JsValue]) -> JsValue {
+fn dispatch_map_get(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
     let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let entries = match map_entries(receiver) {
-        Some(e) => e,
-        None => return JsValue::UNDEFINED,
-    };
+    let entries = require_map_entries(receiver)?;
     if let Some(idx) = map_find_key(entries, key) {
-        return entries
+        return Ok(entries
             .get_own_property_by_name(&(idx + 1).to_string())
-            .unwrap_or(JsValue::UNDEFINED);
+            .unwrap_or(JsValue::UNDEFINED));
     }
-    JsValue::UNDEFINED
+    Ok(JsValue::UNDEFINED)
 }
 
-fn dispatch_map_set(receiver: JsValue, args: &[JsValue]) -> JsValue {
+fn dispatch_map_set(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
     let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let value = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let entries = match map_entries(receiver) {
-        Some(e) => e,
-        None => return receiver,
-    };
+    let entries = require_map_entries(receiver)?;
     if let Some(idx) = map_find_key(entries, key) {
         entries.set_property_by_name((idx + 1).to_string(), value);
-        return receiver;
+        return Ok(receiver);
     }
     let len = get_array_length(entries);
     entries.set_property_by_name(len.to_string(), key);
@@ -16284,26 +16290,20 @@ fn dispatch_map_set(receiver: JsValue, args: &[JsValue]) -> JsValue {
     if let Some(map_obj) = obj_mut(receiver) {
         map_obj.set_property_by_name("size".to_owned(), JsValue::new_int((len + 2) / 2));
     }
-    receiver
+    Ok(receiver)
 }
 
-fn dispatch_map_has(receiver: JsValue, args: &[JsValue]) -> JsValue {
+fn dispatch_map_has(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
     let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let entries = match map_entries(receiver) {
-        Some(e) => e,
-        None => return JsValue::FALSE,
-    };
-    JsValue::new_bool(map_find_key(entries, key).is_some())
+    let entries = require_map_entries(receiver)?;
+    Ok(JsValue::new_bool(map_find_key(entries, key).is_some()))
 }
 
-fn dispatch_map_delete(receiver: JsValue, args: &[JsValue]) -> JsValue {
+fn dispatch_map_delete(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
     let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let entries = match map_entries(receiver) {
-        Some(e) => e,
-        None => return JsValue::FALSE,
-    };
+    let entries = require_map_entries(receiver)?;
     let Some(idx) = map_find_key(entries, key) else {
-        return JsValue::FALSE;
+        return Ok(JsValue::FALSE);
     };
     let len = get_array_length(entries);
     // Shift remaining entries left by 2.
@@ -16323,17 +16323,16 @@ fn dispatch_map_delete(receiver: JsValue, args: &[JsValue]) -> JsValue {
     if let Some(map_obj) = obj_mut(receiver) {
         map_obj.set_property_by_name("size".to_owned(), JsValue::new_int((len - 2) / 2));
     }
-    JsValue::TRUE
+    Ok(JsValue::TRUE)
 }
 
-fn dispatch_map_clear(receiver: JsValue) -> JsValue {
-    if let Some(entries) = map_entries(receiver) {
-        entries.set_property_by_name("length".to_owned(), JsValue::new_int(0));
-    }
+fn dispatch_map_clear(receiver: JsValue) -> Result<JsValue, JsError> {
+    let entries = require_map_entries(receiver)?;
+    entries.set_property_by_name("length".to_owned(), JsValue::new_int(0));
     if let Some(map_obj) = obj_mut(receiver) {
         map_obj.set_property_by_name("size".to_owned(), JsValue::new_int(0));
     }
-    JsValue::UNDEFINED
+    Ok(JsValue::UNDEFINED)
 }
 
 fn dispatch_map_foreach(
@@ -16381,14 +16380,11 @@ fn set_find(entries: &JsObject, value: JsValue) -> Option<i32> {
     None
 }
 
-fn dispatch_set_add(receiver: JsValue, args: &[JsValue]) -> JsValue {
+fn dispatch_set_add(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
     let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let entries = match set_entries(receiver) {
-        Some(e) => e,
-        None => return receiver,
-    };
+    let entries = require_set_entries(receiver)?;
     if set_find(entries, value).is_some() {
-        return receiver;
+        return Ok(receiver);
     }
     let len = get_array_length(entries);
     entries.set_property_by_name(len.to_string(), value);
@@ -16396,26 +16392,20 @@ fn dispatch_set_add(receiver: JsValue, args: &[JsValue]) -> JsValue {
     if let Some(set_obj) = obj_mut(receiver) {
         set_obj.set_property_by_name("size".to_owned(), JsValue::new_int(len + 1));
     }
-    receiver
+    Ok(receiver)
 }
 
-fn dispatch_set_has(receiver: JsValue, args: &[JsValue]) -> JsValue {
+fn dispatch_set_has(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
     let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let entries = match set_entries(receiver) {
-        Some(e) => e,
-        None => return JsValue::FALSE,
-    };
-    JsValue::new_bool(set_find(entries, value).is_some())
+    let entries = require_set_entries(receiver)?;
+    Ok(JsValue::new_bool(set_find(entries, value).is_some()))
 }
 
-fn dispatch_set_delete(receiver: JsValue, args: &[JsValue]) -> JsValue {
+fn dispatch_set_delete(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
     let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let entries = match set_entries(receiver) {
-        Some(e) => e,
-        None => return JsValue::FALSE,
-    };
+    let entries = require_set_entries(receiver)?;
     let Some(idx) = set_find(entries, value) else {
-        return JsValue::FALSE;
+        return Ok(JsValue::FALSE);
     };
     let len = get_array_length(entries);
     let mut i = idx;
@@ -16430,17 +16420,16 @@ fn dispatch_set_delete(receiver: JsValue, args: &[JsValue]) -> JsValue {
     if let Some(set_obj) = obj_mut(receiver) {
         set_obj.set_property_by_name("size".to_owned(), JsValue::new_int(len - 1));
     }
-    JsValue::TRUE
+    Ok(JsValue::TRUE)
 }
 
-fn dispatch_set_clear(receiver: JsValue) -> JsValue {
-    if let Some(entries) = set_entries(receiver) {
-        entries.set_property_by_name("length".to_owned(), JsValue::new_int(0));
-    }
+fn dispatch_set_clear(receiver: JsValue) -> Result<JsValue, JsError> {
+    let entries = require_set_entries(receiver)?;
+    entries.set_property_by_name("length".to_owned(), JsValue::new_int(0));
     if let Some(set_obj) = obj_mut(receiver) {
         set_obj.set_property_by_name("size".to_owned(), JsValue::new_int(0));
     }
-    JsValue::UNDEFINED
+    Ok(JsValue::UNDEFINED)
 }
 
 fn dispatch_set_foreach(
