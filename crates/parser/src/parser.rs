@@ -6111,8 +6111,41 @@ impl<'src> Parser<'src> {
                 self.emit_op(Op::Pop);
                 // Stack: old_number (the postfix result)
             }
+            LhsTarget::Element { elem_start } => {
+                // Postfix elem++/elem--: need old value returned, new value stored.
+                // Before: [obj_code, key_code, GetElem] → stack: old_value
+                // Truncate GetElem and re-emit with store-back.
+                self.bytecode.truncate(elem_start);
+                // Stack: obj, key
+                self.emit_op(Op::Dup2); // obj, key, obj, key
+                self.emit_op(Op::GetElem); // obj, key, old_value
+                self.emit_op(Op::ToNumeric); // obj, key, old_numeric
+                // Save old_numeric in a temp local
+                let tmp = self.declare_anonymous_local();
+                self.emit_op(Op::SetLocal);
+                self.emit_u16(tmp);
+                // Stack: obj, key, old_numeric → pop old_numeric
+                self.emit_op(Op::Pop);
+                // Stack: obj, key
+                self.emit_op(Op::GetLocal);
+                self.emit_u16(tmp);
+                // Stack: obj, key, old_numeric
+                if increment {
+                    self.emit_op(Op::Inc);
+                } else {
+                    self.emit_op(Op::Dec);
+                }
+                // Stack: obj, key, new_value
+                self.emit_op(Op::SetElem); // stores new_value, pushes new_value
+                self.emit_op(Op::Pop); // pop new_value
+                // Push old value back
+                self.emit_op(Op::GetLocal);
+                self.emit_u16(tmp);
+                // Stack: old_numeric (the postfix result)
+            }
             _ => {
                 // For other targets, just do the increment without store
+                self.emit_op(Op::ToNumeric);
                 if increment {
                     self.emit_op(Op::Inc);
                 } else {
