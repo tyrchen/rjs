@@ -5313,7 +5313,7 @@ fn dispatch_method(
         MethodId::StringToUpperCase => dispatch_string_to_upper(receiver),
         MethodId::StringToLowerCase => dispatch_string_to_lower(receiver),
         MethodId::StringTrim => dispatch_string_trim(receiver),
-        MethodId::StringSplit => dispatch_string_split(runtime, receiver, args),
+        MethodId::StringSplit => dispatch_string_split(runtime, receiver, args, state, ctx),
         MethodId::StringReplace => dispatch_string_replace(receiver, args, state, ctx, runtime),
         MethodId::StringIncludes => dispatch_string_includes(receiver, args),
         MethodId::StringStartsWith => dispatch_string_starts_with(receiver, args),
@@ -8502,20 +8502,141 @@ fn dispatch_string_split(
     runtime: &mut JsRuntime,
     receiver: JsValue,
     args: &[JsValue],
+    _state: &mut VmState<'_>,
+    _ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    let sep = args
-        .first()
-        .copied()
-        .map_or_else(|| "undefined".to_owned(), value_to_string);
-    let parts: Vec<JsValue> = if sep.is_empty() {
+    let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let limit_arg = args.get(1).copied();
+    let limit: usize = match limit_arg {
+        Some(v) if !v.is_undefined() => {
+            let n = value_to_number(v);
+            if n.is_nan() || n < 0.0 {
+                usize::MAX
+            } else {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let l = n as usize;
+                l
+            }
+        }
+        _ => usize::MAX,
+    };
+
+    // Check if arg0 is a RegExp object with Symbol.split
+    if arg0.is_object()
+        && let Some(ptr) = arg0.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(compiled) = get_compiled_regexp(obj) {
+            return split_with_regexp(runtime, &s, compiled, limit);
+        }
+    }
+
+    // If separator is undefined, return array containing the whole string
+    if arg0.is_undefined() {
+        if limit == 0 {
+            return Ok(build_array_from_vec(runtime, &[]));
+        }
+        return Ok(build_array_from_vec(
+            runtime,
+            &[methods::make_string_value(&s)],
+        ));
+    }
+
+    let sep = value_to_string(arg0);
+    let parts: Vec<JsValue> = if limit == 0 {
+        Vec::new()
+    } else if sep.is_empty() {
         s.chars()
+            .take(limit)
             .map(|c| methods::make_string_value(&c.to_string()))
             .collect()
     } else {
-        s.split(&sep).map(methods::make_string_value).collect()
+        s.split(&sep)
+            .take(limit)
+            .map(methods::make_string_value)
+            .collect()
     };
     Ok(build_array_from_vec(runtime, &parts))
+}
+
+/// Split a string using a compiled regexp, implementing `RegExp.prototype[@@split]`.
+fn split_with_regexp(
+    runtime: &mut JsRuntime,
+    s: &str,
+    compiled: &rjs_regexp::CompiledRegExp,
+    limit: usize,
+) -> Result<JsValue, JsError> {
+    if limit == 0 {
+        return Ok(build_array_from_vec(runtime, &[]));
+    }
+
+    // If the string is empty, check if the regexp matches it
+    if s.is_empty() {
+        let m = rjs_regexp::exec(compiled, s, 0);
+        if m.matched {
+            return Ok(build_array_from_vec(runtime, &[]));
+        }
+        return Ok(build_array_from_vec(
+            runtime,
+            &[methods::make_string_value("")],
+        ));
+    }
+
+    let mut parts: Vec<JsValue> = Vec::new();
+    let mut last_end: usize = 0;
+    let mut pos: usize = 0;
+
+    while pos <= s.len() {
+        let m = rjs_regexp::exec(compiled, s, pos);
+        if !m.matched {
+            break;
+        }
+        if let Some(Some((s_idx, e_idx))) = m.captures.first() {
+            // If the match is zero-length and at last_end, advance
+            if *e_idx == last_end && *s_idx == last_end {
+                pos = advance_string_index(s, pos);
+                continue;
+            }
+            parts.push(methods::make_string_value(&s[last_end..*s_idx]));
+            if parts.len() >= limit {
+                return Ok(build_array_from_vec(runtime, &parts));
+            }
+            // Add capturing groups
+            for cap in m.captures.iter().skip(1) {
+                if let Some((cs, ce)) = cap {
+                    parts.push(methods::make_string_value(&s[*cs..*ce]));
+                } else {
+                    parts.push(JsValue::UNDEFINED);
+                }
+                if parts.len() >= limit {
+                    return Ok(build_array_from_vec(runtime, &parts));
+                }
+            }
+            last_end = *e_idx;
+            pos = *e_idx;
+        } else {
+            break;
+        }
+    }
+
+    parts.push(methods::make_string_value(&s[last_end..]));
+    Ok(build_array_from_vec(runtime, &parts))
+}
+
+/// Advance a string position by one UTF-16 code unit (handles surrogates).
+fn advance_string_index(s: &str, pos: usize) -> usize {
+    if pos >= s.len() {
+        return pos + 1;
+    }
+    // Move forward by one UTF-8 char
+    let mut iter = s[pos..].char_indices();
+    iter.next(); // skip current
+    if let Some((offset, _)) = iter.next() {
+        pos + offset
+    } else {
+        s.len()
+    }
 }
 
 fn dispatch_string_replace(
