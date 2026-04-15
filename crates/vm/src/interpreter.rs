@@ -7426,6 +7426,7 @@ fn dispatch_array_map(
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
     let elements = collect_array_elements(obj);
 
@@ -7433,7 +7434,14 @@ fn dispatch_array_map(
     for (i, elem) in elements.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let idx_val = JsValue::new_int(i as i32);
-        let result = call_js_function(callback, &[*elem, idx_val, receiver], state, ctx, runtime)?;
+        let result = call_js_function_with_this(
+            callback,
+            this_arg,
+            &[*elem, idx_val, receiver],
+            state,
+            ctx,
+            runtime,
+        )?;
         results.push(result);
     }
     Ok(build_array_from_vec(runtime, &results))
@@ -7447,6 +7455,7 @@ fn dispatch_array_filter(
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
     let elements = collect_array_elements(obj);
 
@@ -7454,7 +7463,14 @@ fn dispatch_array_filter(
     for (i, elem) in elements.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let idx_val = JsValue::new_int(i as i32);
-        let result = call_js_function(callback, &[*elem, idx_val, receiver], state, ctx, runtime)?;
+        let result = call_js_function_with_this(
+            callback,
+            this_arg,
+            &[*elem, idx_val, receiver],
+            state,
+            ctx,
+            runtime,
+        )?;
         if is_truthy(result) {
             results.push(*elem);
         }
@@ -7470,13 +7486,21 @@ fn dispatch_array_foreach(
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
     let elements = collect_array_elements(obj);
 
     for (i, elem) in elements.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let idx_val = JsValue::new_int(i as i32);
-        call_js_function(callback, &[*elem, idx_val, receiver], state, ctx, runtime)?;
+        call_js_function_with_this(
+            callback,
+            this_arg,
+            &[*elem, idx_val, receiver],
+            state,
+            ctx,
+            runtime,
+        )?;
     }
     Ok(JsValue::UNDEFINED)
 }
