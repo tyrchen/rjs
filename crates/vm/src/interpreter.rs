@@ -16656,12 +16656,14 @@ fn exec_define_class_method(state: &mut VmState<'_>) -> Result<(), JsError> {
                 obj.set_property_with_flags(name, closure_val, method_flags);
             }
             1 | 4 => {
-                // Getter: define as accessor property
-                obj.define_getter(name, closure_val);
+                // Getter: define as accessor property, non-enumerable per spec
+                obj.define_getter(name.clone(), closure_val);
+                obj.set_property_flags(name, PropertyFlags::CONFIGURABLE);
             }
             2 | 5 => {
-                // Setter: define as accessor property
-                obj.define_setter(name, closure_val);
+                // Setter: define as accessor property, non-enumerable per spec
+                obj.define_setter(name.clone(), closure_val);
+                obj.set_property_flags(name, PropertyFlags::CONFIGURABLE);
             }
             _ => {}
         }
