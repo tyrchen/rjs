@@ -292,6 +292,12 @@ impl Interpreter {
             mapped_arg_count: 0,
         };
 
+        // Hoist top-level function declarations: scan the bytecode for
+        // `MakeClosure <u32> + SetGlobal <u32> + Pop` patterns and
+        // pre-install those closures in the globals so they are available
+        // from the beginning of the script (ES spec §15.2.6 step 17d).
+        hoist_script_functions(&mut state);
+
         let result = run_vm_loop(&mut state, ctx, runtime);
         // Drain the microtask queue after top-level execution so that
         // promise reactions observe the spec-mandated ordering. Any
@@ -309,6 +315,58 @@ impl Interpreter {
             return Err(JsError::Exception);
         }
         result
+    }
+}
+
+/// Pre-scan the script bytecode for top-level function declarations
+/// (`MakeClosure <u32> ; SetGlobal <u32> ; Pop`) and execute them
+/// immediately so that function declarations are hoisted to the
+/// beginning of the script per ES spec.
+fn hoist_script_functions(state: &mut VmState<'_>) {
+    const OP_MAKE_CLOSURE: u8 = 93;
+    const OP_SET_GLOBAL: u8 = 10;
+    const OP_POP: u8 = 80;
+
+    let bc = state.bytecode;
+    let mut pc = 0;
+    while pc + 10 < bc.len() {
+        // Look for the pattern: MakeClosure(93) u32 SetGlobal(10) u32 Pop(80)
+        if bc[pc] == OP_MAKE_CLOSURE
+            && pc + 5 < bc.len()
+            && bc[pc + 5] == OP_SET_GLOBAL
+            && pc + 10 < bc.len()
+            && bc[pc + 10] == OP_POP
+        {
+            let func_idx = u32::from_le_bytes([bc[pc + 1], bc[pc + 2], bc[pc + 3], bc[pc + 4]])
+                as usize;
+            let atom_idx =
+                u32::from_le_bytes([bc[pc + 6], bc[pc + 7], bc[pc + 8], bc[pc + 9]]);
+
+            // Only hoist if the function index is in range
+            if func_idx < state.functions.len() {
+                let name = if (atom_idx as usize) < state.constants.len() {
+                    if let Some(ptr) = state.constants[atom_idx as usize].as_ptr() {
+                        let js_str: &JsString = unsafe { &*ptr.cast::<JsString>() };
+                        js_str.to_rust_string()
+                    } else {
+                        pc += 1;
+                        continue;
+                    }
+                } else {
+                    pc += 1;
+                    continue;
+                };
+
+                // Create the closure value (same as exec_make_closure)
+                let closure_val =
+                    JsValue::new_ptr(JsTag::FunctionBytecode, func_idx as *mut u8);
+                let globals = unsafe { &mut *state.globals };
+                globals.insert(name, closure_val);
+            }
+            pc += 11; // Skip past this pattern
+        } else {
+            pc += 1;
+        }
     }
 }
 
