@@ -8414,6 +8414,19 @@ fn dispatch_array_from(
     let map_fn = args.get(1).copied().filter(|v| !v.is_undefined());
     let this_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
 
+    // Null/undefined source throws TypeError
+    if source.is_null_or_undefined() {
+        return Err(JsError::Type(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    // If mapFn is provided but not callable, throw TypeError
+    if let Some(mf) = map_fn
+        && !is_callable(mf)
+    {
+        return Err(JsError::Type("mapFn is not a function".into()));
+    }
+
     // Handle string source
     if source.is_string() {
         let s = methods::js_value_to_rust_string(source);
@@ -8435,36 +8448,58 @@ fn dispatch_array_from(
         return Ok(build_array_from_vec(runtime, &chars));
     }
 
-    // Handle array-like or iterable objects
+    // Check for iterable objects via Symbol.iterator
     if source.is_object()
         && let Some(ptr) = source.as_ptr()
     {
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        let sym_key = format!("@@symbol_{SYM_ITERATOR}");
+        let has_iter = obj.get_property_by_name(&sym_key).is_some()
+            || resolve_object_method(obj, &sym_key).is_some();
 
-        // If it's an array or has length, treat as array-like
-        let len = if obj.class_id() == rjs_core::CLASS_ARRAY {
-            get_array_length(obj)
-        } else {
-            obj.get_own_property_by_name("length")
-                .and_then(|v| {
-                    v.as_int().or_else(|| {
-                        #[allow(clippy::cast_possible_truncation)]
-                        v.as_float64().map(|f| f as i32)
-                    })
-                })
-                .unwrap_or(0)
-        };
+        if has_iter {
+            // Use iterator protocol
+            let iter = get_iterator(source, state, ctx, runtime)?;
+            let mut result = Vec::new();
+            let mut k: i32 = 0;
+            for _ in 0..100_000 {
+                let next = iterator_next(iter, state, ctx, runtime)?;
+                if let Some(next_obj) = obj_ref(next) {
+                    if let Some(done) = next_obj.get_property_by_name("done")
+                        && done == JsValue::TRUE
+                    {
+                        break;
+                    }
+                    let val = next_obj
+                        .get_property_by_name("value")
+                        .unwrap_or(JsValue::UNDEFINED);
+                    let mapped = if let Some(mf) = map_fn {
+                        let idx = JsValue::new_int(k);
+                        call_js_function_with_this(mf, this_arg, &[val, idx], state, ctx, runtime)?
+                    } else {
+                        val
+                    };
+                    result.push(mapped);
+                    k += 1;
+                } else {
+                    break;
+                }
+            }
+            return Ok(build_array_from_vec(runtime, &result));
+        }
+
+        // Array-like: use length property
+        let len = get_array_length(obj);
 
         let mut result = Vec::with_capacity(len as usize);
         for i in 0..len {
             let val = obj
-                .get_own_property_by_name(&i.to_string())
+                .get_property_by_name(&i.to_string())
                 .unwrap_or(JsValue::UNDEFINED);
             let mapped = if let Some(mf) = map_fn {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                 let idx = JsValue::new_int(i);
-                call_js_function_with_this(mf, this_arg, &[val, idx], state, ctx, runtime)
-                    .unwrap_or(JsValue::UNDEFINED)
+                call_js_function_with_this(mf, this_arg, &[val, idx], state, ctx, runtime)?
             } else {
                 val
             };
@@ -8473,6 +8508,7 @@ fn dispatch_array_from(
         return Ok(build_array_from_vec(runtime, &result));
     }
 
+    // Handle number/boolean primitives - return empty array (they have no length/iterator)
     Ok(build_array_from_vec(runtime, &[]))
 }
 
