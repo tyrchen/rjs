@@ -5807,6 +5807,10 @@ fn dispatch_function_bind(
     args: &[JsValue],
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    // Step 2: If IsCallable(Target) is false, throw a TypeError.
+    if !is_callable(receiver) {
+        return Err(JsError::Type("Bind must be called on a function".into()));
+    }
     let this_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let partial_args: Vec<JsValue> = if args.len() > 1 {
         args[1..].to_vec()
@@ -5856,6 +5860,8 @@ fn create_bound_function(
     let bound_length = JsValue::new_int(0);
     obj.set_property_by_name("length".to_owned(), bound_length);
 
+    // Bound functions inherit from Function.prototype per spec
+    set_builtin_proto(&mut obj, BuiltinFn::Function as usize, runtime);
     leak_object(runtime, obj)
 }
 
