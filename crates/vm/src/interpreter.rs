@@ -18584,4 +18584,45 @@ mod tests {
             JsValue::TRUE
         );
     }
+
+    #[test]
+    fn test_should_switch_completion_break() {
+        // switch with break should produce undefined completion value
+        let result = eval_ok("switch ('a') { case 'a': break; default: }");
+        assert!(
+            result.is_undefined(),
+            "expected undefined from switch-break, got {result:?}"
+        );
+
+        // eval() should also return undefined
+        let result2 = eval_ok("eval(\"switch ('a') { case 'a': break; default: }\")");
+        assert!(
+            result2.is_undefined(),
+            "expected undefined from eval(switch-break), got {result2:?}"
+        );
+
+        // With preceding statement, eval should still return undefined
+        let result3 = eval_ok("eval(\"1; switch ('a') { case 'a': break; default: }\")");
+        assert!(
+            result3.is_undefined(),
+            "expected undefined from eval(1;switch-break), got {result3:?}"
+        );
+
+        // With break inside block, completion is the last value before break
+        let result4 = eval_ok("eval('2; switch (\"a\") { case \"a\": { 3; break; } default: }')");
+        assert_eq!(
+            result4,
+            JsValue::new_int(3),
+            "switch with value-then-break should return 3"
+        );
+
+        // continue in switch inside do-while
+        let result5 = eval_ok(
+            "eval('4; do { switch (\"a\") { case \"a\": continue; default: } } while (false)')"
+        );
+        assert!(
+            result5.is_undefined(),
+            "switch continue should return undefined, got {result5:?}"
+        );
+    }
 }

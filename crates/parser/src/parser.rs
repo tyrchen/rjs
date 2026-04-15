@@ -698,6 +698,10 @@ struct LoopContext {
     /// For for-of loops: the local slot holding the iterator object.
     /// When set, `break` emits `IteratorClose` before jumping.
     for_of_iter_slot: Option<u16>,
+    /// True for switch statements: the discriminant is on the stack and must
+    /// be silently popped when `break`/`continue` crosses this boundary to
+    /// reach an enclosing loop.
+    is_switch: bool,
 }
 
 /// Kind of a class element (method, field, accessor, etc.)
@@ -1651,6 +1655,14 @@ impl<'src> Parser<'src> {
         };
 
         if let Some(ctx) = ctx {
+            // Pop switch discriminants for any switch contexts we cross.
+            let switch_pops = self.loop_stack.iter().rev()
+                .take_while(|c| c.break_label != ctx.break_label)
+                .filter(|c| c.is_switch)
+                .count();
+            for _ in 0..switch_pops {
+                self.emit_op(Op::SilentPop);
+            }
             // If breaking out of a for-of loop, close the iterator.
             if let Some(iter_slot) = ctx.for_of_iter_slot {
                 self.emit_iterator_close_for_break(iter_slot);
@@ -1715,6 +1727,14 @@ impl<'src> Parser<'src> {
         };
 
         if let Some(ctx) = ctx {
+            // Pop switch discriminants for any switch contexts we cross.
+            let switch_pops = self.loop_stack.iter().rev()
+                .take_while(|c| c.break_label != ctx.break_label)
+                .filter(|c| c.is_switch)
+                .count();
+            for _ in 0..switch_pops {
+                self.emit_op(Op::SilentPop);
+            }
             if let Some(&(finally_label, needs_pop_catch)) = self.finally_scope_stack.last() {
                 // Continue crosses a try/finally boundary: store the actual
                 // target in pending_abrupt_jump, optionally pop the catch
@@ -1769,6 +1789,7 @@ impl<'src> Parser<'src> {
             continue_label: None,
             name: self.pending_label.take(),
             for_of_iter_slot: None,
+            is_switch: false,
         });
 
         self.parse_iteration_body()?;
@@ -1803,6 +1824,7 @@ impl<'src> Parser<'src> {
             continue_label: Some(continue_label),
             name: self.pending_label.take(),
             for_of_iter_slot: None,
+            is_switch: false,
         });
 
         self.parse_iteration_body()?;
@@ -1915,6 +1937,7 @@ impl<'src> Parser<'src> {
             continue_label: Some(continue_label),
             name: self.pending_label.take(),
             for_of_iter_slot: None,
+            is_switch: false,
         });
 
         // Body
@@ -2315,6 +2338,7 @@ impl<'src> Parser<'src> {
             continue_label: Some(continue_label),
             name: self.pending_label.take(),
             for_of_iter_slot: Some(iter_slot),
+            is_switch: false,
         });
 
         self.parse_iteration_body()?;
@@ -2396,6 +2420,7 @@ impl<'src> Parser<'src> {
             continue_label: Some(continue_label),
             name: self.pending_label.take(),
             for_of_iter_slot: Some(iter_slot),
+            is_switch: false,
         });
 
         self.parse_iteration_body()?;
@@ -2491,6 +2516,7 @@ impl<'src> Parser<'src> {
             continue_label: Some(continue_label),
             name: self.pending_label.take(),
             for_of_iter_slot: None,
+            is_switch: false,
         });
 
         self.parse_iteration_body()?;
@@ -2562,6 +2588,7 @@ impl<'src> Parser<'src> {
             continue_label: Some(continue_label),
             name: self.pending_label.take(),
             for_of_iter_slot: None,
+            is_switch: false,
         });
 
         // Parse body.
@@ -2799,6 +2826,7 @@ impl<'src> Parser<'src> {
             continue_label: None,
             name: self.pending_label.take(),
             for_of_iter_slot: None,
+            is_switch: true,
         });
 
         // The compilation strategy follows QuickJS: case comparisons and
@@ -5546,6 +5574,7 @@ impl<'src> Parser<'src> {
                 continue_label: None,
                 name: Some(label_name),
                 for_of_iter_slot: None,
+                is_switch: false,
             });
             self.parse_non_lexical_statement()?;
             self.loop_stack.pop();
