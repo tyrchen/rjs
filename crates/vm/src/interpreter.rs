@@ -1040,6 +1040,10 @@ fn string_to_number(val: JsValue) -> f64 {
         let trimmed = s.trim();
         if trimmed.is_empty() {
             0.0
+        } else if trimmed == "Infinity" || trimmed == "+Infinity" {
+            f64::INFINITY
+        } else if trimmed == "-Infinity" {
+            f64::NEG_INFINITY
         } else if let Some(rest) = trimmed
             .strip_prefix("0x")
             .or_else(|| trimmed.strip_prefix("0X"))
@@ -1047,7 +1051,22 @@ fn string_to_number(val: JsValue) -> f64 {
             // Hex literal
             i64::from_str_radix(rest, 16).map_or(f64::NAN, |v| v as f64)
         } else {
-            trimmed.parse::<f64>().unwrap_or(f64::NAN)
+            // Rust's f64::parse accepts "inf"/"infinity"/"nan" case-
+            // insensitively, but ECMAScript only accepts "Infinity" (already
+            // handled above).  Reject any other casing.
+            let lower = trimmed.to_ascii_lowercase();
+            if lower == "infinity"
+                || lower == "+infinity"
+                || lower == "-infinity"
+                || lower == "inf"
+                || lower == "+inf"
+                || lower == "-inf"
+                || lower == "nan"
+            {
+                f64::NAN
+            } else {
+                trimmed.parse::<f64>().unwrap_or(f64::NAN)
+            }
         }
     } else {
         f64::NAN

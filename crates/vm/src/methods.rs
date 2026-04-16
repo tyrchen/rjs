@@ -2350,7 +2350,23 @@ pub fn value_to_number(val: JsValue) -> f64 {
             {
                 u64::from_str_radix(rest, 2).map_or(f64::NAN, |n| n as f64)
             } else {
-                trimmed.parse::<f64>().unwrap_or(f64::NAN)
+                // Rust's f64::parse accepts "inf"/"infinity"/"nan" case-
+                // insensitively, but ECMAScript only accepts exactly
+                // "Infinity" / "+Infinity" / "-Infinity" (already handled
+                // above).  Reject any other casing or "inf"/"nan" strings.
+                let lower = trimmed.to_ascii_lowercase();
+                if lower == "infinity"
+                    || lower == "+infinity"
+                    || lower == "-infinity"
+                    || lower == "inf"
+                    || lower == "+inf"
+                    || lower == "-inf"
+                    || lower == "nan"
+                {
+                    f64::NAN
+                } else {
+                    trimmed.parse::<f64>().unwrap_or(f64::NAN)
+                }
             }
         }
         _ => f64::NAN,
