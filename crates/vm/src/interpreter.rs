@@ -11247,16 +11247,36 @@ fn dispatch_object_assign(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !target.is_object() {
-        return Err(JsError::Type("Object.assign called on non-object".into()));
+    let raw_target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    // Per spec, step 1: Let to be ? ToObject(target). This converts
+    // primitives (boolean, number, string) to wrapper objects.
+    if raw_target.is_null_or_undefined() {
+        return Err(JsError::Type(
+            "Cannot convert undefined or null to object".into(),
+        ));
     }
+    let target = if raw_target.is_object() {
+        raw_target
+    } else {
+        to_object_value(runtime, raw_target)?
+    };
     let target_ptr = target
         .as_ptr()
         .ok_or_else(|| JsError::Type("not an object".into()))?;
 
     for source_val in args.iter().skip(1) {
         if source_val.is_null_or_undefined() {
+            continue;
+        }
+        // String sources: each character is an own enumerable property
+        if source_val.is_string() {
+            let s = to_string(*source_val);
+            let target_obj: &mut JsObject = unsafe { &mut *target_ptr.cast::<JsObject>() };
+            for (i, ch) in s.chars().enumerate() {
+                let mut buf = [0u8; 4];
+                let ch_str = ch.encode_utf8(&mut buf);
+                target_obj.set_property_by_name(i.to_string(), make_string_value(ch_str));
+            }
             continue;
         }
         if source_val.is_object()
