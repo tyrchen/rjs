@@ -3377,8 +3377,45 @@ fn to_primitive_hint(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    if !val.is_object() {
+    if !val.is_object() && val.tag() != JsTag::FunctionBytecode as i32 {
         return Ok(val);
+    }
+    // FunctionBytecode values: check if user has set valueOf/toString on the
+    // function, otherwise convert to the default string representation.
+    if val.tag() == JsTag::FunctionBytecode as i32 && !val.is_object() {
+        let func_idx = val.as_ptr().map_or(0, |p| p as usize);
+        // Check for user-defined valueOf first
+        let vo_key = format!("$$func_prop:{func_idx}:valueOf");
+        let ts_key = format!("$$func_prop:{func_idx}:toString");
+        let globals = unsafe { &*state.globals };
+        if hint != "string"
+            && let Some(vo_fn) = globals.get(&vo_key)
+            && is_callable(*vo_fn)
+        {
+            let result = invoke_callable(*vo_fn, val, &[], state, ctx, runtime)?;
+            if !result.is_object() {
+                return Ok(result);
+            }
+        }
+        if let Some(ts_fn) = globals.get(&ts_key)
+            && is_callable(*ts_fn)
+        {
+            let result = invoke_callable(*ts_fn, val, &[], state, ctx, runtime)?;
+            if !result.is_object() {
+                return Ok(result);
+            }
+        }
+        if hint == "string"
+            && let Some(vo_fn) = globals.get(&vo_key)
+            && is_callable(*vo_fn)
+        {
+            let result = invoke_callable(*vo_fn, val, &[], state, ctx, runtime)?;
+            if !result.is_object() {
+                return Ok(result);
+            }
+        }
+        // Default: return function's toString representation
+        return Ok(make_string_value("function() { [native code] }"));
     }
     // Wrapper objects (e.g. new Number(42)) — unwrap the inner primitive.
     if let Some(prim) = get_primitive_value(val) {
