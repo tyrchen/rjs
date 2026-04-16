@@ -364,6 +364,11 @@ pub enum MethodId {
     BooleanToString = 830,
     StringWrapperToString = 831,
     ErrorToString = 832,
+    // Map/WeakMap getOrInsert (ES2025)
+    MapGetOrInsert = 860,
+    MapGetOrInsertComputed = 861,
+    WeakMapGetOrInsert = 862,
+    WeakMapGetOrInsertComputed = 863,
     // Set prototype methods (ES2025)
     SetUnion = 833,
     SetIntersection = 834,
@@ -729,6 +734,11 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::BooleanToString => ("toString", 0),
         MethodId::StringWrapperToString => ("toString", 0),
         MethodId::ErrorToString => ("toString", 0),
+        // Map/WeakMap getOrInsert (ES2025)
+        MethodId::MapGetOrInsert => ("getOrInsert", 2),
+        MethodId::MapGetOrInsertComputed => ("getOrInsertComputed", 2),
+        MethodId::WeakMapGetOrInsert => ("getOrInsert", 2),
+        MethodId::WeakMapGetOrInsertComputed => ("getOrInsertComputed", 2),
         // Set methods (ES2025)
         MethodId::SetUnion => ("union", 1),
         MethodId::SetIntersection => ("intersection", 1),
@@ -1086,6 +1096,10 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         837 => Some(MethodId::SetIsSubsetOf),
         838 => Some(MethodId::SetIsSupersetOf),
         839 => Some(MethodId::SetIsDisjointFrom),
+        860 => Some(MethodId::MapGetOrInsert),
+        861 => Some(MethodId::MapGetOrInsertComputed),
+        862 => Some(MethodId::WeakMapGetOrInsert),
+        863 => Some(MethodId::WeakMapGetOrInsertComputed),
         840 => Some(MethodId::DataViewGetInt8),
         841 => Some(MethodId::DataViewGetUint8),
         842 => Some(MethodId::DataViewGetInt16),
@@ -1315,6 +1329,10 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
             "values" => return Some(make_method_value(MethodId::MapValues)),
             "entries" => return Some(make_method_value(MethodId::MapEntries)),
             "forEach" => return Some(make_method_value(MethodId::MapForEach)),
+            "getOrInsert" => return Some(make_method_value(MethodId::MapGetOrInsert)),
+            "getOrInsertComputed" => {
+                return Some(make_method_value(MethodId::MapGetOrInsertComputed));
+            }
             _ => {}
         }
     }
@@ -1366,6 +1384,10 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
             "set" => return Some(make_method_value(MethodId::WeakMapSet)),
             "has" => return Some(make_method_value(MethodId::WeakMapHas)),
             "delete" => return Some(make_method_value(MethodId::WeakMapDelete)),
+            "getOrInsert" => return Some(make_method_value(MethodId::WeakMapGetOrInsert)),
+            "getOrInsertComputed" => {
+                return Some(make_method_value(MethodId::WeakMapGetOrInsertComputed));
+            }
             _ => {}
         }
     }
@@ -1399,6 +1421,10 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
             "values" => return Some(make_method_value(MethodId::MapValues)),
             "entries" => return Some(make_method_value(MethodId::MapEntries)),
             "forEach" => return Some(make_method_value(MethodId::MapForEach)),
+            "getOrInsert" => return Some(make_method_value(MethodId::MapGetOrInsert)),
+            "getOrInsertComputed" => {
+                return Some(make_method_value(MethodId::MapGetOrInsertComputed));
+            }
             _ => {}
         }
     }
@@ -1433,6 +1459,10 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
             "set" => return Some(make_method_value(MethodId::WeakMapSet)),
             "has" => return Some(make_method_value(MethodId::WeakMapHas)),
             "delete" => return Some(make_method_value(MethodId::WeakMapDelete)),
+            "getOrInsert" => return Some(make_method_value(MethodId::WeakMapGetOrInsert)),
+            "getOrInsertComputed" => {
+                return Some(make_method_value(MethodId::WeakMapGetOrInsertComputed));
+            }
             _ => {}
         }
     }

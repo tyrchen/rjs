@@ -5847,6 +5847,14 @@ fn dispatch_method(
         MethodId::WeakMapSet => dispatch_weakmap_set(receiver, args),
         MethodId::WeakMapHas => dispatch_weakmap_has(receiver, args),
         MethodId::WeakMapDelete => dispatch_weakmap_delete(receiver, args),
+        MethodId::MapGetOrInsert => dispatch_map_get_or_insert(receiver, args),
+        MethodId::MapGetOrInsertComputed => {
+            dispatch_map_get_or_insert_computed(receiver, args, state, ctx, runtime)
+        }
+        MethodId::WeakMapGetOrInsert => dispatch_weakmap_get_or_insert(receiver, args),
+        MethodId::WeakMapGetOrInsertComputed => {
+            dispatch_weakmap_get_or_insert_computed(receiver, args, state, ctx, runtime)
+        }
         // WeakSet instance methods
         MethodId::WeakSetAdd => dispatch_weakset_add(receiver, args),
         MethodId::WeakSetHas => dispatch_weakset_has(receiver, args),
@@ -17115,6 +17123,101 @@ fn dispatch_map_clear(receiver: JsValue) -> Result<JsValue, JsError> {
         map_obj.set_property_by_name("size".to_owned(), JsValue::new_int(0));
     }
     Ok(JsValue::UNDEFINED)
+}
+
+fn dispatch_map_get_or_insert(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let default_value = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let entries = require_map_entries(receiver)?;
+    if let Some(idx) = map_find_key(entries, key) {
+        return Ok(entries
+            .get_own_property_by_name(&(idx + 1).to_string())
+            .unwrap_or(JsValue::UNDEFINED));
+    }
+    let len = get_array_length(entries);
+    entries.set_property_by_name(len.to_string(), key);
+    entries.set_property_by_name((len + 1).to_string(), default_value);
+    entries.set_property_by_name("length".to_owned(), JsValue::new_int(len + 2));
+    if let Some(map_obj) = obj_mut(receiver) {
+        map_obj.set_property_by_name("size".to_owned(), JsValue::new_int((len + 2) / 2));
+    }
+    Ok(default_value)
+}
+
+fn dispatch_map_get_or_insert_computed(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let callback = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let entries = require_map_entries(receiver)?;
+    if let Some(idx) = map_find_key(entries, key) {
+        return Ok(entries
+            .get_own_property_by_name(&(idx + 1).to_string())
+            .unwrap_or(JsValue::UNDEFINED));
+    }
+    if !is_callable(callback) {
+        return Err(JsError::Type("callback is not a function".to_owned()));
+    }
+    let value = call_js_function(callback, &[key], state, ctx, runtime)?;
+    let entries = require_map_entries(receiver)?;
+    let len = get_array_length(entries);
+    entries.set_property_by_name(len.to_string(), key);
+    entries.set_property_by_name((len + 1).to_string(), value);
+    entries.set_property_by_name("length".to_owned(), JsValue::new_int(len + 2));
+    if let Some(map_obj) = obj_mut(receiver) {
+        map_obj.set_property_by_name("size".to_owned(), JsValue::new_int((len + 2) / 2));
+    }
+    Ok(value)
+}
+
+fn dispatch_weakmap_get_or_insert(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let default_value = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !key.is_object() {
+        return Err(JsError::Type(
+            "Invalid value used as weak map key".to_owned(),
+        ));
+    }
+    let entries = require_weakmap_entries(receiver)?;
+    if let Some(idx) = weakmap_find_key(entries, key) {
+        return Ok(entries
+            .get_own_property_by_name(&(idx + 1).to_string())
+            .unwrap_or(JsValue::UNDEFINED));
+    }
+    weakmap_set_entry(receiver, key, default_value);
+    Ok(default_value)
+}
+
+fn dispatch_weakmap_get_or_insert_computed(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let callback = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !key.is_object() {
+        return Err(JsError::Type(
+            "Invalid value used as weak map key".to_owned(),
+        ));
+    }
+    let entries = require_weakmap_entries(receiver)?;
+    if let Some(idx) = weakmap_find_key(entries, key) {
+        return Ok(entries
+            .get_own_property_by_name(&(idx + 1).to_string())
+            .unwrap_or(JsValue::UNDEFINED));
+    }
+    if !is_callable(callback) {
+        return Err(JsError::Type("callback is not a function".to_owned()));
+    }
+    let value = call_js_function(callback, &[key], state, ctx, runtime)?;
+    weakmap_set_entry(receiver, key, value);
+    Ok(value)
 }
 
 fn dispatch_map_foreach(
