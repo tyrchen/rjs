@@ -5734,36 +5734,51 @@ fn dispatch_method(
         MethodId::MapHas => dispatch_map_has(receiver, args),
         MethodId::MapDelete => dispatch_map_delete(receiver, args),
         MethodId::MapClear => dispatch_map_clear(receiver),
-        MethodId::MapKeys => Ok(make_collection_iterator(
-            runtime,
-            receiver,
-            ITER_KIND_MAP_KEYS,
-        )),
-        MethodId::MapValues => Ok(make_collection_iterator(
-            runtime,
-            receiver,
-            ITER_KIND_MAP_VALUES,
-        )),
-        MethodId::MapEntries => Ok(make_collection_iterator(
-            runtime,
-            receiver,
-            ITER_KIND_MAP_ENTRIES,
-        )),
+        MethodId::MapKeys => {
+            require_map_entries(receiver)?;
+            Ok(make_collection_iterator(
+                runtime,
+                receiver,
+                ITER_KIND_MAP_KEYS,
+            ))
+        }
+        MethodId::MapValues => {
+            require_map_entries(receiver)?;
+            Ok(make_collection_iterator(
+                runtime,
+                receiver,
+                ITER_KIND_MAP_VALUES,
+            ))
+        }
+        MethodId::MapEntries => {
+            require_map_entries(receiver)?;
+            Ok(make_collection_iterator(
+                runtime,
+                receiver,
+                ITER_KIND_MAP_ENTRIES,
+            ))
+        }
         MethodId::MapForEach => dispatch_map_foreach(receiver, args, state, ctx, runtime),
         MethodId::SetAdd => dispatch_set_add(receiver, args),
         MethodId::SetHas => dispatch_set_has(receiver, args),
         MethodId::SetDelete => dispatch_set_delete(receiver, args),
         MethodId::SetClear => dispatch_set_clear(receiver),
-        MethodId::SetValues => Ok(make_collection_iterator(
-            runtime,
-            receiver,
-            ITER_KIND_SET_VALUES,
-        )),
-        MethodId::SetEntries => Ok(make_collection_iterator(
-            runtime,
-            receiver,
-            ITER_KIND_SET_ENTRIES,
-        )),
+        MethodId::SetValues => {
+            require_set_entries(receiver)?;
+            Ok(make_collection_iterator(
+                runtime,
+                receiver,
+                ITER_KIND_SET_VALUES,
+            ))
+        }
+        MethodId::SetEntries => {
+            require_set_entries(receiver)?;
+            Ok(make_collection_iterator(
+                runtime,
+                receiver,
+                ITER_KIND_SET_ENTRIES,
+            ))
+        }
         MethodId::SetForEach => dispatch_set_foreach(receiver, args, state, ctx, runtime),
         // WeakMap instance methods
         MethodId::WeakMapGet => dispatch_weakmap_get(receiver, args),
