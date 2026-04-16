@@ -2238,6 +2238,78 @@ fn coerce_object_to_string(
     Ok(value_to_string(obj_val))
 }
 
+/// Spec-compliant `ToString(argument)` that calls user-defined `toString()`
+/// / `valueOf()` for objects (ToPrimitive with hint "string").
+/// For primitives, falls back to the Rust-level `value_to_string`.
+fn js_to_string(
+    val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<String, JsError> {
+    if val.is_object() || val.tag() == JsTag::FunctionBytecode as i32 {
+        coerce_object_to_string(val, state, ctx, runtime)
+    } else {
+        Ok(value_to_string(val))
+    }
+}
+
+/// Spec-compliant `ToNumber(argument)` that calls user-defined `valueOf()`
+/// / `toString()` for objects (ToPrimitive with hint "number").
+/// For primitives, falls back to the Rust-level `value_to_number`.
+fn js_to_number(
+    val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<f64, JsError> {
+    if val.is_object() || val.tag() == JsTag::FunctionBytecode as i32 {
+        let prim = coerce_object_to_primitive_number(val, state, ctx, runtime)?;
+        Ok(value_to_number(prim))
+    } else {
+        Ok(value_to_number(val))
+    }
+}
+
+/// ToPrimitive with hint "number": try `valueOf()` first, then `toString()`.
+fn coerce_object_to_primitive_number(
+    obj_val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    if let Some(ptr) = obj_val.as_ptr() {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        // Check for $$primitive_value first (Number wrapper objects)
+        if let Some(prim) = obj.get_own_property_by_name("$$primitive_value")
+            && !prim.is_object()
+        {
+            return Ok(prim);
+        }
+        // Try valueOf()
+        if let Some(val_of) = obj.get_property_by_name("valueOf")
+            && is_callable(val_of)
+        {
+            let result = invoke_callable(val_of, obj_val, &[], state, ctx, runtime)?;
+            if !result.is_object() {
+                return Ok(result);
+            }
+        }
+        // Try toString()
+        if let Some(to_str) = obj.get_property_by_name("toString")
+            && is_callable(to_str)
+        {
+            let result = invoke_callable(to_str, obj_val, &[], state, ctx, runtime)?;
+            if !result.is_object() {
+                return Ok(result);
+            }
+        }
+    }
+    Err(JsError::Type(
+        "Cannot convert object to primitive value".into(),
+    ))
+}
+
 /// Get the `length` property of an array-like object, invoking accessor
 /// getters when `length` is defined via `Object.defineProperty`.  This
 /// is the spec-compliant `LengthOfArrayLike(obj)` abstraction.
@@ -4896,7 +4968,10 @@ fn exec_make_closure(state: &mut VmState<'_>) -> Result<(), JsError> {
     // Reify the function as a direct pointer to the ParsedFunction so it
     // can be called from any scope (not just the defining scope).
     // This is critical for closures passed across function boundaries.
-    let func = &state.functions[func_idx as usize];
+    let func = state
+        .functions
+        .get(func_idx as usize)
+        .ok_or_else(|| JsError::Type("invalid function index in MakeClosure".into()))?;
     let func_ptr = std::ptr::from_ref(func) as usize;
     debug_assert!(func_ptr >= CLOSURE_PTR_THRESHOLD);
 
@@ -5820,7 +5895,7 @@ fn dispatch_method(
         MethodId::ArrayOf => dispatch_array_of(runtime, args),
         MethodId::StringCharAt => dispatch_string_char_at(receiver, args),
         MethodId::StringCharCodeAt => dispatch_string_char_code_at(receiver, args),
-        MethodId::StringIndexOf => dispatch_string_index_of(receiver, args),
+        MethodId::StringIndexOf => dispatch_string_index_of(receiver, args, state, ctx, runtime),
         MethodId::StringSlice => dispatch_string_slice(receiver, args),
         MethodId::StringSubstring => dispatch_string_substring(receiver, args),
         MethodId::StringToUpperCase => dispatch_string_to_upper(receiver),
@@ -5828,10 +5903,18 @@ fn dispatch_method(
         MethodId::StringTrim => dispatch_string_trim(receiver),
         MethodId::StringSplit => dispatch_string_split(runtime, receiver, args, state, ctx),
         MethodId::StringReplace => dispatch_string_replace(receiver, args, state, ctx, runtime),
-        MethodId::StringIncludes => dispatch_string_includes(receiver, args),
-        MethodId::StringStartsWith => dispatch_string_starts_with(receiver, args),
-        MethodId::StringEndsWith => dispatch_string_ends_with(receiver, args),
-        MethodId::StringLastIndexOf => dispatch_string_last_index_of(receiver, args),
+        MethodId::StringIncludes => {
+            dispatch_string_includes(receiver, args, state, ctx, runtime)
+        }
+        MethodId::StringStartsWith => {
+            dispatch_string_starts_with(receiver, args, state, ctx, runtime)
+        }
+        MethodId::StringEndsWith => {
+            dispatch_string_ends_with(receiver, args, state, ctx, runtime)
+        }
+        MethodId::StringLastIndexOf => {
+            dispatch_string_last_index_of(receiver, args, state, ctx, runtime)
+        }
         MethodId::StringRepeat => dispatch_string_repeat(receiver, args),
         MethodId::StringPadStart => dispatch_string_pad_start(receiver, args),
         MethodId::StringPadEnd => dispatch_string_pad_end(receiver, args),
@@ -9179,18 +9262,25 @@ fn dispatch_string_char_code_at(receiver: JsValue, args: &[JsValue]) -> Result<J
     }
 }
 
-fn dispatch_string_index_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_index_of(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    let search = args
-        .first()
-        .copied()
-        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    let search = if let Some(&arg) = args.first() {
+        js_to_string(arg, state, ctx, runtime)?
+    } else {
+        "undefined".to_owned()
+    };
     let chars: Vec<char> = s.chars().collect();
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let len = chars.len() as i32;
     // Per spec: position = ToIntegerOrInfinity(position), clamped to [0, len].
-    let pos = args.get(1).copied().map_or(0, |v| {
-        let n = value_to_number(v);
+    let pos = if let Some(&v) = args.get(1) {
+        let n = js_to_number(v, state, ctx, runtime)?;
         if n.is_nan() || n < 0.0 {
             0
         } else if n >= f64::from(len) {
@@ -9198,7 +9288,9 @@ fn dispatch_string_index_of(receiver: JsValue, args: &[JsValue]) -> Result<JsVal
         } else {
             n as i32
         }
-    });
+    } else {
+        0
+    };
     let search_chars: Vec<char> = search.chars().collect();
     let search_len = search_chars.len();
     #[allow(clippy::cast_possible_wrap)]
@@ -9525,17 +9617,27 @@ fn dispatch_string_replace(
     Ok(methods::make_string_value(&result))
 }
 
-fn dispatch_string_includes(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_includes(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    let search = args
-        .first()
-        .copied()
-        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    let search = if let Some(&arg) = args.first() {
+        js_to_string(arg, state, ctx, runtime)?
+    } else {
+        "undefined".to_owned()
+    };
     // Per spec: position = ToIntegerOrInfinity(position), clamped to [0, len].
-    let pos = args.get(1).copied().map_or(0, |v| {
-        let n = value_to_number(v);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let pos = if let Some(&v) = args.get(1) {
+        let n = js_to_number(v, state, ctx, runtime)?;
         if n.is_nan() || n < 0.0 { 0 } else { n as usize }
-    });
+    } else {
+        0
+    };
     let chars: Vec<char> = s.chars().collect();
     if pos > chars.len() {
         return Ok(JsValue::FALSE);
@@ -9544,55 +9646,87 @@ fn dispatch_string_includes(receiver: JsValue, args: &[JsValue]) -> Result<JsVal
     Ok(JsValue::new_bool(search_from.contains(&search)))
 }
 
-fn dispatch_string_starts_with(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_starts_with(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    let prefix = args
-        .first()
-        .copied()
-        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    let prefix = if let Some(&arg) = args.first() {
+        js_to_string(arg, state, ctx, runtime)?
+    } else {
+        "undefined".to_owned()
+    };
     let chars: Vec<char> = s.chars().collect();
-    let pos = args.get(1).copied().map_or(0, |v| {
-        let n = value_to_number(v);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let pos = if let Some(&v) = args.get(1) {
+        let n = js_to_number(v, state, ctx, runtime)?;
         if n.is_nan() || n < 0.0 {
             0
         } else {
             (n as usize).min(chars.len())
         }
-    });
+    } else {
+        0
+    };
     let from: String = chars[pos..].iter().collect();
     Ok(JsValue::new_bool(from.starts_with(&prefix)))
 }
 
-fn dispatch_string_ends_with(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_ends_with(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    let suffix = args
-        .first()
-        .copied()
-        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    let suffix = if let Some(&arg) = args.first() {
+        js_to_string(arg, state, ctx, runtime)?
+    } else {
+        "undefined".to_owned()
+    };
     let chars: Vec<char> = s.chars().collect();
     // Per spec: endPosition defaults to length of string
-    let end_pos = args.get(1).copied().map_or(chars.len(), |v| {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let end_pos = if let Some(&v) = args.get(1) {
         if v.is_undefined() {
-            return chars.len();
-        }
-        let n = value_to_number(v);
-        if n.is_nan() || n < 0.0 {
-            0
+            chars.len()
         } else {
-            (n as usize).min(chars.len())
+            let n = js_to_number(v, state, ctx, runtime)?;
+            if n.is_nan() || n < 0.0 {
+                0
+            } else {
+                (n as usize).min(chars.len())
+            }
         }
-    });
+    } else {
+        chars.len()
+    };
     let up_to: String = chars[..end_pos].iter().collect();
     Ok(JsValue::new_bool(up_to.ends_with(&suffix)))
 }
 
-fn dispatch_string_last_index_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_last_index_of(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    let search = args
-        .first()
-        .copied()
-        .map_or_else(|| "undefined".to_owned(), value_to_string);
-    let from_index = args.get(1).copied().map(value_to_number);
+    let search = if let Some(&arg) = args.first() {
+        js_to_string(arg, state, ctx, runtime)?
+    } else {
+        "undefined".to_owned()
+    };
+    let from_index = if let Some(&v) = args.get(1) {
+        Some(js_to_number(v, state, ctx, runtime)?)
+    } else {
+        None
+    };
 
     let chars: Vec<char> = s.chars().collect();
     let search_chars: Vec<char> = search.chars().collect();
