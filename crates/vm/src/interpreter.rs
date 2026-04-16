@@ -5893,11 +5893,15 @@ fn dispatch_method(
         )),
         MethodId::ArrayFrom => dispatch_array_from(runtime, args, state, ctx),
         MethodId::ArrayOf => dispatch_array_of(runtime, args),
-        MethodId::StringCharAt => dispatch_string_char_at(receiver, args),
-        MethodId::StringCharCodeAt => dispatch_string_char_code_at(receiver, args),
+        MethodId::StringCharAt => dispatch_string_char_at(receiver, args, state, ctx, runtime),
+        MethodId::StringCharCodeAt => {
+            dispatch_string_char_code_at(receiver, args, state, ctx, runtime)
+        }
         MethodId::StringIndexOf => dispatch_string_index_of(receiver, args, state, ctx, runtime),
-        MethodId::StringSlice => dispatch_string_slice(receiver, args),
-        MethodId::StringSubstring => dispatch_string_substring(receiver, args),
+        MethodId::StringSlice => dispatch_string_slice(receiver, args, state, ctx, runtime),
+        MethodId::StringSubstring => {
+            dispatch_string_substring(receiver, args, state, ctx, runtime)
+        }
         MethodId::StringToUpperCase => dispatch_string_to_upper(receiver),
         MethodId::StringToLowerCase => dispatch_string_to_lower(receiver),
         MethodId::StringTrim => dispatch_string_trim(receiver),
@@ -5915,9 +5919,9 @@ fn dispatch_method(
         MethodId::StringLastIndexOf => {
             dispatch_string_last_index_of(receiver, args, state, ctx, runtime)
         }
-        MethodId::StringRepeat => dispatch_string_repeat(receiver, args),
-        MethodId::StringPadStart => dispatch_string_pad_start(receiver, args),
-        MethodId::StringPadEnd => dispatch_string_pad_end(receiver, args),
+        MethodId::StringRepeat => dispatch_string_repeat(receiver, args, state, ctx, runtime),
+        MethodId::StringPadStart => dispatch_string_pad_start(receiver, args, state, ctx, runtime),
+        MethodId::StringPadEnd => dispatch_string_pad_end(receiver, args, state, ctx, runtime),
         MethodId::StringTrimStart => dispatch_string_trim_start(receiver),
         MethodId::StringTrimEnd => dispatch_string_trim_end(receiver),
         MethodId::StringAt => dispatch_string_at(receiver, args),
@@ -9242,18 +9246,38 @@ fn get_receiver_string(receiver: JsValue) -> String {
     value_to_string(receiver)
 }
 
-fn dispatch_string_char_at(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_char_at(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    let idx = args.first().copied().map_or(0.0, value_to_number);
+    let idx = if let Some(&v) = args.first() {
+        js_to_number(v, state, ctx, runtime)?
+    } else {
+        0.0
+    };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let idx = idx as usize;
     let ch = s.chars().nth(idx).map_or(String::new(), |c| c.to_string());
     Ok(methods::make_string_value(&ch))
 }
 
-fn dispatch_string_char_code_at(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_char_code_at(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    let idx = args.first().copied().map_or(0.0, value_to_number);
+    let idx = if let Some(&v) = args.first() {
+        js_to_number(v, state, ctx, runtime)?
+    } else {
+        0.0
+    };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let idx = idx as usize;
     match s.chars().nth(idx) {
@@ -9306,14 +9330,28 @@ fn dispatch_string_index_of(
     Ok(JsValue::new_int(-1))
 }
 
-fn dispatch_string_slice(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_slice(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
     let chars: Vec<char> = s.chars().collect();
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let len = chars.len() as i32;
 
-    let start_raw = args.first().copied().map_or(0.0, value_to_number);
-    let end_raw = args.get(1).copied().map_or(f64::from(len), value_to_number);
+    let start_raw = if let Some(&v) = args.first() {
+        js_to_number(v, state, ctx, runtime)?
+    } else {
+        0.0
+    };
+    let end_raw = if let Some(&v) = args.get(1) {
+        js_to_number(v, state, ctx, runtime)?
+    } else {
+        f64::from(len)
+    };
 
     let start = normalize_array_index(start_raw, len);
     let end = normalize_array_index(end_raw, len);
@@ -9325,14 +9363,28 @@ fn dispatch_string_slice(receiver: JsValue, args: &[JsValue]) -> Result<JsValue,
     Ok(methods::make_string_value(&result))
 }
 
-fn dispatch_string_substring(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_substring(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
     let chars: Vec<char> = s.chars().collect();
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let len = chars.len() as i32;
 
-    let start_raw = args.first().copied().map_or(0.0, value_to_number);
-    let end_raw = args.get(1).copied().map_or(f64::from(len), value_to_number);
+    let start_raw = if let Some(&v) = args.first() {
+        js_to_number(v, state, ctx, runtime)?
+    } else {
+        0.0
+    };
+    let end_raw = if let Some(&v) = args.get(1) {
+        js_to_number(v, state, ctx, runtime)?
+    } else {
+        f64::from(len)
+    };
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let mut start = start_raw.clamp(0.0, f64::from(len)) as usize;
@@ -9756,9 +9808,19 @@ fn dispatch_string_last_index_of(
     Ok(JsValue::new_int(-1))
 }
 
-fn dispatch_string_repeat(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_repeat(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    let count = args.first().copied().map_or(0.0, value_to_number);
+    let count = if let Some(&v) = args.first() {
+        js_to_number(v, state, ctx, runtime)?
+    } else {
+        0.0
+    };
     if count < 0.0 || count.is_infinite() {
         return Err(JsError::Range("Invalid count value".into()));
     }
@@ -9767,10 +9829,20 @@ fn dispatch_string_repeat(receiver: JsValue, args: &[JsValue]) -> Result<JsValue
     Ok(methods::make_string_value(&s.repeat(count)))
 }
 
-fn dispatch_string_pad_start(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_pad_start(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
     let chars: Vec<char> = s.chars().collect();
-    let target_len = args.first().copied().map_or(0.0, value_to_number);
+    let target_len = if let Some(&v) = args.first() {
+        js_to_number(v, state, ctx, runtime)?
+    } else {
+        0.0
+    };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let target_len = target_len as usize;
 
@@ -9778,10 +9850,15 @@ fn dispatch_string_pad_start(receiver: JsValue, args: &[JsValue]) -> Result<JsVa
         return Ok(methods::make_string_value(&s));
     }
 
-    let fill_str = args
-        .get(1)
-        .filter(|v| !v.is_undefined())
-        .map_or_else(|| " ".to_owned(), |v| value_to_string(*v));
+    let fill_str = if let Some(&v) = args.get(1) {
+        if v.is_undefined() {
+            " ".to_owned()
+        } else {
+            js_to_string(v, state, ctx, runtime)?
+        }
+    } else {
+        " ".to_owned()
+    };
 
     if fill_str.is_empty() {
         return Ok(methods::make_string_value(&s));
@@ -9797,10 +9874,20 @@ fn dispatch_string_pad_start(receiver: JsValue, args: &[JsValue]) -> Result<JsVa
     Ok(methods::make_string_value(&result))
 }
 
-fn dispatch_string_pad_end(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_pad_end(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
     let chars: Vec<char> = s.chars().collect();
-    let target_len = args.first().copied().map_or(0.0, value_to_number);
+    let target_len = if let Some(&v) = args.first() {
+        js_to_number(v, state, ctx, runtime)?
+    } else {
+        0.0
+    };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let target_len = target_len as usize;
 
@@ -9808,10 +9895,15 @@ fn dispatch_string_pad_end(receiver: JsValue, args: &[JsValue]) -> Result<JsValu
         return Ok(methods::make_string_value(&s));
     }
 
-    let fill_str = args
-        .get(1)
-        .filter(|v| !v.is_undefined())
-        .map_or_else(|| " ".to_owned(), |v| value_to_string(*v));
+    let fill_str = if let Some(&v) = args.get(1) {
+        if v.is_undefined() {
+            " ".to_owned()
+        } else {
+            js_to_string(v, state, ctx, runtime)?
+        }
+    } else {
+        " ".to_owned()
+    };
 
     if fill_str.is_empty() {
         return Ok(methods::make_string_value(&s));
