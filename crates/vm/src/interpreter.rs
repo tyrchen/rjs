@@ -2522,6 +2522,7 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
             ("valueOf", MethodId::ValueOf),
             ("toPrecision", MethodId::NumberToPrecision),
             ("toExponential", MethodId::NumberToExponential),
+            ("toLocaleString", MethodId::ToString),
         ]
     } else if builtin_id == BuiltinFn::StringFn as usize {
         &[
@@ -2551,6 +2552,9 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
             ("match", MethodId::StringMatch),
             ("normalize", MethodId::StringNormalize),
             ("codePointAt", MethodId::StringCodePointAt),
+            ("localeCompare", MethodId::StringLocaleCompare),
+            ("toString", MethodId::StringWrapperToString),
+            ("valueOf", MethodId::StringWrapperToString),
         ]
     } else if builtin_id == BuiltinFn::TypedArray as usize {
         &[
