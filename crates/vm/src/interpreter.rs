@@ -10506,7 +10506,10 @@ fn dispatch_object_get_own_property_descriptor(
     // `.length` properties per the spec.
     if obj_val.tag() == JsTag::FunctionBytecode as i32 {
         return Ok(build_function_value_descriptor(
-            obj_val, &prop_name, runtime,
+            obj_val,
+            &prop_name,
+            state.globals,
+            runtime,
         ));
     }
 
@@ -10534,9 +10537,18 @@ fn dispatch_object_get_own_property_descriptor(
 fn build_function_value_descriptor(
     func_val: JsValue,
     prop_name: &str,
+    globals: *mut HashMap<String, JsValue>,
     runtime: &mut JsRuntime,
 ) -> JsValue {
     let func_idx = func_val.as_ptr().map_or(0, |p| p as usize);
+
+    // Check user-defined function properties stored via globals side channel
+    // first, so user-set properties override built-in defaults.
+    let func_prop_key = format!("$$func_prop:{func_idx}:{prop_name}");
+    let globals_ref = unsafe { &*globals };
+    if let Some(val) = globals_ref.get(&func_prop_key) {
+        return make_data_descriptor(*val, true, false, true, runtime);
+    }
 
     // --- Bound method: only `.length` and `.name` ---
     if let Some(mid) = extract_method_id_from_idx(func_idx) {
@@ -10574,7 +10586,6 @@ fn build_function_value_descriptor(
                 let len = JsValue::new_int(func.fn_length as i32);
                 make_data_descriptor(len, false, false, true, runtime)
             }
-            "prototype" => JsValue::UNDEFINED,
             _ => JsValue::UNDEFINED,
         };
     }
