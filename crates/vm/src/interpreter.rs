@@ -5844,9 +5844,13 @@ fn dispatch_method(
         MethodId::HasOwnProperty => dispatch_has_own_property(receiver, args),
         MethodId::ArrayPush => dispatch_array_push(receiver, args),
         MethodId::ArrayPop => dispatch_array_pop(receiver),
-        MethodId::ArrayJoin => dispatch_array_join(receiver, args),
-        MethodId::ArrayIndexOf => dispatch_array_index_of(receiver, args),
-        MethodId::ArrayIncludes => dispatch_array_includes(receiver, args),
+        MethodId::ArrayJoin => dispatch_array_join(receiver, args, state, ctx, runtime),
+        MethodId::ArrayIndexOf => {
+            dispatch_array_index_of(receiver, args, state, ctx, runtime)
+        }
+        MethodId::ArrayIncludes => {
+            dispatch_array_includes(receiver, args, state, ctx, runtime)
+        }
         MethodId::ArrayMap => dispatch_array_map(receiver, args, state, ctx, runtime),
         MethodId::ArrayFilter => dispatch_array_filter(receiver, args, state, ctx, runtime),
         MethodId::ArrayForEach => dispatch_array_foreach(receiver, args, state, ctx, runtime),
@@ -5865,7 +5869,9 @@ fn dispatch_method(
         }
         MethodId::ArrayFill => dispatch_array_fill(receiver, args),
         MethodId::ArrayCopyWithin => dispatch_array_copy_within(receiver, args),
-        MethodId::ArrayLastIndexOf => dispatch_array_last_index_of(receiver, args),
+        MethodId::ArrayLastIndexOf => {
+            dispatch_array_last_index_of(receiver, args, state, ctx, runtime)
+        }
         MethodId::ArrayFind => dispatch_array_find(receiver, args, state, ctx, runtime),
         MethodId::ArrayFindIndex => dispatch_array_find_index(receiver, args, state, ctx, runtime),
         MethodId::ArrayFindLast => dispatch_array_find_last(receiver, args, state, ctx, runtime),
@@ -8135,20 +8141,47 @@ fn dispatch_array_pop(receiver: JsValue) -> Result<JsValue, JsError> {
     Ok(val)
 }
 
-fn dispatch_array_join(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_array_join(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let obj = receiver_as_object(receiver)?;
-    let sep = args
-        .first()
-        .copied()
-        .filter(|v| !v.is_undefined())
-        .map_or_else(|| ",".to_owned(), value_to_string);
-    Ok(methods::make_string_value(&array_join_impl(obj, &sep)))
+    let sep = if let Some(&v) = args.first() {
+        if v.is_undefined() {
+            ",".to_owned()
+        } else {
+            js_to_string(v, state, ctx, runtime)?
+        }
+    } else {
+        ",".to_owned()
+    };
+    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let parts: Vec<String> = elements
+        .iter()
+        .map(|v| {
+            if v.is_null_or_undefined() {
+                String::new()
+            } else {
+                value_to_string(*v)
+            }
+        })
+        .collect();
+    Ok(methods::make_string_value(&parts.join(&sep)))
 }
 
-fn dispatch_array_index_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_array_index_of(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let search = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements(obj);
+    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let len = elements.len() as i32;
     let from_index = if args.len() >= 2 {
@@ -8173,10 +8206,16 @@ fn dispatch_array_index_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValu
     Ok(JsValue::new_int(-1))
 }
 
-fn dispatch_array_includes(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_array_includes(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let search = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements(obj);
+    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let len = elements.len() as i32;
     let from_index = if args.len() >= 2 {
@@ -8718,10 +8757,16 @@ fn dispatch_array_copy_within(receiver: JsValue, args: &[JsValue]) -> Result<JsV
     Ok(receiver)
 }
 
-fn dispatch_array_last_index_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_array_last_index_of(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let search = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements(obj);
+    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let from = if args.len() >= 2 {
         let raw = value_to_number(args[1]);
