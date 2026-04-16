@@ -5924,13 +5924,17 @@ fn dispatch_method(
         MethodId::StringPadEnd => dispatch_string_pad_end(receiver, args, state, ctx, runtime),
         MethodId::StringTrimStart => dispatch_string_trim_start(receiver),
         MethodId::StringTrimEnd => dispatch_string_trim_end(receiver),
-        MethodId::StringAt => dispatch_string_at(receiver, args),
-        MethodId::StringConcat => dispatch_string_concat(receiver, args),
-        MethodId::StringReplaceAll => dispatch_string_replace_all(receiver, args),
+        MethodId::StringAt => dispatch_string_at(receiver, args, state, ctx, runtime),
+        MethodId::StringConcat => dispatch_string_concat(receiver, args, state, ctx, runtime),
+        MethodId::StringReplaceAll => {
+            dispatch_string_replace_all(receiver, args, state, ctx, runtime)
+        }
         MethodId::StringSearch => dispatch_string_search(receiver, args),
         MethodId::StringMatch => dispatch_string_match(runtime, receiver, args),
         MethodId::StringNormalize => dispatch_string_normalize(receiver),
-        MethodId::StringCodePointAt => dispatch_string_code_point_at(receiver, args),
+        MethodId::StringCodePointAt => {
+            dispatch_string_code_point_at(receiver, args, state, ctx, runtime)
+        }
         MethodId::StringLocaleCompare => dispatch_string_locale_compare(receiver, args),
         MethodId::ObjectKeys => dispatch_object_keys(runtime, args, state),
         MethodId::ObjectValues => dispatch_object_values(runtime, args, state, ctx),
@@ -9929,10 +9933,20 @@ fn dispatch_string_trim_end(receiver: JsValue) -> Result<JsValue, JsError> {
     Ok(methods::make_string_value(s.trim_end()))
 }
 
-fn dispatch_string_at(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_at(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
     let chars: Vec<char> = s.chars().collect();
-    let idx = args.first().copied().map_or(0.0, value_to_number);
+    let idx = if let Some(&v) = args.first() {
+        js_to_number(v, state, ctx, runtime)?
+    } else {
+        0.0
+    };
     #[allow(clippy::cast_possible_truncation)]
     let idx = idx as i64;
     #[allow(clippy::cast_possible_wrap)]
@@ -9946,24 +9960,38 @@ fn dispatch_string_at(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, Js
     Ok(methods::make_string_value(&ch.to_string()))
 }
 
-fn dispatch_string_concat(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_concat(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let mut result = get_receiver_string(receiver);
-    for arg in args {
-        result.push_str(&value_to_string(*arg));
+    for &arg in args {
+        result.push_str(&js_to_string(arg, state, ctx, runtime)?);
     }
     Ok(methods::make_string_value(&result))
 }
 
-fn dispatch_string_replace_all(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_replace_all(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    let search = args
-        .first()
-        .copied()
-        .map_or_else(|| "undefined".to_owned(), value_to_string);
-    let replacement = args
-        .get(1)
-        .copied()
-        .map_or_else(|| "undefined".to_owned(), value_to_string);
+    let search = if let Some(&arg) = args.first() {
+        js_to_string(arg, state, ctx, runtime)?
+    } else {
+        "undefined".to_owned()
+    };
+    let replacement = if let Some(&arg) = args.get(1) {
+        js_to_string(arg, state, ctx, runtime)?
+    } else {
+        "undefined".to_owned()
+    };
     if search.is_empty() {
         // Insert replacement between every character and at start/end
         let chars: Vec<char> = s.chars().collect();
@@ -10141,9 +10169,19 @@ fn dispatch_string_normalize(receiver: JsValue) -> Result<JsValue, JsError> {
     Ok(methods::make_string_value(&s))
 }
 
-fn dispatch_string_code_point_at(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_code_point_at(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    let idx = args.first().copied().map_or(0.0, value_to_number);
+    let idx = if let Some(&v) = args.first() {
+        js_to_number(v, state, ctx, runtime)?
+    } else {
+        0.0
+    };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let idx = idx as usize;
     match s.chars().nth(idx) {
