@@ -11054,6 +11054,10 @@ fn dispatch_object_seal(args: &[JsValue]) -> Result<JsValue, JsError> {
 
 fn dispatch_object_is_frozen(args: &[JsValue]) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    // FunctionBytecode values are objects in JS semantics — not frozen
+    if obj_val.tag() == JsTag::FunctionBytecode as i32 {
+        return Ok(JsValue::FALSE);
+    }
     if !obj_val.is_object() {
         // Per spec, non-objects are considered frozen
         return Ok(JsValue::TRUE);
@@ -11067,6 +11071,10 @@ fn dispatch_object_is_frozen(args: &[JsValue]) -> Result<JsValue, JsError> {
 
 fn dispatch_object_is_sealed(args: &[JsValue]) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    // FunctionBytecode values are objects in JS semantics — not sealed
+    if obj_val.tag() == JsTag::FunctionBytecode as i32 {
+        return Ok(JsValue::FALSE);
+    }
     if !obj_val.is_object() {
         return Ok(JsValue::TRUE);
     }
@@ -11092,6 +11100,10 @@ fn dispatch_object_prevent_extensions(args: &[JsValue]) -> Result<JsValue, JsErr
 
 fn dispatch_object_is_extensible(args: &[JsValue]) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    // FunctionBytecode values are objects in JS semantics — extensible
+    if obj_val.tag() == JsTag::FunctionBytecode as i32 {
+        return Ok(JsValue::TRUE);
+    }
     if !obj_val.is_object() {
         return Ok(JsValue::FALSE);
     }
