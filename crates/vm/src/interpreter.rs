@@ -5849,6 +5849,9 @@ fn dispatch_method(
         // TypedArray static methods
         MethodId::TypedArrayFrom => dispatch_ta_from(runtime, receiver, args, state, ctx),
         MethodId::TypedArrayOf => dispatch_ta_of(runtime, receiver, args),
+        // ArrayBuffer instance methods
+        MethodId::ArrayBufferSlice => dispatch_arraybuffer_slice(runtime, receiver, args),
+        MethodId::ArrayBufferByteLength => dispatch_arraybuffer_byte_length(receiver),
         // DataView getters
         MethodId::DataViewGetInt8 => dispatch_dataview_get(receiver, args, 1, 0),
         MethodId::DataViewGetUint8 => dispatch_dataview_get(receiver, args, 1, 1),
@@ -12376,6 +12379,77 @@ fn construct_data_view(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsVa
         JsValue::new_int(byte_length as i32),
     );
     Ok(leak_object(runtime, obj))
+}
+
+fn dispatch_arraybuffer_slice(
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let obj = obj_ref(receiver)
+        .ok_or_else(|| JsError::Type("ArrayBuffer.prototype.slice called on non-object".into()))?;
+    if !obj.has_own_property_by_name("$$is_array_buffer") {
+        return Err(JsError::Type(
+            "ArrayBuffer.prototype.slice called on incompatible receiver".into(),
+        ));
+    }
+    let data = obj
+        .buffer_data()
+        .ok_or_else(|| JsError::Type("ArrayBuffer has been detached".into()))?;
+    let len = data.len();
+    let start_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let end_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let relative_start = if start_arg.is_undefined() {
+        0.0
+    } else {
+        value_to_number(start_arg)
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let first = if relative_start < 0.0 {
+        (len as f64 + relative_start).max(0.0) as usize
+    } else {
+        (relative_start as usize).min(len)
+    };
+    let relative_end = if end_arg.is_undefined() {
+        #[allow(clippy::cast_precision_loss)]
+        let v = len as f64;
+        v
+    } else {
+        value_to_number(end_arg)
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let fin = if relative_end < 0.0 {
+        (len as f64 + relative_end).max(0.0) as usize
+    } else {
+        (relative_end as usize).min(len)
+    };
+    let new_len = fin.saturating_sub(first);
+    let new_data = if new_len > 0 {
+        data[first..first + new_len].to_vec()
+    } else {
+        vec![0u8; 0]
+    };
+    let shape = rjs_core::Shape::new(None);
+    let mut new_buf = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    new_buf.set_property_by_name("$$is_array_buffer".to_owned(), JsValue::TRUE);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    new_buf.set_property_by_name("byteLength".to_owned(), JsValue::new_int(new_len as i32));
+    new_buf.set_buffer(new_data);
+    Ok(leak_object(runtime, new_buf))
+}
+
+fn dispatch_arraybuffer_byte_length(receiver: JsValue) -> Result<JsValue, JsError> {
+    let obj = obj_ref(receiver).ok_or_else(|| {
+        JsError::Type("get ArrayBuffer.prototype.byteLength called on non-object".into())
+    })?;
+    if !obj.has_own_property_by_name("$$is_array_buffer") {
+        return Err(JsError::Type(
+            "get ArrayBuffer.prototype.byteLength called on incompatible receiver".into(),
+        ));
+    }
+    let len = obj.buffer_data().map_or(0, <[u8]>::len);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    Ok(JsValue::new_int(len as i32))
 }
 
 /// Resolve the DataView's underlying buffer, byte offset, and validate access.

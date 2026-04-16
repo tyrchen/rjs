@@ -340,6 +340,8 @@ pub enum MethodId {
     BigIntAsIntN = 781,
     // ArrayBuffer static methods
     ArrayBufferIsView = 790,
+    ArrayBufferSlice = 791,
+    ArrayBufferByteLength = 792,
     // RegExp instance methods
     RegExpTest = 800,
     RegExpExec = 801,
@@ -696,6 +698,8 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::BigIntAsIntN => ("asIntN", 2),
         // ArrayBuffer
         MethodId::ArrayBufferIsView => ("isView", 1),
+        MethodId::ArrayBufferSlice => ("slice", 2),
+        MethodId::ArrayBufferByteLength => ("byteLength", 0),
         // RegExp
         MethodId::RegExpTest => ("test", 1),
         MethodId::RegExpExec => ("exec", 1),
@@ -1038,6 +1042,8 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         780 => Some(MethodId::BigIntAsUintN),
         781 => Some(MethodId::BigIntAsIntN),
         790 => Some(MethodId::ArrayBufferIsView),
+        791 => Some(MethodId::ArrayBufferSlice),
+        792 => Some(MethodId::ArrayBufferByteLength),
         800 => Some(MethodId::RegExpTest),
         801 => Some(MethodId::RegExpExec),
         802 => Some(MethodId::RegExpToString),
@@ -1403,6 +1409,14 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
     // WeakRef instance method
     if obj.has_own_property_by_name("$$weakref_target") && name == "deref" {
         return Some(make_method_value(MethodId::WeakRefDeref));
+    }
+
+    // ArrayBuffer instance methods
+    if (obj.has_own_property_by_name("$$is_array_buffer")
+        || obj.has_own_property_by_name("$$arraybuffer_proto_proxy"))
+        && name == "slice"
+    {
+        return Some(make_method_value(MethodId::ArrayBufferSlice));
     }
 
     // DataView instance methods
