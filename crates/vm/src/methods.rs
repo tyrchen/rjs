@@ -162,6 +162,8 @@ pub enum MethodId {
     PromiseRace = 113,
     PromiseAllSettled = 114,
     PromiseAny = 115,
+    PromiseTry = 116,
+    PromiseWithResolvers = 117,
     // Promise instance methods
     PromiseThen = 120,
     PromiseCatch = 121,
@@ -574,6 +576,8 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::PromiseRace => ("race", 1),
         MethodId::PromiseAllSettled => ("allSettled", 1),
         MethodId::PromiseAny => ("any", 1),
+        MethodId::PromiseTry => ("try", 1),
+        MethodId::PromiseWithResolvers => ("withResolvers", 0),
         // Promise instance methods
         MethodId::PromiseThen => ("then", 2),
         MethodId::PromiseCatch => ("catch", 1),
@@ -980,6 +984,8 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         113 => Some(MethodId::PromiseRace),
         114 => Some(MethodId::PromiseAllSettled),
         115 => Some(MethodId::PromiseAny),
+        116 => Some(MethodId::PromiseTry),
+        117 => Some(MethodId::PromiseWithResolvers),
         120 => Some(MethodId::PromiseThen),
         121 => Some(MethodId::PromiseCatch),
         122 => Some(MethodId::PromiseFinally),
@@ -1805,6 +1811,8 @@ pub fn resolve_promise_static(name: &str) -> Option<JsValue> {
         "race" => Some(make_method_value(MethodId::PromiseRace)),
         "allSettled" => Some(make_method_value(MethodId::PromiseAllSettled)),
         "any" => Some(make_method_value(MethodId::PromiseAny)),
+        "try" => Some(make_method_value(MethodId::PromiseTry)),
+        "withResolvers" => Some(make_method_value(MethodId::PromiseWithResolvers)),
         _ => None,
     }
 }

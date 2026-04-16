@@ -6126,6 +6126,8 @@ fn dispatch_method(
         MethodId::PromiseRace => dispatch_promise_race(args, state, ctx, runtime),
         MethodId::PromiseAllSettled => dispatch_promise_all_settled(args, state, ctx, runtime),
         MethodId::PromiseAny => dispatch_promise_any(args, state, ctx, runtime),
+        MethodId::PromiseTry => dispatch_promise_try(args, state, ctx, runtime),
+        MethodId::PromiseWithResolvers => dispatch_promise_with_resolvers(runtime),
         MethodId::PromiseThen => dispatch_promise_then(receiver, args, state, ctx, runtime),
         MethodId::PromiseCatch => dispatch_promise_catch(receiver, args, state, ctx, runtime),
         MethodId::PromiseFinally => dispatch_promise_finally(receiver, args, state, ctx, runtime),
@@ -17986,6 +17988,48 @@ fn dispatch_promise_any(
     }
     all_helper(runtime, &items, result, AllKind::Any);
     Ok(result)
+}
+
+/// `Promise.try(callbackfn, ...args)` — ES2025
+///
+/// Equivalent to `new Promise(resolve => resolve(callbackfn(...args)))` but
+/// catches synchronous exceptions and rejects the returned promise with them.
+fn dispatch_promise_try(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(callback) {
+        return Err(JsError::Type("Promise.try: argument is not a function".into()));
+    }
+    let call_args = if args.len() > 1 { &args[1..] } else { &[] };
+    let result = new_pending_promise(runtime);
+    match call_js_function(callback, call_args, state, ctx, runtime) {
+        Ok(value) => promise_resolve(runtime, result, value),
+        Err(e) => {
+            let reason = js_error_to_value(runtime, &e);
+            promise_reject(runtime, result, reason);
+        }
+    }
+    Ok(result)
+}
+
+/// `Promise.withResolvers()` — ES2024
+///
+/// Returns a plain object with `{ promise, resolve, reject }`.
+fn dispatch_promise_with_resolvers(runtime: &mut JsRuntime) -> Result<JsValue, JsError> {
+    let promise = new_pending_promise(runtime);
+    let resolve_fn = make_resolver(runtime, promise, RESOLVER_KIND_RESOLVE);
+    let reject_fn = make_resolver(runtime, promise, RESOLVER_KIND_REJECT);
+
+    let shape = rjs_core::Shape::new(None);
+    let mut result_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    result_obj.set_property_by_name("promise".to_owned(), promise);
+    result_obj.set_property_by_name("resolve".to_owned(), resolve_fn);
+    result_obj.set_property_by_name("reject".to_owned(), reject_fn);
+    Ok(leak_object(runtime, result_obj))
 }
 
 /// Execute `await expr` in an async function.
