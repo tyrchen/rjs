@@ -4844,14 +4844,41 @@ fn exec_make_closure(state: &mut VmState<'_>) -> Result<(), JsError> {
         debug_assert!(cs_ptr >= CLOSURE_PTR_THRESHOLD);
         #[allow(clippy::cast_possible_truncation)]
         let val = JsValue::new_ptr(JsTag::FunctionBytecode, cs_ptr as *mut u8);
+        // Migrate any $$func_prop entries from old raw index to new closure pointer key.
+        migrate_func_props(func_idx as usize, cs_ptr, state);
         state.stack.push(val);
         return Ok(());
     }
 
     #[allow(clippy::cast_possible_truncation)]
     let val = JsValue::new_ptr(JsTag::FunctionBytecode, func_ptr as *mut u8);
+    // Migrate any $$func_prop entries from old raw index to new pointer key.
+    migrate_func_props(func_idx as usize, func_ptr, state);
     state.stack.push(val);
     Ok(())
+}
+
+/// Migrate `$$func_prop:{old_idx}:*` entries to `$$func_prop:{new_idx}:*`
+/// in the globals side channel. This is needed when a hoisted function
+/// declaration had properties set on it (e.g., `foo.prototype = ...`) before
+/// the `MakeClosure` opcode reifies it to a heap pointer.
+fn migrate_func_props(old_idx: usize, new_idx: usize, state: &mut VmState<'_>) {
+    if old_idx == new_idx {
+        return;
+    }
+    let old_prefix = format!("$$func_prop:{old_idx}:");
+    let globals = unsafe { &mut *state.globals };
+    let to_migrate: Vec<(String, JsValue)> = globals
+        .iter()
+        .filter(|(k, _)| k.starts_with(&old_prefix))
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    for (old_key, val) in to_migrate {
+        let prop_name = &old_key[old_prefix.len()..];
+        let new_key = format!("$$func_prop:{new_idx}:{prop_name}");
+        globals.insert(new_key, val);
+        globals.remove(&old_key);
+    }
 }
 
 /// Restore a captured with-stack from the globals side channel.
