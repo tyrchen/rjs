@@ -9117,15 +9117,33 @@ fn dispatch_string_index_of(receiver: JsValue, args: &[JsValue]) -> Result<JsVal
         .first()
         .copied()
         .map_or_else(|| "undefined".to_owned(), value_to_string);
-    match s.find(&search) {
-        Some(byte_pos) => {
-            // Convert byte position to char position
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let char_pos = s[..byte_pos].chars().count() as i32;
-            Ok(JsValue::new_int(char_pos))
+    let chars: Vec<char> = s.chars().collect();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let len = chars.len() as i32;
+    // Per spec: position = ToIntegerOrInfinity(position), clamped to [0, len].
+    let pos = args.get(1).copied().map_or(0, |v| {
+        let n = value_to_number(v);
+        if n.is_nan() || n < 0.0 {
+            0
+        } else if n >= f64::from(len) {
+            len
+        } else {
+            n as i32
         }
-        None => Ok(JsValue::new_int(-1)),
+    });
+    let search_chars: Vec<char> = search.chars().collect();
+    let search_len = search_chars.len();
+    #[allow(clippy::cast_possible_wrap)]
+    for i in (pos as usize)..=chars.len() {
+        if i + search_len > chars.len() {
+            break;
+        }
+        if chars[i..i + search_len] == search_chars[..] {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            return Ok(JsValue::new_int(i as i32));
+        }
     }
+    Ok(JsValue::new_int(-1))
 }
 
 fn dispatch_string_slice(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
@@ -10268,6 +10286,23 @@ fn materialize_func_as_object(
                 "name".to_owned(),
                 make_string_value(builtin_constructor_name(builtin_id)),
             );
+        }
+    }
+
+    // Add "prototype" property for constructors (both user-defined and builtin).
+    if !obj.has_own_property_by_name("prototype") {
+        if func_idx >= CLOSURE_PTR_THRESHOLD {
+            // User-defined function: check globals side-channel for prototype
+            let proto_key = format!("$$func_prop:{func_idx}:prototype");
+            let g = unsafe { &*globals };
+            if let Some(&proto) = g.get(&proto_key) {
+                obj.set_property_by_name("prototype".to_owned(), proto);
+            }
+        } else if func_idx >= BUILTIN_FN_MARKER {
+            let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            if let Some(proto) = make_builtin_prototype_proxy(builtin_id, runtime) {
+                obj.set_property_by_name("prototype".to_owned(), proto);
+            }
         }
     }
 
