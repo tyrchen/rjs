@@ -399,7 +399,15 @@ impl<'a> Compiler<'a> {
             | b'[' | b']' | b'|' => {
                 self.emit_char_match(c as char);
             }
-            _ => return Err(RegExpError::InvalidEscape(c as char)),
+            _ => {
+                // Identity escape: in non-unicode mode, any character after
+                // \ matches itself literally.  In unicode mode this would be
+                // a SyntaxError, but we default to non-unicode.
+                if self.flags.unicode {
+                    return Err(RegExpError::InvalidEscape(c as char));
+                }
+                self.emit_char_match(c as char);
+            }
         }
         Ok(())
     }
@@ -470,7 +478,13 @@ impl<'a> Compiler<'a> {
                     b'0' => Ok(0),
                     b'\\' | b'/' | b']' | b'[' | b'^' | b'-' | b'.' | b'*' | b'+' | b'?' | b'{'
                     | b'}' | b'(' | b')' | b'|' => Ok(u32::from(c)),
-                    _ => Err(RegExpError::InvalidEscape(c as char)),
+                    _ => {
+                        // Identity escape in character class (non-unicode mode).
+                        if self.flags.unicode {
+                            return Err(RegExpError::InvalidEscape(c as char));
+                        }
+                        Ok(u32::from(c))
+                    }
                 }
             }
             Some(b'-') => {
