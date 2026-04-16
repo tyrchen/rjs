@@ -10326,7 +10326,100 @@ fn materialize_func_as_object(
         }
     }
 
+    // Populate static properties from builtin constructors (e.g. Number.MAX_VALUE)
+    if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
+        let builtin_id = func_idx - BUILTIN_FN_MARKER;
+        populate_builtin_static_props(&mut obj, builtin_id);
+    }
+
     leak_object(runtime, obj)
+}
+
+/// Populate a materialized builtin function object with its known static
+/// properties (e.g. Number.MAX_VALUE, Number.isNaN, Math.PI, etc.).
+fn populate_builtin_static_props(obj: &mut JsObject, builtin_id: usize) {
+    // Known static property names for each builtin
+    let prop_names: &[&str] = if builtin_id == BuiltinFn::Number as usize {
+        &[
+            "isNaN",
+            "isFinite",
+            "isInteger",
+            "isSafeInteger",
+            "parseInt",
+            "parseFloat",
+            "MAX_VALUE",
+            "MIN_VALUE",
+            "MAX_SAFE_INTEGER",
+            "MIN_SAFE_INTEGER",
+            "POSITIVE_INFINITY",
+            "NEGATIVE_INFINITY",
+            "NaN",
+            "EPSILON",
+        ]
+    } else if builtin_id == BuiltinFn::Math as usize {
+        &[
+            "PI", "E", "LN2", "LN10", "LOG2E", "LOG10E", "SQRT2", "SQRT1_2", "abs", "ceil",
+            "floor", "round", "max", "min", "pow", "sqrt", "random", "log", "exp", "sin", "cos",
+            "tan", "asin", "acos", "atan", "atan2", "trunc", "sign", "cbrt", "log2", "log10",
+            "log1p", "expm1", "cosh", "sinh", "tanh", "acosh", "asinh", "atanh", "hypot", "fround",
+            "clz32", "imul",
+        ]
+    } else if builtin_id == BuiltinFn::Object as usize {
+        &[
+            "keys",
+            "values",
+            "entries",
+            "assign",
+            "create",
+            "defineProperty",
+            "defineProperties",
+            "getOwnPropertyDescriptor",
+            "getOwnPropertyDescriptors",
+            "getOwnPropertyNames",
+            "getPrototypeOf",
+            "setPrototypeOf",
+            "is",
+            "freeze",
+            "isFrozen",
+            "seal",
+            "isSealed",
+            "isExtensible",
+            "preventExtensions",
+            "fromEntries",
+            "hasOwn",
+        ]
+    } else if builtin_id == BuiltinFn::Array as usize {
+        &["isArray", "from", "of"]
+    } else if builtin_id == BuiltinFn::StringFn as usize {
+        &["fromCharCode", "fromCodePoint", "raw"]
+    } else if builtin_id == BuiltinFn::Promise as usize {
+        &["resolve", "reject", "all", "allSettled", "any", "race"]
+    } else if builtin_id == BuiltinFn::Symbol as usize {
+        &[
+            "iterator",
+            "asyncIterator",
+            "hasInstance",
+            "toPrimitive",
+            "toStringTag",
+            "species",
+            "isConcatSpreadable",
+            "match",
+            "replace",
+            "search",
+            "split",
+            "for",
+            "keyFor",
+        ]
+    } else {
+        &[]
+    };
+    for &name in prop_names {
+        if !obj.has_own_property_by_name(name)
+            && let Some(val) = resolve_builtin_object_prop(builtin_id, name)
+        {
+            obj.set_property_by_name(name.to_owned(), val);
+        }
+    }
 }
 
 /// Apply a property descriptor from a JS descriptor object to the target
