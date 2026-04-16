@@ -14,6 +14,7 @@ homepage.workspace = true
 [dependencies]
 rjs-core.workspace = true
 rjs-unicode.workspace = true
+ryu-js.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

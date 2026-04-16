@@ -14,6 +14,33 @@ use crate::{
     token::{Token, is_reserved_word, is_strict_mode_reserved_word},
 };
 
+/// Format an f64 as a JavaScript Number.toString(10) result.
+///
+/// Uses `ryu_js` for spec-compliant formatting (e.g. `0.0000001` -> `"1e-7"`).
+fn js_format_number(n: f64) -> String {
+    if n.is_nan() {
+        return "NaN".to_owned();
+    }
+    if n.is_infinite() {
+        return if n > 0.0 {
+            "Infinity".to_owned()
+        } else {
+            "-Infinity".to_owned()
+        };
+    }
+    if n == 0.0 {
+        return "0".to_owned();
+    }
+    // Integer-valued floats: no decimal
+    if n.fract() == 0.0 && n.abs() < 1e20 && n.abs() < (1_u64 << 53) as f64 {
+        #[allow(clippy::cast_possible_truncation)]
+        let i = n as i64;
+        return i.to_string();
+    }
+    let mut buf = ryu_js::Buffer::new();
+    buf.format(n).to_owned()
+}
+
 /// Describes the target of a left-hand-side expression for assignment.
 #[derive(Debug)]
 enum LhsTarget {
@@ -4831,7 +4858,7 @@ impl<'src> Parser<'src> {
                 Ok(s)
             }
             Token::Number(n) | Token::LegacyOctal(n) => {
-                let s = format!("{n}");
+                let s = js_format_number(*n);
                 self.advance()?;
                 Ok(s)
             }
@@ -7971,7 +7998,7 @@ impl<'src> Parser<'src> {
                 Ok(s)
             }
             Token::Number(n) | Token::LegacyOctal(n) => {
-                let s = format!("{n}");
+                let s = js_format_number(*n);
                 self.advance()?;
                 Ok(s)
             }
