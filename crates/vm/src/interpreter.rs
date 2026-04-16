@@ -8802,6 +8802,18 @@ fn dispatch_array_slice(
     build_array_from_slice(runtime, &elements, start, end)
 }
 
+/// Per ES spec, validate that the callback argument is callable.
+/// Used by Array.prototype iteration methods (map, filter, forEach, etc.).
+fn require_callable_callback(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(callback) {
+        return Err(JsError::Type(
+            format!("{} is not a function", value_to_string(callback)),
+        ));
+    }
+    Ok(callback)
+}
+
 fn dispatch_array_map(
     receiver: JsValue,
     args: &[JsValue],
@@ -8809,7 +8821,7 @@ fn dispatch_array_map(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let callback = require_callable_callback(args)?;
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
     let (len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
@@ -8843,7 +8855,7 @@ fn dispatch_array_filter(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let callback = require_callable_callback(args)?;
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
     let (_len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
@@ -8876,7 +8888,7 @@ fn dispatch_array_foreach(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let callback = require_callable_callback(args)?;
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
     let (_len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
@@ -9020,6 +9032,11 @@ fn dispatch_array_sort(
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let compare_fn = args.first().copied().filter(|v| !v.is_undefined());
+    if let Some(cf) = compare_fn {
+        if !is_callable(cf) {
+            return Err(JsError::Type("comparefn is not a function".into()));
+        }
+    }
     let obj = receiver_as_object_mut(receiver)?;
     let mut elements = collect_array_elements(obj);
 
@@ -9128,7 +9145,7 @@ fn dispatch_array_every(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let callback = require_callable_callback(args)?;
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
     let (_len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
@@ -9160,7 +9177,7 @@ fn dispatch_array_some(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let callback = require_callable_callback(args)?;
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
     let (_len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
@@ -9192,7 +9209,7 @@ fn dispatch_array_reduce(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let callback = require_callable_callback(args)?;
     let obj = receiver_as_object(receiver)?;
     let (_len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
 
@@ -9238,7 +9255,7 @@ fn dispatch_array_reduce_right(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let callback = require_callable_callback(args)?;
     let obj = receiver_as_object(receiver)?;
     let (_len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
 
@@ -9366,7 +9383,7 @@ fn dispatch_array_find(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let callback = require_callable_callback(args)?;
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
     let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
@@ -9396,7 +9413,7 @@ fn dispatch_array_find_index(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let callback = require_callable_callback(args)?;
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
     let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
@@ -9427,7 +9444,7 @@ fn dispatch_array_find_last(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let callback = require_callable_callback(args)?;
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
     let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
@@ -9457,7 +9474,7 @@ fn dispatch_array_find_last_index(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let callback = require_callable_callback(args)?;
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
     let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
@@ -9489,6 +9506,12 @@ fn dispatch_array_to_sorted(
     ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
     let compare_fn = args.first().copied().filter(|v| !v.is_undefined());
+    // Per spec: if comparefn is not undefined, it must be callable
+    if let Some(cf) = compare_fn {
+        if !is_callable(cf) {
+            return Err(JsError::Type("comparefn is not a function".into()));
+        }
+    }
     let obj = receiver_as_object(receiver)?;
     let mut elements = collect_array_elements(obj);
 
@@ -9632,7 +9655,7 @@ fn dispatch_array_flat_map(
     state: &mut VmState<'_>,
     ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
-    let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let callback = require_callable_callback(args)?;
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
     let elements = collect_array_elements(obj);
