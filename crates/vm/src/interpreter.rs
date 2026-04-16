@@ -2254,6 +2254,8 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
         "$$promise_proto_proxy"
     } else if builtin_id == BuiltinFn::ArrayBuffer as usize {
         "$$arraybuffer_proto_proxy"
+    } else if builtin_id == BuiltinFn::DataView as usize {
+        "$$dataview_proto_proxy"
     } else if builtin_id == BuiltinFn::TypedArray as usize {
         "$$typedarray_proto_proxy"
     } else if builtin_id == BuiltinFn::Iterator as usize {
@@ -5847,6 +5849,24 @@ fn dispatch_method(
         // TypedArray static methods
         MethodId::TypedArrayFrom => dispatch_ta_from(runtime, receiver, args, state, ctx),
         MethodId::TypedArrayOf => dispatch_ta_of(runtime, receiver, args),
+        // DataView getters
+        MethodId::DataViewGetInt8 => dispatch_dataview_get(receiver, args, 1, 0),
+        MethodId::DataViewGetUint8 => dispatch_dataview_get(receiver, args, 1, 1),
+        MethodId::DataViewGetInt16 => dispatch_dataview_get(receiver, args, 2, 2),
+        MethodId::DataViewGetUint16 => dispatch_dataview_get(receiver, args, 2, 3),
+        MethodId::DataViewGetInt32 => dispatch_dataview_get(receiver, args, 4, 4),
+        MethodId::DataViewGetUint32 => dispatch_dataview_get(receiver, args, 4, 5),
+        MethodId::DataViewGetFloat32 => dispatch_dataview_get(receiver, args, 4, 6),
+        MethodId::DataViewGetFloat64 => dispatch_dataview_get(receiver, args, 8, 7),
+        // DataView setters
+        MethodId::DataViewSetInt8 => dispatch_dataview_set(receiver, args, 1, 0),
+        MethodId::DataViewSetUint8 => dispatch_dataview_set(receiver, args, 1, 1),
+        MethodId::DataViewSetInt16 => dispatch_dataview_set(receiver, args, 2, 2),
+        MethodId::DataViewSetUint16 => dispatch_dataview_set(receiver, args, 2, 3),
+        MethodId::DataViewSetInt32 => dispatch_dataview_set(receiver, args, 4, 4),
+        MethodId::DataViewSetUint32 => dispatch_dataview_set(receiver, args, 4, 5),
+        MethodId::DataViewSetFloat32 => dispatch_dataview_set(receiver, args, 4, 6),
+        MethodId::DataViewSetFloat64 => dispatch_dataview_set(receiver, args, 8, 7),
         // Date static methods
         MethodId::DateNow => Ok(JsValue::new_float64(crate::date::date_now())),
         MethodId::DateParse => {
@@ -12356,6 +12376,270 @@ fn construct_data_view(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsVa
         JsValue::new_int(byte_length as i32),
     );
     Ok(leak_object(runtime, obj))
+}
+
+/// Resolve the DataView's underlying buffer, byte offset, and validate access.
+fn dataview_get_buffer_and_offset(
+    receiver: JsValue,
+    byte_offset_arg: JsValue,
+    elem_size: usize,
+) -> Result<(&'static [u8], usize), JsError> {
+    let dv = obj_ref(receiver).ok_or_else(|| {
+        JsError::Type("Method DataView.prototype.get* called on incompatible receiver".into())
+    })?;
+    if !dv.has_own_property_by_name("$$is_data_view") {
+        return Err(JsError::Type(
+            "Method DataView.prototype.get* called on incompatible receiver".into(),
+        ));
+    }
+    let view_offset = dv
+        .get_own_property_by_name("byteOffset")
+        .and_then(|v| v.as_int())
+        .unwrap_or(0) as usize;
+    let view_length = dv
+        .get_own_property_by_name("byteLength")
+        .and_then(|v| v.as_int())
+        .unwrap_or(0) as usize;
+    let buffer_val = dv
+        .get_own_property_by_name("buffer")
+        .ok_or_else(|| JsError::Type("DataView has no buffer".into()))?;
+    let buffer_obj = obj_ref(buffer_val)
+        .ok_or_else(|| JsError::Type("DataView buffer is not an object".into()))?;
+    let data = buffer_obj
+        .buffer_data()
+        .ok_or_else(|| JsError::Type("DataView buffer has been detached".into()))?;
+    let req_offset = value_to_number(byte_offset_arg);
+    if req_offset.is_nan() || req_offset.is_infinite() || req_offset < 0.0 {
+        if req_offset.is_nan() {
+            // NaN → 0 per spec ToIndex
+        } else {
+            return Err(JsError::Range(
+                "offset is outside the bounds of the DataView".into(),
+            ));
+        }
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let req_offset = if req_offset.is_nan() {
+        0
+    } else {
+        req_offset as usize
+    };
+    let abs_offset = view_offset + req_offset;
+    if req_offset + elem_size > view_length {
+        return Err(JsError::Range(
+            "offset is outside the bounds of the DataView".into(),
+        ));
+    }
+    if abs_offset + elem_size > data.len() {
+        return Err(JsError::Range(
+            "offset is outside the bounds of the DataView".into(),
+        ));
+    }
+    Ok((data, abs_offset))
+}
+
+/// Mutable version for setters.
+fn dataview_get_buffer_and_offset_mut(
+    receiver: JsValue,
+    byte_offset_arg: JsValue,
+    elem_size: usize,
+) -> Result<(&'static mut [u8], usize), JsError> {
+    let dv = obj_ref(receiver).ok_or_else(|| {
+        JsError::Type("Method DataView.prototype.set* called on incompatible receiver".into())
+    })?;
+    if !dv.has_own_property_by_name("$$is_data_view") {
+        return Err(JsError::Type(
+            "Method DataView.prototype.set* called on incompatible receiver".into(),
+        ));
+    }
+    let view_offset = dv
+        .get_own_property_by_name("byteOffset")
+        .and_then(|v| v.as_int())
+        .unwrap_or(0) as usize;
+    let view_length = dv
+        .get_own_property_by_name("byteLength")
+        .and_then(|v| v.as_int())
+        .unwrap_or(0) as usize;
+    let buffer_val = dv
+        .get_own_property_by_name("buffer")
+        .ok_or_else(|| JsError::Type("DataView has no buffer".into()))?;
+    let buffer_obj = obj_mut(buffer_val)
+        .ok_or_else(|| JsError::Type("DataView buffer is not an object".into()))?;
+    let data = buffer_obj
+        .buffer_data_mut()
+        .ok_or_else(|| JsError::Type("DataView buffer has been detached".into()))?;
+    let req_offset = value_to_number(byte_offset_arg);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let req_offset = if req_offset.is_nan() {
+        0
+    } else {
+        if req_offset < 0.0 || req_offset.is_infinite() {
+            return Err(JsError::Range(
+                "offset is outside the bounds of the DataView".into(),
+            ));
+        }
+        req_offset as usize
+    };
+    let abs_offset = view_offset + req_offset;
+    if req_offset + elem_size > view_length || abs_offset + elem_size > data.len() {
+        return Err(JsError::Range(
+            "offset is outside the bounds of the DataView".into(),
+        ));
+    }
+    Ok((data, abs_offset))
+}
+
+fn dataview_is_little_endian(args: &[JsValue], arg_idx: usize) -> bool {
+    args.get(arg_idx).copied().is_some_and(is_truthy)
+}
+
+fn dispatch_dataview_get(
+    receiver: JsValue,
+    args: &[JsValue],
+    elem_size: usize,
+    kind: u8,
+) -> Result<JsValue, JsError> {
+    let offset_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let (data, abs_offset) = dataview_get_buffer_and_offset(receiver, offset_arg, elem_size)?;
+    let le = dataview_is_little_endian(args, 1);
+    let bytes = &data[abs_offset..abs_offset + elem_size];
+    match kind {
+        0 => Ok(JsValue::new_int(i32::from(bytes[0] as i8))), // Int8
+        1 => Ok(JsValue::new_int(i32::from(bytes[0]))),       // Uint8
+        2 => {
+            // Int16
+            let val = if le {
+                i16::from_le_bytes([bytes[0], bytes[1]])
+            } else {
+                i16::from_be_bytes([bytes[0], bytes[1]])
+            };
+            Ok(JsValue::new_int(i32::from(val)))
+        }
+        3 => {
+            // Uint16
+            let val = if le {
+                u16::from_le_bytes([bytes[0], bytes[1]])
+            } else {
+                u16::from_be_bytes([bytes[0], bytes[1]])
+            };
+            Ok(JsValue::new_int(i32::from(val)))
+        }
+        4 => {
+            // Int32
+            let val = if le {
+                i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            } else {
+                i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            };
+            Ok(JsValue::new_int(val))
+        }
+        5 => {
+            // Uint32
+            let val = if le {
+                u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            } else {
+                u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            };
+            Ok(JsValue::new_float64(f64::from(val)))
+        }
+        6 => {
+            // Float32
+            let val = if le {
+                f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            } else {
+                f32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+            };
+            Ok(JsValue::new_float64(f64::from(val)))
+        }
+        7 => {
+            // Float64
+            let val = if le {
+                f64::from_le_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ])
+            } else {
+                f64::from_be_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ])
+            };
+            Ok(JsValue::new_float64(val))
+        }
+        _ => Ok(JsValue::UNDEFINED),
+    }
+}
+
+fn dispatch_dataview_set(
+    receiver: JsValue,
+    args: &[JsValue],
+    elem_size: usize,
+    kind: u8,
+) -> Result<JsValue, JsError> {
+    let offset_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let value_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let (data, abs_offset) = dataview_get_buffer_and_offset_mut(receiver, offset_arg, elem_size)?;
+    let le = dataview_is_little_endian(args, 2);
+    let num = value_to_number(value_arg);
+    let dest = &mut data[abs_offset..abs_offset + elem_size];
+    match kind {
+        0 => {
+            // setInt8
+            #[allow(clippy::cast_possible_truncation)]
+            let v = num as i8;
+            dest[0] = v as u8;
+        }
+        1 => {
+            // setUint8
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let v = num as u8;
+            dest[0] = v;
+        }
+        2 => {
+            // setInt16
+            #[allow(clippy::cast_possible_truncation)]
+            let v = num as i16;
+            let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            dest.copy_from_slice(&bytes);
+        }
+        3 => {
+            // setUint16
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let v = num as u16;
+            let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            dest.copy_from_slice(&bytes);
+        }
+        4 => {
+            // setInt32
+            #[allow(clippy::cast_possible_truncation)]
+            let v = num as i32;
+            let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            dest.copy_from_slice(&bytes);
+        }
+        5 => {
+            // setUint32
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let v = num as u32;
+            let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            dest.copy_from_slice(&bytes);
+        }
+        6 => {
+            // setFloat32
+            #[allow(clippy::cast_possible_truncation)]
+            let v = num as f32;
+            let bytes = if le { v.to_le_bytes() } else { v.to_be_bytes() };
+            dest.copy_from_slice(&bytes);
+        }
+        7 => {
+            // setFloat64
+            let bytes = if le {
+                num.to_le_bytes()
+            } else {
+                num.to_be_bytes()
+            };
+            dest.copy_from_slice(&bytes);
+        }
+        _ => {}
+    }
+    Ok(JsValue::UNDEFINED)
 }
 
 fn construct_typed_array(

@@ -362,6 +362,24 @@ pub enum MethodId {
     BooleanToString = 830,
     StringWrapperToString = 831,
     ErrorToString = 832,
+    // DataView instance methods — getters
+    DataViewGetInt8 = 840,
+    DataViewGetUint8 = 841,
+    DataViewGetInt16 = 842,
+    DataViewGetUint16 = 843,
+    DataViewGetInt32 = 844,
+    DataViewGetUint32 = 845,
+    DataViewGetFloat32 = 846,
+    DataViewGetFloat64 = 847,
+    // DataView instance methods — setters
+    DataViewSetInt8 = 850,
+    DataViewSetUint8 = 851,
+    DataViewSetInt16 = 852,
+    DataViewSetUint16 = 853,
+    DataViewSetInt32 = 854,
+    DataViewSetUint32 = 855,
+    DataViewSetFloat32 = 856,
+    DataViewSetFloat64 = 857,
 }
 
 /// Return the JavaScript name and expected argument count for a built-in
@@ -699,6 +717,24 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::BooleanToString => ("toString", 0),
         MethodId::StringWrapperToString => ("toString", 0),
         MethodId::ErrorToString => ("toString", 0),
+        // DataView getters
+        MethodId::DataViewGetInt8 => ("getInt8", 1),
+        MethodId::DataViewGetUint8 => ("getUint8", 1),
+        MethodId::DataViewGetInt16 => ("getInt16", 1),
+        MethodId::DataViewGetUint16 => ("getUint16", 1),
+        MethodId::DataViewGetInt32 => ("getInt32", 1),
+        MethodId::DataViewGetUint32 => ("getUint32", 1),
+        MethodId::DataViewGetFloat32 => ("getFloat32", 1),
+        MethodId::DataViewGetFloat64 => ("getFloat64", 1),
+        // DataView setters
+        MethodId::DataViewSetInt8 => ("setInt8", 2),
+        MethodId::DataViewSetUint8 => ("setUint8", 2),
+        MethodId::DataViewSetInt16 => ("setInt16", 2),
+        MethodId::DataViewSetUint16 => ("setUint16", 2),
+        MethodId::DataViewSetInt32 => ("setInt32", 2),
+        MethodId::DataViewSetUint32 => ("setUint32", 2),
+        MethodId::DataViewSetFloat32 => ("setFloat32", 2),
+        MethodId::DataViewSetFloat64 => ("setFloat64", 2),
     }
 }
 
@@ -1021,6 +1057,22 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         830 => Some(MethodId::BooleanToString),
         831 => Some(MethodId::StringWrapperToString),
         832 => Some(MethodId::ErrorToString),
+        840 => Some(MethodId::DataViewGetInt8),
+        841 => Some(MethodId::DataViewGetUint8),
+        842 => Some(MethodId::DataViewGetInt16),
+        843 => Some(MethodId::DataViewGetUint16),
+        844 => Some(MethodId::DataViewGetInt32),
+        845 => Some(MethodId::DataViewGetUint32),
+        846 => Some(MethodId::DataViewGetFloat32),
+        847 => Some(MethodId::DataViewGetFloat64),
+        850 => Some(MethodId::DataViewSetInt8),
+        851 => Some(MethodId::DataViewSetUint8),
+        852 => Some(MethodId::DataViewSetInt16),
+        853 => Some(MethodId::DataViewSetUint16),
+        854 => Some(MethodId::DataViewSetInt32),
+        855 => Some(MethodId::DataViewSetUint32),
+        856 => Some(MethodId::DataViewSetFloat32),
+        857 => Some(MethodId::DataViewSetFloat64),
         _ => None,
     }
 }
@@ -1351,6 +1403,31 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
     // WeakRef instance method
     if obj.has_own_property_by_name("$$weakref_target") && name == "deref" {
         return Some(make_method_value(MethodId::WeakRefDeref));
+    }
+
+    // DataView instance methods
+    if obj.has_own_property_by_name("$$is_data_view")
+        || obj.has_own_property_by_name("$$dataview_proto_proxy")
+    {
+        match name {
+            "getInt8" => return Some(make_method_value(MethodId::DataViewGetInt8)),
+            "getUint8" => return Some(make_method_value(MethodId::DataViewGetUint8)),
+            "getInt16" => return Some(make_method_value(MethodId::DataViewGetInt16)),
+            "getUint16" => return Some(make_method_value(MethodId::DataViewGetUint16)),
+            "getInt32" => return Some(make_method_value(MethodId::DataViewGetInt32)),
+            "getUint32" => return Some(make_method_value(MethodId::DataViewGetUint32)),
+            "getFloat32" => return Some(make_method_value(MethodId::DataViewGetFloat32)),
+            "getFloat64" => return Some(make_method_value(MethodId::DataViewGetFloat64)),
+            "setInt8" => return Some(make_method_value(MethodId::DataViewSetInt8)),
+            "setUint8" => return Some(make_method_value(MethodId::DataViewSetUint8)),
+            "setInt16" => return Some(make_method_value(MethodId::DataViewSetInt16)),
+            "setUint16" => return Some(make_method_value(MethodId::DataViewSetUint16)),
+            "setInt32" => return Some(make_method_value(MethodId::DataViewSetInt32)),
+            "setUint32" => return Some(make_method_value(MethodId::DataViewSetUint32)),
+            "setFloat32" => return Some(make_method_value(MethodId::DataViewSetFloat32)),
+            "setFloat64" => return Some(make_method_value(MethodId::DataViewSetFloat64)),
+            _ => {}
+        }
     }
 
     // FinalizationRegistry instance methods
