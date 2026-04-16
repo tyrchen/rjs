@@ -2592,6 +2592,11 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
         ]
     } else if is_error_builtin(builtin_id) {
         &[("toString", MethodId::ErrorToString)]
+    } else if builtin_id == BuiltinFn::Boolean as usize {
+        &[
+            ("toString", MethodId::BooleanToString),
+            ("valueOf", MethodId::ValueOf),
+        ]
     } else {
         &[]
     };
@@ -2635,6 +2640,22 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
             make_method_value(methods::MethodId::ArrayValues),
             non_enum,
         );
+    }
+    // Error.prototype has "message" = "" and "name" = "Error" per spec.
+    if is_error_builtin(builtin_id) {
+        obj.set_property_with_flags("message".to_owned(), make_string_value(""), non_enum);
+        let err_name = match builtin_id {
+            id if id == BuiltinFn::Error as usize => "Error",
+            id if id == BuiltinFn::TypeError as usize => "TypeError",
+            id if id == BuiltinFn::ReferenceError as usize => "ReferenceError",
+            id if id == BuiltinFn::SyntaxError as usize => "SyntaxError",
+            id if id == BuiltinFn::RangeError as usize => "RangeError",
+            id if id == BuiltinFn::URIError as usize => "URIError",
+            id if id == BuiltinFn::EvalError as usize => "EvalError",
+            id if id == BuiltinFn::AggregateError as usize => "AggregateError",
+            _ => "Error",
+        };
+        obj.set_property_with_flags("name".to_owned(), make_string_value(err_name), non_enum);
     }
 }
 
