@@ -5633,7 +5633,13 @@ fn dispatch_method(
     // Convert primitive receivers to their wrapper objects so that
     // downstream helpers that call `receiver_as_object` succeed.
     let receiver = if needs_to_object(method_id) && !receiver.is_object() {
-        to_object_value(runtime, receiver)?
+        if receiver.tag() == JsTag::FunctionBytecode as i32 {
+            // Functions are objects in JS: materialize the function with all
+            // its user-defined properties from the globals side channel.
+            materialize_func_as_object(receiver, state.globals, runtime)
+        } else {
+            to_object_value(runtime, receiver)?
+        }
     } else {
         receiver
     };
@@ -10193,6 +10199,30 @@ fn materialize_func_as_object(
         .collect();
     for (name, val) in props {
         obj.set_property_by_name(name, val);
+    }
+
+    // Add built-in properties (length, name) if not already set by user
+    if !obj.has_own_property_by_name("length") {
+        if func_idx >= CLOSURE_PTR_THRESHOLD {
+            let func = unsafe { resolve_closure_func(func_idx) };
+            #[allow(clippy::cast_possible_wrap)]
+            obj.set_property_by_name("length".to_owned(), JsValue::new_int(func.fn_length as i32));
+        } else if func_idx >= BUILTIN_FN_MARKER {
+            let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            obj.set_property_by_name("length".to_owned(), builtin_constructor_length(builtin_id));
+        }
+    }
+    if !obj.has_own_property_by_name("name") {
+        if func_idx >= CLOSURE_PTR_THRESHOLD {
+            let func = unsafe { resolve_closure_func(func_idx) };
+            obj.set_property_by_name("name".to_owned(), make_string_value(&func.name));
+        } else if func_idx >= BUILTIN_FN_MARKER {
+            let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            obj.set_property_by_name(
+                "name".to_owned(),
+                make_string_value(builtin_constructor_name(builtin_id)),
+            );
+        }
     }
 
     leak_object(runtime, obj)
