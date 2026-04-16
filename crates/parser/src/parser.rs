@@ -602,6 +602,11 @@ pub enum Op {
     /// Stack: ..., value → ..., value (keeps value on stack, like SetLocal).
     WithPutLocal = 177,
 
+    /// Push the `new.target` meta-property value onto the stack.
+    /// Inside a constructor call, this is the constructor function;
+    /// in a regular call, it is `undefined`.
+    LoadNewTarget = 178,
+
     /// Halt execution (end of script).
     Halt = 255,
 }
@@ -8082,10 +8087,7 @@ impl<'src> Parser<'src> {
             self.advance()?; // skip '.'
             if matches!(&self.current, Token::Ident(s) if s == "target") {
                 self.advance()?; // skip 'target'
-                // new.target resolves to undefined outside constructors.
-                // A proper implementation would push the active constructor,
-                // but undefined is spec-correct for non-constructor calls.
-                self.emit_op(Op::LoadUndefined);
+                self.emit_op(Op::LoadNewTarget);
                 return Ok(());
             }
             // Not "target" after the dot - this is an error

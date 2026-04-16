@@ -310,6 +310,7 @@ impl Interpreter {
             is_strict: func.is_strict,
             mapped_arguments_obj: JsValue::UNDEFINED,
             mapped_arg_count: 0,
+            new_target: JsValue::UNDEFINED,
         };
 
         // Hoist top-level function declarations: scan the bytecode for
@@ -609,6 +610,7 @@ fn dispatch_op(
         Some(Op::Inc) => exec_inc_dec(state, true)?,
         Some(Op::Dec) => exec_inc_dec(state, false)?,
         Some(Op::ToNumeric) => exec_to_numeric(state, ctx, runtime)?,
+        Some(Op::LoadNewTarget) => state.stack.push(state.new_target),
         Some(Op::Jump) => exec_jump(state)?,
         Some(Op::JumpIfFalse) => exec_jump_if(state, false)?,
         Some(Op::JumpIfTrue) => exec_jump_if(state, true)?,
@@ -939,6 +941,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         177 => Some(Op::WithPutLocal),
         175 => Some(Op::SetGlobalStrict),
         176 => Some(Op::ToNumeric),
+        178 => Some(Op::LoadNewTarget),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -3784,6 +3787,7 @@ fn call_user_function_with_this(
         is_strict: child_func.is_strict,
         mapped_arguments_obj: JsValue::UNDEFINED,
         mapped_arg_count: 0,
+        new_target: JsValue::UNDEFINED,
     };
 
     run_vm_loop(&mut child_state, ctx, runtime)
@@ -5303,6 +5307,7 @@ fn dispatch_any_callable(
                     state.globals,
                     state.this_val,
                     &state.with_stack,
+                    state.new_target,
                     ctx,
                     runtime,
                 )?;
@@ -5410,6 +5415,7 @@ fn exec_call(
                     state.globals,
                     state.this_val,
                     &state.with_stack,
+                    state.new_target,
                     ctx,
                     runtime,
                 )?;
@@ -5582,6 +5588,9 @@ fn call_parsed_function_with_var_refs(
         } else {
             0
         },
+        // Inherit new_target from the parent frame. Constructor call sites
+        // set state.new_target before calling this function.
+        new_target: state.new_target,
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -5729,6 +5738,7 @@ fn call_user_function(
         } else {
             0
         },
+        new_target: JsValue::UNDEFINED,
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -13384,6 +13394,7 @@ fn call_eval(
     globals: *mut HashMap<String, JsValue>,
     caller_this: JsValue,
     caller_with_stack: &[JsValue],
+    caller_new_target: JsValue,
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
@@ -13434,6 +13445,7 @@ fn call_eval(
         is_strict: func.is_strict,
         mapped_arguments_obj: JsValue::UNDEFINED,
         mapped_arg_count: 0,
+        new_target: caller_new_target,
     };
 
     run_vm_loop(&mut eval_state, ctx, runtime)
@@ -16028,8 +16040,11 @@ fn exec_call_new(
                     call_parsed_function_with_this(init_func, this_val, &[], state, ctx, runtime);
             }
 
+            let saved_new_target = state.new_target;
+            state.new_target = constructor;
             let result =
                 call_parsed_function_with_this(func, this_val, &args, state, ctx, runtime)?;
+            state.new_target = saved_new_target;
             state.stack.push(result);
             return Ok(());
         }
@@ -16054,7 +16069,10 @@ fn exec_call_new(
                 new_obj.set_proto(proto_ptr.cast::<JsObject>());
             }
             let this_val = leak_object(runtime, new_obj);
+            let saved_new_target = state.new_target;
+            state.new_target = constructor;
             let result = call_reified_closure(func_idx, &args, this_val, state, ctx, runtime)?;
+            state.new_target = saved_new_target;
             // Constructor semantics: return `this` unless result is an object
             if result.is_object() {
                 state.stack.push(result);
@@ -16182,6 +16200,7 @@ fn exec_call_new(
             } else {
                 0
             },
+            new_target: constructor,
         };
 
         let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -16303,8 +16322,11 @@ fn exec_call_new_spread(
                 let _ =
                     call_parsed_function_with_this(init_func, this_val, &[], state, ctx, runtime);
             }
+            let saved_new_target = state.new_target;
+            state.new_target = constructor;
             let result =
                 call_parsed_function_with_this(func, this_val, &args, state, ctx, runtime)?;
+            state.new_target = saved_new_target;
             state.stack.push(result);
             return Ok(());
         }
@@ -16322,7 +16344,10 @@ fn exec_call_new_spread(
                 new_obj.set_proto(proto_ptr.cast::<JsObject>());
             }
             let this_val = leak_object(runtime, new_obj);
+            let saved_new_target = state.new_target;
+            state.new_target = constructor;
             let result = call_reified_closure(func_idx, &args, this_val, state, ctx, runtime)?;
+            state.new_target = saved_new_target;
             if result.is_object() {
                 state.stack.push(result);
             } else {
@@ -16402,6 +16427,7 @@ fn exec_call_new_spread(
             } else {
                 0
             },
+            new_target: constructor,
         };
         let result = run_vm_loop(&mut child_state, ctx, runtime);
         let globals = unsafe { &mut *state.globals };
@@ -16493,6 +16519,7 @@ fn exec_call_spread(
                     state.globals,
                     state.this_val,
                     &state.with_stack,
+                    state.new_target,
                     ctx,
                     runtime,
                 )?;
@@ -20806,6 +20833,8 @@ fn call_parsed_function_with_this(
         } else {
             0
         },
+        // Inherit new_target from parent frame for constructor delegation.
+        new_target: state.new_target,
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -21160,6 +21189,7 @@ fn exec_class_field_init(
             is_strict: init_func.is_strict,
             mapped_arguments_obj: JsValue::UNDEFINED,
             mapped_arg_count: 0,
+            new_target: JsValue::UNDEFINED,
         };
         let _ = run_vm_loop(&mut init_state, ctx, runtime);
     }

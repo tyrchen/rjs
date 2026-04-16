@@ -211,4 +211,7 @@ pub struct CallFrame<'a> {
     /// Number of formal parameters that are mapped between the arguments
     /// object and local variable slots.
     pub mapped_arg_count: u16,
+    /// The `new.target` value for this call frame. Set to the constructor
+    /// function when invoked via `new`; `undefined` for regular calls.
+    pub new_target: JsValue,
 }
