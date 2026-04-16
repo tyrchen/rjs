@@ -9316,6 +9316,7 @@ fn split_with_regexp(
     let mut parts: Vec<JsValue> = Vec::new();
     let mut last_end: usize = 0;
     let mut pos: usize = 0;
+    let mut last_match_was_nonzero = false;
 
     while pos <= s.len() {
         let m = rjs_regexp::exec(compiled, s, pos);
@@ -9325,6 +9326,10 @@ fn split_with_regexp(
         if let Some(Some((s_idx, e_idx))) = m.captures.first() {
             // If the match is zero-length and at last_end, advance
             if *e_idx == last_end && *s_idx == last_end {
+                // At end of string, exit to avoid trailing empty element
+                if pos >= s.len() {
+                    break;
+                }
                 pos = advance_string_index(s, pos);
                 continue;
             }
@@ -9343,6 +9348,7 @@ fn split_with_regexp(
                     return Ok(build_array_from_vec(runtime, &parts));
                 }
             }
+            last_match_was_nonzero = *e_idx > *s_idx;
             last_end = *e_idx;
             pos = *e_idx;
         } else {
@@ -9350,7 +9356,12 @@ fn split_with_regexp(
         }
     }
 
-    parts.push(methods::make_string_value(&s[last_end..]));
+    // Per spec step 14: Append T (the tail) to A.
+    // Always append the tail, unless the last successful match was zero-length
+    // and consumed everything up to the end of the string.
+    if last_end < s.len() || last_match_was_nonzero || parts.is_empty() {
+        parts.push(methods::make_string_value(&s[last_end..]));
+    }
     Ok(build_array_from_vec(runtime, &parts))
 }
 
