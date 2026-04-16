@@ -122,6 +122,7 @@ const MINIMAL_HARNESS: &str = concat!(
      if (!d || !d.configurable) { throw new Test262Error(name + \" not configurable\"); } }\n",
     "function verifyNotConfigurable(obj, name) { var d = Object.getOwnPropertyDescriptor(obj, \
      name); if (!d || d.configurable) { throw new Test262Error(name + \" is configurable\"); } }\n",
+    "var verifyPrimordialProperty = verifyProperty;\n",
     "var typedArrayConstructors = [Float64Array, Float32Array, Int32Array, Int16Array, Int8Array, \
      Uint32Array, Uint16Array, Uint8Array, Uint8ClampedArray];\n",
     "var bigIntArrayConstructors = [BigInt64Array, BigUint64Array];\n",

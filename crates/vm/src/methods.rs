@@ -364,6 +364,14 @@ pub enum MethodId {
     BooleanToString = 830,
     StringWrapperToString = 831,
     ErrorToString = 832,
+    // Set prototype methods (ES2025)
+    SetUnion = 833,
+    SetIntersection = 834,
+    SetDifference = 835,
+    SetSymmetricDifference = 836,
+    SetIsSubsetOf = 837,
+    SetIsSupersetOf = 838,
+    SetIsDisjointFrom = 839,
     // DataView instance methods — getters
     DataViewGetInt8 = 840,
     DataViewGetUint8 = 841,
@@ -721,6 +729,14 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::BooleanToString => ("toString", 0),
         MethodId::StringWrapperToString => ("toString", 0),
         MethodId::ErrorToString => ("toString", 0),
+        // Set methods (ES2025)
+        MethodId::SetUnion => ("union", 1),
+        MethodId::SetIntersection => ("intersection", 1),
+        MethodId::SetDifference => ("difference", 1),
+        MethodId::SetSymmetricDifference => ("symmetricDifference", 1),
+        MethodId::SetIsSubsetOf => ("isSubsetOf", 1),
+        MethodId::SetIsSupersetOf => ("isSupersetOf", 1),
+        MethodId::SetIsDisjointFrom => ("isDisjointFrom", 1),
         // DataView getters
         MethodId::DataViewGetInt8 => ("getInt8", 1),
         MethodId::DataViewGetUint8 => ("getUint8", 1),
@@ -1063,6 +1079,13 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         830 => Some(MethodId::BooleanToString),
         831 => Some(MethodId::StringWrapperToString),
         832 => Some(MethodId::ErrorToString),
+        833 => Some(MethodId::SetUnion),
+        834 => Some(MethodId::SetIntersection),
+        835 => Some(MethodId::SetDifference),
+        836 => Some(MethodId::SetSymmetricDifference),
+        837 => Some(MethodId::SetIsSubsetOf),
+        838 => Some(MethodId::SetIsSupersetOf),
+        839 => Some(MethodId::SetIsDisjointFrom),
         840 => Some(MethodId::DataViewGetInt8),
         841 => Some(MethodId::DataViewGetUint8),
         842 => Some(MethodId::DataViewGetInt16),
@@ -1306,6 +1329,15 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
             "values" | "keys" => return Some(make_method_value(MethodId::SetValues)),
             "entries" => return Some(make_method_value(MethodId::SetEntries)),
             "forEach" => return Some(make_method_value(MethodId::SetForEach)),
+            "union" => return Some(make_method_value(MethodId::SetUnion)),
+            "intersection" => return Some(make_method_value(MethodId::SetIntersection)),
+            "difference" => return Some(make_method_value(MethodId::SetDifference)),
+            "symmetricDifference" => {
+                return Some(make_method_value(MethodId::SetSymmetricDifference));
+            }
+            "isSubsetOf" => return Some(make_method_value(MethodId::SetIsSubsetOf)),
+            "isSupersetOf" => return Some(make_method_value(MethodId::SetIsSupersetOf)),
+            "isDisjointFrom" => return Some(make_method_value(MethodId::SetIsDisjointFrom)),
             _ => {}
         }
     }
@@ -1381,6 +1413,15 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
             "values" | "keys" => return Some(make_method_value(MethodId::SetValues)),
             "entries" => return Some(make_method_value(MethodId::SetEntries)),
             "forEach" => return Some(make_method_value(MethodId::SetForEach)),
+            "union" => return Some(make_method_value(MethodId::SetUnion)),
+            "intersection" => return Some(make_method_value(MethodId::SetIntersection)),
+            "difference" => return Some(make_method_value(MethodId::SetDifference)),
+            "symmetricDifference" => {
+                return Some(make_method_value(MethodId::SetSymmetricDifference));
+            }
+            "isSubsetOf" => return Some(make_method_value(MethodId::SetIsSubsetOf)),
+            "isSupersetOf" => return Some(make_method_value(MethodId::SetIsSupersetOf)),
+            "isDisjointFrom" => return Some(make_method_value(MethodId::SetIsDisjointFrom)),
             _ => {}
         }
     }

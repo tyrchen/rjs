@@ -5782,6 +5782,15 @@ fn dispatch_method(
             ))
         }
         MethodId::SetForEach => dispatch_set_foreach(receiver, args, state, ctx, runtime),
+        MethodId::SetUnion => dispatch_set_union(runtime, receiver, args),
+        MethodId::SetIntersection => dispatch_set_intersection(runtime, receiver, args),
+        MethodId::SetDifference => dispatch_set_difference(runtime, receiver, args),
+        MethodId::SetSymmetricDifference => {
+            dispatch_set_symmetric_difference(runtime, receiver, args)
+        }
+        MethodId::SetIsSubsetOf => dispatch_set_is_subset_of(receiver, args),
+        MethodId::SetIsSupersetOf => dispatch_set_is_superset_of(receiver, args),
+        MethodId::SetIsDisjointFrom => dispatch_set_is_disjoint_from(receiver, args),
         // WeakMap instance methods
         MethodId::WeakMapGet => dispatch_weakmap_get(receiver, args),
         MethodId::WeakMapSet => dispatch_weakmap_set(receiver, args),
@@ -17173,6 +17182,159 @@ fn dispatch_set_foreach(
         call_js_function_with_this(callback, this_arg, &[v, v, receiver], state, ctx, runtime)?;
     }
     Ok(JsValue::UNDEFINED)
+}
+
+/// Collect all values from a Set's internal entries into a Vec.
+fn collect_set_values(entries: &JsObject) -> Vec<JsValue> {
+    let len = get_array_length(entries);
+    let mut vals = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        if let Some(v) = entries.get_own_property_by_name(&i.to_string()) {
+            vals.push(v);
+        }
+    }
+    vals
+}
+
+/// Get the entries of an "other" set-like argument.
+fn get_other_set_entries(other: JsValue) -> Result<Vec<JsValue>, JsError> {
+    let other_obj = obj_ref(other)
+        .ok_or_else(|| JsError::Type("Set operation requires a Set-like object".into()))?;
+    if let Some(entries_val) = other_obj.get_own_property_by_name("$$set_data")
+        && let Some(entries) = obj_ref(entries_val)
+    {
+        return Ok(collect_set_values(entries));
+    }
+    Err(JsError::Type(
+        "Set operation requires a Set-like object".into(),
+    ))
+}
+
+fn dispatch_set_union(
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let entries = require_set_entries(receiver)?;
+    let self_vals = collect_set_values(entries);
+    let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let other_vals = get_other_set_entries(other)?;
+    // Build result: all self values + other values not in self
+    let mut result_vals = self_vals.clone();
+    for ov in &other_vals {
+        if !result_vals.iter().any(|sv| same_value_zero(*sv, *ov)) {
+            result_vals.push(*ov);
+        }
+    }
+    Ok(build_new_set(runtime, &result_vals))
+}
+
+fn dispatch_set_intersection(
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let entries = require_set_entries(receiver)?;
+    let self_vals = collect_set_values(entries);
+    let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let other_vals = get_other_set_entries(other)?;
+    let result_vals: Vec<JsValue> = self_vals
+        .iter()
+        .filter(|sv| other_vals.iter().any(|ov| same_value_zero(**sv, *ov)))
+        .copied()
+        .collect();
+    Ok(build_new_set(runtime, &result_vals))
+}
+
+fn dispatch_set_difference(
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let entries = require_set_entries(receiver)?;
+    let self_vals = collect_set_values(entries);
+    let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let other_vals = get_other_set_entries(other)?;
+    let result_vals: Vec<JsValue> = self_vals
+        .iter()
+        .filter(|sv| !other_vals.iter().any(|ov| same_value_zero(**sv, *ov)))
+        .copied()
+        .collect();
+    Ok(build_new_set(runtime, &result_vals))
+}
+
+fn dispatch_set_symmetric_difference(
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let entries = require_set_entries(receiver)?;
+    let self_vals = collect_set_values(entries);
+    let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let other_vals = get_other_set_entries(other)?;
+    // Elements in self but not in other, plus elements in other but not in self
+    let mut result_vals: Vec<JsValue> = self_vals
+        .iter()
+        .filter(|sv| !other_vals.iter().any(|ov| same_value_zero(**sv, *ov)))
+        .copied()
+        .collect();
+    for ov in &other_vals {
+        if !self_vals.iter().any(|sv| same_value_zero(*sv, *ov)) {
+            result_vals.push(*ov);
+        }
+    }
+    Ok(build_new_set(runtime, &result_vals))
+}
+
+fn dispatch_set_is_subset_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let entries = require_set_entries(receiver)?;
+    let self_vals = collect_set_values(entries);
+    let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let other_vals = get_other_set_entries(other)?;
+    let all_in_other = self_vals
+        .iter()
+        .all(|sv| other_vals.iter().any(|ov| same_value_zero(*sv, *ov)));
+    Ok(JsValue::new_bool(all_in_other))
+}
+
+fn dispatch_set_is_superset_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let entries = require_set_entries(receiver)?;
+    let self_vals = collect_set_values(entries);
+    let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let other_vals = get_other_set_entries(other)?;
+    let all_in_self = other_vals
+        .iter()
+        .all(|ov| self_vals.iter().any(|sv| same_value_zero(*sv, *ov)));
+    Ok(JsValue::new_bool(all_in_self))
+}
+
+fn dispatch_set_is_disjoint_from(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let entries = require_set_entries(receiver)?;
+    let self_vals = collect_set_values(entries);
+    let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let other_vals = get_other_set_entries(other)?;
+    let disjoint = !self_vals
+        .iter()
+        .any(|sv| other_vals.iter().any(|ov| same_value_zero(*sv, *ov)));
+    Ok(JsValue::new_bool(disjoint))
+}
+
+/// Build a new Set from a list of values.
+fn build_new_set(runtime: &mut JsRuntime, values: &[JsValue]) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut set_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    let entries_shape = rjs_core::Shape::new(None);
+    let mut entries = JsObject::new(entries_shape, rjs_core::CLASS_OBJECT);
+    for (i, v) in values.iter().enumerate() {
+        entries.set_property_by_name(i.to_string(), *v);
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    entries.set_property_by_name("length".to_owned(), JsValue::new_int(values.len() as i32));
+    let entries_val = leak_object(runtime, entries);
+    set_obj.set_property_by_name("$$set_data".to_owned(), entries_val);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    set_obj.set_property_by_name("size".to_owned(), JsValue::new_int(values.len() as i32));
+    leak_object(runtime, set_obj)
 }
 
 // ---------------------------------------------------------------------------
