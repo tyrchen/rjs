@@ -6274,7 +6274,7 @@ fn dispatch_method(
         MethodId::ReflectGetPrototypeOf => Ok(dispatch_reflect_get_prototype_of(args)),
         MethodId::ReflectHas => Ok(dispatch_reflect_has(args)),
         MethodId::ReflectIsExtensible => Ok(dispatch_reflect_is_extensible(args)),
-        MethodId::ReflectOwnKeys => Ok(dispatch_reflect_own_keys(args, runtime)),
+        MethodId::ReflectOwnKeys => dispatch_reflect_own_keys(args, runtime),
         MethodId::ReflectPreventExtensions => Ok(dispatch_reflect_prevent_extensions(args)),
         MethodId::ReflectSet => Ok(dispatch_reflect_set(args)),
         MethodId::ReflectSetPrototypeOf => Ok(dispatch_reflect_set_prototype_of(args)),
@@ -18944,18 +18944,24 @@ fn dispatch_reflect_is_extensible(args: &[JsValue]) -> JsValue {
     JsValue::new_bool(obj.is_extensible())
 }
 
-fn dispatch_reflect_own_keys(args: &[JsValue], runtime: &mut JsRuntime) -> JsValue {
+fn dispatch_reflect_own_keys(
+    args: &[JsValue],
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !target.is_object() && target.tag() != JsTag::FunctionBytecode as i32 {
+        return Err(JsError::Type("Reflect.ownKeys called on non-object".into()));
+    }
     let obj = match obj_ref(target) {
         Some(o) => o,
-        None => return create_array_from_values(runtime, &[]),
+        None => return Ok(create_array_from_values(runtime, &[])),
     };
     let keys: Vec<JsValue> = obj
         .own_property_names()
         .iter()
         .map(|name| methods::make_string_value(name))
         .collect();
-    create_array_from_values(runtime, &keys)
+    Ok(create_array_from_values(runtime, &keys))
 }
 
 fn dispatch_reflect_prevent_extensions(args: &[JsValue]) -> JsValue {
