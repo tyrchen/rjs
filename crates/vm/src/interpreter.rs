@@ -15404,6 +15404,15 @@ fn exec_delete_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
             )));
         }
         state.stack.push(JsValue::new_bool(result));
+    } else if obj_val.tag() == JsTag::FunctionBytecode as i32 {
+        // Delete properties from function objects stored via the globals
+        // side channel (e.g., `delete MyFunction.prop`).
+        let name = js_value_to_property_key(key);
+        let func_idx = obj_val.as_ptr().map_or(0, |p| p as usize);
+        let prop_key = format!("$$func_prop:{func_idx}:{name}");
+        let globals = unsafe { &mut *state.globals };
+        globals.remove(&prop_key);
+        state.stack.push(JsValue::TRUE);
     } else if obj_val.is_null_or_undefined() {
         let name = js_value_to_property_key(key);
         return Err(JsError::Type(format!(
