@@ -2741,6 +2741,30 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
             non_enum,
         );
     }
+    // RegExp.prototype: add Symbol.match, Symbol.replace, Symbol.search,
+    // Symbol.split, Symbol.matchAll so that `r[Symbol.match]` etc. resolve.
+    if builtin_id == BuiltinFn::RegExp as usize {
+        obj.set_property_with_flags(
+            format!("@@symbol_{SYM_MATCH}"),
+            make_method_value(methods::MethodId::RegExpSymbolMatch),
+            non_enum,
+        );
+        obj.set_property_with_flags(
+            format!("@@symbol_{SYM_REPLACE}"),
+            make_method_value(methods::MethodId::RegExpSymbolReplace),
+            non_enum,
+        );
+        obj.set_property_with_flags(
+            format!("@@symbol_{SYM_SEARCH}"),
+            make_method_value(methods::MethodId::RegExpSymbolSearch),
+            non_enum,
+        );
+        obj.set_property_with_flags(
+            format!("@@symbol_{SYM_SPLIT}"),
+            make_method_value(methods::MethodId::RegExpSymbolSplit),
+            non_enum,
+        );
+    }
     // Error.prototype has "message" = "" and "name" = "Error" per spec.
     if is_error_builtin(builtin_id) {
         obj.set_property_with_flags("message".to_owned(), make_string_value(""), non_enum);
@@ -6377,6 +6401,13 @@ fn dispatch_method(
         MethodId::RegExpTest => dispatch_regexp_test(receiver, args, runtime),
         MethodId::RegExpExec => dispatch_regexp_exec(receiver, args, runtime),
         MethodId::RegExpToString => dispatch_regexp_to_string(receiver),
+        MethodId::RegExpSymbolMatch => dispatch_regexp_symbol_match(receiver, args, runtime),
+        MethodId::RegExpSymbolReplace => {
+            dispatch_regexp_symbol_replace(receiver, args, state, ctx, runtime)
+        }
+        MethodId::RegExpSymbolSearch => dispatch_regexp_symbol_search(receiver, args, runtime),
+        MethodId::RegExpSymbolSplit => dispatch_regexp_symbol_split(receiver, args, runtime),
+        MethodId::RegExpSymbolMatchAll => dispatch_regexp_symbol_match_all(receiver, args, runtime),
         // Reflect static methods
         MethodId::ReflectApply => dispatch_reflect_apply(args, state, ctx, runtime),
         MethodId::ReflectConstruct => dispatch_reflect_construct(args, state, ctx, runtime),
@@ -6916,6 +6947,420 @@ fn dispatch_regexp_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
         .unwrap_or_default();
 
     Ok(make_string_value(&format!("/{source}/{flags}")))
+}
+
+/// `RegExp.prototype[@@match](string)` — implements the spec algorithm for
+/// `String.prototype.match` delegation.
+fn dispatch_regexp_symbol_match(
+    receiver: JsValue,
+    args: &[JsValue],
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // This delegates to exec and handles global/non-global cases.
+    let input = args.first().copied().map(to_string).unwrap_or_default();
+    let obj_ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not a RegExp object".into()))?;
+    let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+    let compiled =
+        get_compiled_regexp(obj).ok_or_else(|| JsError::Type("not a RegExp object".into()))?;
+
+    if !compiled.flags.global {
+        // Non-global: just call exec
+        return dispatch_regexp_exec(receiver, args, runtime);
+    }
+
+    // Global: collect all matches
+    let obj_mut: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+    obj_mut.set_property_by_name("lastIndex".to_owned(), JsValue::new_int(0));
+
+    let mut results = Vec::new();
+    loop {
+        let m = rjs_regexp::exec(compiled, &input, {
+            let li = obj_mut
+                .get_property_by_name("lastIndex")
+                .and_then(|v| v.as_int())
+                .unwrap_or(0);
+            li.max(0) as usize
+        });
+        if !m.matched {
+            break;
+        }
+        if let Some(Some((s, e))) = m.captures.first() {
+            results.push(make_string_value(&input[*s..*e]));
+            let new_last = if *s == *e { *e + 1 } else { *e };
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            obj_mut.set_property_by_name("lastIndex".to_owned(), JsValue::new_int(new_last as i32));
+        } else {
+            break;
+        }
+    }
+
+    if results.is_empty() {
+        return Ok(JsValue::NULL);
+    }
+    Ok(build_array_from_vec(runtime, &results))
+}
+
+/// `RegExp.prototype[@@replace](string, replaceValue)` — implements the spec
+/// algorithm for `String.prototype.replace` delegation.
+fn dispatch_regexp_symbol_replace(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let input = args.first().copied().map(to_string).unwrap_or_default();
+    let replace_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let obj_ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not a RegExp object".into()))?;
+    let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+    let compiled =
+        get_compiled_regexp(obj).ok_or_else(|| JsError::Type("not a RegExp object".into()))?;
+    let is_global = compiled.flags.global;
+    let replace_is_fn = is_callable(replace_val);
+
+    if is_global {
+        let obj_mut: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+        obj_mut.set_property_by_name("lastIndex".to_owned(), JsValue::new_int(0));
+    }
+
+    let mut result = String::new();
+    let mut last_end = 0usize;
+    loop {
+        let start = if is_global {
+            let obj2: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+            obj2.get_property_by_name("lastIndex")
+                .and_then(|v| v.as_int())
+                .unwrap_or(0)
+                .max(0) as usize
+        } else {
+            0
+        };
+        let m = rjs_regexp::exec(compiled, &input, start);
+        if !m.matched {
+            break;
+        }
+        if let Some(Some((s, e))) = m.captures.first() {
+            let matched_str = &input[*s..*e];
+            result.push_str(&input[last_end..*s]);
+
+            if replace_is_fn {
+                let mut fn_args = vec![make_string_value(matched_str)];
+                // Add capture groups
+                for cap in m.captures.iter().skip(1) {
+                    match cap {
+                        Some((cs, ce)) => fn_args.push(make_string_value(&input[*cs..*ce])),
+                        None => fn_args.push(JsValue::UNDEFINED),
+                    }
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                fn_args.push(JsValue::new_int(*s as i32));
+                fn_args.push(make_string_value(&input));
+                let rep = call_js_function_with_this(
+                    replace_val,
+                    JsValue::UNDEFINED,
+                    &fn_args,
+                    state,
+                    ctx,
+                    runtime,
+                )?;
+                result.push_str(&to_string(rep));
+            } else {
+                let rep_str = to_string(replace_val);
+                result.push_str(&apply_replace_template(
+                    &rep_str,
+                    matched_str,
+                    &input,
+                    *s,
+                    &m.captures,
+                ));
+            }
+            last_end = *e;
+
+            if is_global {
+                let new_last = if *s == *e { *e + 1 } else { *e };
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                let obj_mut: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+                obj_mut.set_property_by_name(
+                    "lastIndex".to_owned(),
+                    JsValue::new_int(new_last as i32),
+                );
+            }
+        } else {
+            break;
+        }
+        if !is_global {
+            break;
+        }
+    }
+    result.push_str(&input[last_end..]);
+    Ok(make_string_value(&result))
+}
+
+/// Apply replacement template substitutions ($&, $`, $', $1, etc.)
+fn apply_replace_template(
+    template: &str,
+    matched: &str,
+    input: &str,
+    match_start: usize,
+    captures: &[Option<(usize, usize)>],
+) -> String {
+    let bytes = template.as_bytes();
+    let mut result = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'$' => {
+                    result.push('$');
+                    i += 2;
+                }
+                b'&' => {
+                    result.push_str(matched);
+                    i += 2;
+                }
+                b'`' => {
+                    result.push_str(&input[..match_start]);
+                    i += 2;
+                }
+                b'\'' => {
+                    let end = match_start + matched.len();
+                    result.push_str(&input[end..]);
+                    i += 2;
+                }
+                b'0'..=b'9' => {
+                    let mut num = (bytes[i + 1] - b'0') as usize;
+                    let mut consumed = 2;
+                    if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
+                        let two_digit = num * 10 + (bytes[i + 2] - b'0') as usize;
+                        if two_digit > 0 && two_digit < captures.len() {
+                            num = two_digit;
+                            consumed = 3;
+                        }
+                    }
+                    if num > 0 && num < captures.len() {
+                        if let Some(Some((s, e))) = captures.get(num) {
+                            result.push_str(&input[*s..*e]);
+                        }
+                    } else {
+                        result.push_str(&template[i..i + consumed]);
+                    }
+                    i += consumed;
+                }
+                _ => {
+                    result.push('$');
+                    i += 1;
+                }
+            }
+        } else {
+            // Push whole char
+            let ch = template[i..].chars().next().unwrap_or('?');
+            result.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    result
+}
+
+/// `RegExp.prototype[@@search](string)` — returns the index of the first match.
+fn dispatch_regexp_symbol_search(
+    receiver: JsValue,
+    args: &[JsValue],
+    _runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let input = args.first().copied().map(to_string).unwrap_or_default();
+    let obj_ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not a RegExp object".into()))?;
+    let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+    let compiled =
+        get_compiled_regexp(obj).ok_or_else(|| JsError::Type("not a RegExp object".into()))?;
+
+    // Save and restore lastIndex per spec
+    let saved_last = obj
+        .get_property_by_name("lastIndex")
+        .unwrap_or(JsValue::new_int(0));
+    let obj_mut: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+    obj_mut.set_property_by_name("lastIndex".to_owned(), JsValue::new_int(0));
+
+    let result = rjs_regexp::exec(compiled, &input, 0);
+    obj_mut.set_property_by_name("lastIndex".to_owned(), saved_last);
+
+    if result.matched
+        && let Some(Some((s, _))) = result.captures.first()
+    {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let char_idx = input[..*s].chars().count() as i32;
+        return Ok(JsValue::new_int(char_idx));
+    }
+    Ok(JsValue::new_int(-1))
+}
+
+/// `RegExp.prototype[@@split](string, limit)` — splits a string by a regexp.
+fn dispatch_regexp_symbol_split(
+    receiver: JsValue,
+    args: &[JsValue],
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let input = args.first().copied().map(to_string).unwrap_or_default();
+    let limit_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let limit = if limit_val.is_undefined() {
+        u32::MAX
+    } else {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let n = value_to_number(limit_val) as u32;
+        n
+    };
+
+    let obj_ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not a RegExp object".into()))?;
+    let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+    let compiled =
+        get_compiled_regexp(obj).ok_or_else(|| JsError::Type("not a RegExp object".into()))?;
+
+    if limit == 0 {
+        return Ok(create_empty_array(runtime));
+    }
+
+    let mut results = Vec::new();
+    let mut last_end = 0usize;
+    let mut pos = 0usize;
+
+    while pos <= input.len() {
+        let m = rjs_regexp::exec(compiled, &input, pos);
+        if !m.matched {
+            break;
+        }
+        if let Some(Some((s, e))) = m.captures.first() {
+            if *e == last_end && *s == last_end {
+                // Zero-width match at same position, advance
+                if pos < input.len() {
+                    pos += input[pos..].chars().next().map_or(1, char::len_utf8);
+                } else {
+                    break;
+                }
+                continue;
+            }
+            results.push(make_string_value(&input[last_end..*s]));
+            if results.len() as u32 >= limit {
+                return Ok(build_array_from_vec(runtime, &results));
+            }
+            // Add captured groups
+            for cap in m.captures.iter().skip(1) {
+                match cap {
+                    Some((cs, ce)) => results.push(make_string_value(&input[*cs..*ce])),
+                    None => results.push(JsValue::UNDEFINED),
+                }
+                if results.len() as u32 >= limit {
+                    return Ok(build_array_from_vec(runtime, &results));
+                }
+            }
+            last_end = *e;
+            pos = *e;
+        } else {
+            break;
+        }
+    }
+    results.push(make_string_value(&input[last_end..]));
+    Ok(build_array_from_vec(runtime, &results))
+}
+
+/// `RegExp.prototype[@@matchAll](string)` — returns an iterator of all matches.
+/// For now, returns an array of match results (simplified).
+fn dispatch_regexp_symbol_match_all(
+    receiver: JsValue,
+    args: &[JsValue],
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Simplified: return all match result arrays as an array
+    let input = args.first().copied().map(to_string).unwrap_or_default();
+    let obj_ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not a RegExp object".into()))?;
+    let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+    let compiled =
+        get_compiled_regexp(obj).ok_or_else(|| JsError::Type("not a RegExp object".into()))?;
+
+    let mut results = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let m = rjs_regexp::exec(compiled, &input, pos);
+        if !m.matched {
+            break;
+        }
+        if let Some(Some((s, e))) = m.captures.first() {
+            // Build a match result similar to exec
+            let match_arr = build_exec_result(runtime, &input, &m, compiled)?;
+            results.push(match_arr);
+            pos = if *s == *e { *e + 1 } else { *e };
+            if pos > input.len() {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    Ok(build_array_from_vec(runtime, &results))
+}
+
+/// Helper to build an exec-style result object from a `MatchResult`.
+fn build_exec_result(
+    runtime: &mut JsRuntime,
+    input: &str,
+    result: &rjs_regexp::MatchResult,
+    compiled: &rjs_regexp::CompiledRegExp,
+) -> Result<JsValue, JsError> {
+    let arr_val = create_empty_array(runtime);
+    let arr_ptr = arr_val
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("internal".into()))?;
+    let arr: &mut JsObject = unsafe { &mut *arr_ptr.cast::<JsObject>() };
+
+    for (i, capture) in result.captures.iter().enumerate() {
+        let val = match capture {
+            Some((s, e)) => make_string_value(&input[*s..*e]),
+            None => JsValue::UNDEFINED,
+        };
+        arr.set_property_by_name(i.to_string(), val);
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    arr.set_property_by_name(
+        "length".to_owned(),
+        JsValue::new_int(result.captures.len() as i32),
+    );
+
+    if let Some(Some((start_idx, _))) = result.captures.first() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let char_idx = input[..*start_idx].chars().count() as i32;
+        arr.set_property_by_name("index".to_owned(), JsValue::new_int(char_idx));
+    }
+    arr.set_property_by_name("input".to_owned(), make_string_value(input));
+
+    if !compiled.named_groups.is_empty() {
+        let shape = rjs_core::Shape::new(None);
+        let mut groups_inner =
+            JsObject::with_data(shape, rjs_core::CLASS_OBJECT, rjs_core::ObjectData::None);
+        for (name, idx) in &compiled.named_groups {
+            let val = result
+                .captures
+                .get(*idx as usize)
+                .and_then(|c| c.as_ref())
+                .map(|(s, e)| make_string_value(&input[*s..*e]))
+                .unwrap_or(JsValue::UNDEFINED);
+            groups_inner.set_property_by_name(name.clone(), val);
+        }
+        let groups_val = leak_object(runtime, groups_inner);
+        arr.set_property_by_name("groups".to_owned(), groups_val);
+    } else {
+        arr.set_property_by_name("groups".to_owned(), JsValue::UNDEFINED);
+    }
+
+    Ok(arr_val)
 }
 
 /// `BigInt.asUintN(bits, bigint)` — wrap to unsigned N-bit value.

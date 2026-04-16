@@ -375,6 +375,16 @@ pub enum MethodId {
     RegExpTest = 800,
     RegExpExec = 801,
     RegExpToString = 802,
+    /// `RegExp.prototype[Symbol.match]`
+    RegExpSymbolMatch = 803,
+    /// `RegExp.prototype[Symbol.replace]`
+    RegExpSymbolReplace = 804,
+    /// `RegExp.prototype[Symbol.search]`
+    RegExpSymbolSearch = 805,
+    /// `RegExp.prototype[Symbol.split]`
+    RegExpSymbolSplit = 806,
+    /// `RegExp.prototype[Symbol.matchAll]`
+    RegExpSymbolMatchAll = 807,
     // Reflect static methods
     ReflectApply = 810,
     ReflectConstruct = 811,
@@ -761,6 +771,11 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::RegExpTest => ("test", 1),
         MethodId::RegExpExec => ("exec", 1),
         MethodId::RegExpToString => ("toString", 0),
+        MethodId::RegExpSymbolMatch => ("[Symbol.match]", 1),
+        MethodId::RegExpSymbolReplace => ("[Symbol.replace]", 2),
+        MethodId::RegExpSymbolSearch => ("[Symbol.search]", 1),
+        MethodId::RegExpSymbolSplit => ("[Symbol.split]", 2),
+        MethodId::RegExpSymbolMatchAll => ("[Symbol.matchAll]", 1),
         // Reflect
         MethodId::ReflectApply => ("apply", 3),
         MethodId::ReflectConstruct => ("construct", 2),
@@ -1117,6 +1132,11 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         800 => Some(MethodId::RegExpTest),
         801 => Some(MethodId::RegExpExec),
         802 => Some(MethodId::RegExpToString),
+        803 => Some(MethodId::RegExpSymbolMatch),
+        804 => Some(MethodId::RegExpSymbolReplace),
+        805 => Some(MethodId::RegExpSymbolSearch),
+        806 => Some(MethodId::RegExpSymbolSplit),
+        807 => Some(MethodId::RegExpSymbolMatchAll),
         810 => Some(MethodId::ReflectApply),
         811 => Some(MethodId::ReflectConstruct),
         812 => Some(MethodId::ReflectDefineProperty),
@@ -1425,6 +1445,10 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
             "test" => return Some(make_method_value(MethodId::RegExpTest)),
             "exec" => return Some(make_method_value(MethodId::RegExpExec)),
             "toString" => return Some(make_method_value(MethodId::RegExpToString)),
+            "@@symbol_8" => return Some(make_method_value(MethodId::RegExpSymbolMatch)),
+            "@@symbol_9" => return Some(make_method_value(MethodId::RegExpSymbolReplace)),
+            "@@symbol_10" => return Some(make_method_value(MethodId::RegExpSymbolSearch)),
+            "@@symbol_11" => return Some(make_method_value(MethodId::RegExpSymbolSplit)),
             _ => {}
         }
     }
@@ -1612,6 +1636,10 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
             "test" => return Some(make_method_value(MethodId::RegExpTest)),
             "exec" => return Some(make_method_value(MethodId::RegExpExec)),
             "toString" => return Some(make_method_value(MethodId::RegExpToString)),
+            "@@symbol_8" => return Some(make_method_value(MethodId::RegExpSymbolMatch)),
+            "@@symbol_9" => return Some(make_method_value(MethodId::RegExpSymbolReplace)),
+            "@@symbol_10" => return Some(make_method_value(MethodId::RegExpSymbolSearch)),
+            "@@symbol_11" => return Some(make_method_value(MethodId::RegExpSymbolSplit)),
             _ => {}
         }
     }
