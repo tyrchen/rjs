@@ -2669,6 +2669,10 @@ fn resolve_builtin_object_prop(builtin_id: usize, name: &str) -> Option<JsValue>
     if builtin_id == BuiltinFn::Iterator as usize {
         return resolve_iterator_prop(name);
     }
+    // Map constructor properties
+    if builtin_id == BuiltinFn::Map as usize && name == "groupBy" {
+        return Some(make_method_value(MethodId::MapGroupBy));
+    }
     None
 }
 
@@ -6175,6 +6179,8 @@ fn dispatch_method(
             dispatch_iterator_eager(receiver, args, state, ctx, runtime, IterEagerKind::Find)
         }
         MethodId::IteratorFrom => dispatch_iterator_from(args, state, ctx, runtime),
+        MethodId::ObjectGroupBy => dispatch_object_group_by(args, state, ctx, runtime),
+        MethodId::MapGroupBy => dispatch_map_group_by(args, state, ctx, runtime),
     }
 }
 
@@ -18323,6 +18329,145 @@ fn dispatch_reflect_set_prototype_of(args: &[JsValue]) -> JsValue {
     } else {
         JsValue::FALSE
     }
+}
+
+// ---------------------------------------------------------------------------
+// Object.groupBy / Map.groupBy
+// ---------------------------------------------------------------------------
+
+/// `Object.groupBy(items, callbackfn)` — group iterable elements into a
+/// null-prototype plain object keyed by the string coercion of the callback
+/// return value.
+fn dispatch_object_group_by(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let items = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let callback = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(callback) {
+        return Err(JsError::Type("callbackfn is not a function".into()));
+    }
+    let iter = get_iterator(items, state, ctx, runtime)?;
+    let shape = rjs_core::Shape::new(None);
+    let result_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    let result = leak_object(runtime, result_obj);
+    // Clear prototype (null-prototype object)
+    if let Some(ptr) = result.as_ptr() {
+        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        obj.clear_proto();
+    }
+    let mut idx: i64 = 0;
+    loop {
+        let next_result = iterator_next(iter, state, ctx, runtime)?;
+        let result_ref = match obj_ref(next_result) {
+            Some(o) => o,
+            None => break,
+        };
+        let done = result_ref
+            .get_own_property_by_name("done")
+            .is_some_and(is_truthy);
+        if done {
+            break;
+        }
+        let value = result_ref
+            .get_own_property_by_name("value")
+            .unwrap_or(JsValue::UNDEFINED);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let idx_val = JsValue::new_int(idx as i32);
+        let key = invoke_callable(
+            callback,
+            JsValue::UNDEFINED,
+            &[value, idx_val],
+            state,
+            ctx,
+            runtime,
+        )?;
+        let key_str = value_to_string(key);
+        // Get or create the group array
+        if let Some(ptr) = result.as_ptr() {
+            let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+            let group = if let Some(existing) = obj.get_own_property_by_name(&key_str) {
+                existing
+            } else {
+                let arr = create_array_from_values(runtime, &[]);
+                obj.set_property_by_name(key_str.clone(), arr);
+                arr
+            };
+            // Push value to the group array
+            if let Some(group_ptr) = group.as_ptr() {
+                let group_obj: &mut JsObject = unsafe { &mut *group_ptr.cast::<JsObject>() };
+                let len = get_array_length(group_obj);
+                group_obj.set_property_by_name(len.to_string(), value);
+                group_obj.set_property_by_name("length".to_owned(), JsValue::new_int(len + 1));
+            }
+        }
+        idx += 1;
+    }
+    Ok(result)
+}
+
+/// `Map.groupBy(items, callbackfn)` — group iterable elements into a Map
+/// keyed by the callback return value (no string coercion).
+fn dispatch_map_group_by(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let items = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let callback = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(callback) {
+        return Err(JsError::Type("callbackfn is not a function".into()));
+    }
+    let map = make_empty_map(runtime);
+    let iter = get_iterator(items, state, ctx, runtime)?;
+    let mut idx: i64 = 0;
+    loop {
+        let next_result = iterator_next(iter, state, ctx, runtime)?;
+        let result_ref = match obj_ref(next_result) {
+            Some(o) => o,
+            None => break,
+        };
+        let done = result_ref
+            .get_own_property_by_name("done")
+            .is_some_and(is_truthy);
+        if done {
+            break;
+        }
+        let value = result_ref
+            .get_own_property_by_name("value")
+            .unwrap_or(JsValue::UNDEFINED);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let idx_val = JsValue::new_int(idx as i32);
+        let key = invoke_callable(
+            callback,
+            JsValue::UNDEFINED,
+            &[value, idx_val],
+            state,
+            ctx,
+            runtime,
+        )?;
+        // Get existing group array or create new one
+        let existing = dispatch_map_get(map, &[key])?;
+        let group = if existing.is_undefined() {
+            let arr = create_array_from_values(runtime, &[]);
+            dispatch_map_set(map, &[key, arr])?;
+            arr
+        } else {
+            existing
+        };
+        // Push value to the group array
+        if let Some(group_ptr) = group.as_ptr() {
+            let group_obj: &mut JsObject = unsafe { &mut *group_ptr.cast::<JsObject>() };
+            let len = get_array_length(group_obj);
+            group_obj.set_property_by_name(len.to_string(), value);
+            group_obj.set_property_by_name("length".to_owned(), JsValue::new_int(len + 1));
+        }
+        idx += 1;
+    }
+    Ok(map)
 }
 
 // ---------------------------------------------------------------------------

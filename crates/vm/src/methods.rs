@@ -199,6 +199,10 @@ pub enum MethodId {
     IteratorFind = 880,
     /// Iterator.from(obj)
     IteratorFrom = 881,
+    /// Object.groupBy(iterable, fn)
+    ObjectGroupBy = 882,
+    /// Map.groupBy(iterable, fn)
+    MapGroupBy = 883,
     // Map instance methods
     MapGet = 140,
     MapSet = 141,
@@ -582,6 +586,8 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::IteratorEvery => ("every", 1),
         MethodId::IteratorFind => ("find", 1),
         MethodId::IteratorFrom => ("from", 1),
+        MethodId::ObjectGroupBy => ("groupBy", 2),
+        MethodId::MapGroupBy => ("groupBy", 2),
         // Map instance methods
         MethodId::MapGet => ("get", 1),
         MethodId::MapSet => ("set", 2),
@@ -1167,6 +1173,8 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         879 => Some(MethodId::IteratorEvery),
         880 => Some(MethodId::IteratorFind),
         881 => Some(MethodId::IteratorFrom),
+        882 => Some(MethodId::ObjectGroupBy),
+        883 => Some(MethodId::MapGroupBy),
         _ => None,
     }
 }
@@ -1812,6 +1820,7 @@ pub fn resolve_object_static(name: &str) -> Option<JsValue> {
         "preventExtensions" => Some(make_method_value(MethodId::ObjectPreventExtensions)),
         "isExtensible" => Some(make_method_value(MethodId::ObjectIsExtensible)),
         "fromEntries" => Some(make_method_value(MethodId::ObjectFromEntries)),
+        "groupBy" => Some(make_method_value(MethodId::ObjectGroupBy)),
         _ => None,
     }
 }
