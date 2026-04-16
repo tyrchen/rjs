@@ -422,10 +422,11 @@ impl<'a> Compiler<'a> {
 
         let mut ranges: Vec<(u32, u32)> = Vec::new();
 
-        // Handle ']' as first character (literal)
+        // ECMAScript: `[]` is an empty character class (never matches),
+        // and `[^]` matches any character (including newlines).
         if self.peek() == Some(b']') {
             self.advance();
-            ranges.push((u32::from(b']'), u32::from(b']')));
+            return self.emit_char_class_ranges(&ranges, negated);
         }
 
         while let Some(b) = self.peek() {

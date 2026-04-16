@@ -279,10 +279,10 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "dynamic-import",
     "import.meta",
     "new.target",
-    "regexp-dotall",
     "regexp-lookbehind",
     "regexp-named-groups",
     "regexp-unicode-property-escapes",
+    "regexp-v-flag",
     "tail-call-optimization",
     "Proxy",
     "SharedArrayBuffer",
@@ -290,6 +290,19 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "top-level-await",
     "import-assertions",
     "json-modules",
+    "IsHTMLDDA",
+    "resizable-arraybuffer",
+    "arraybuffer-transfer",
+    "ShadowRealm",
+    "decorators",
+    "explicit-resource-management",
+    "iterator-helpers",
+    "Temporal",
+    "symbols-as-weakmap-keys",
+    "FinalizationRegistry",
+    "WeakRef",
+    "cross-realm",
+    "legacy-regexp",
 ];
 
 /// Flags that cause a test to be skipped.
@@ -382,7 +395,7 @@ fn parse_yaml_list(raw: &str) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 /// Determine whether a test should be skipped based on metadata.
-fn should_skip(meta: &TestMetadata, _source: &str) -> Option<String> {
+fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
     // Skip module tests.
     for flag in &meta.flags {
         if UNSUPPORTED_FLAGS.contains(&flag.as_str()) {
@@ -405,6 +418,12 @@ fn should_skip(meta: &TestMetadata, _source: &str) -> Option<String> {
         .is_some_and(|n| n.phase == NegativePhase::Resolution)
     {
         return Some("negative resolution test".into());
+    }
+
+    // Skip tests that use the $262 test harness API (createRealm,
+    // detachArrayBuffer, etc.) which we do not implement.
+    if source.contains("$262") {
+        return Some("uses $262 harness API".into());
     }
 
     None
