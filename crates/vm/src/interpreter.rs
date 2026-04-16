@@ -2328,7 +2328,8 @@ fn get_array_length_with_accessors(
     } else if val.is_undefined() || val.is_null() {
         Ok(0)
     } else {
-        let n = value_to_number(val);
+        // Use js_to_number to handle objects (e.g. Number wrapper) properly.
+        let n = js_to_number(val, state, ctx, runtime)?;
         Ok(methods::to_length_i32(n))
     }
 }
