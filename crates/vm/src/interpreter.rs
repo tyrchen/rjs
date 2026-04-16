@@ -9196,12 +9196,18 @@ fn dispatch_string_split(
     let limit_arg = args.get(1).copied();
     let limit: usize = match limit_arg {
         Some(v) if !v.is_undefined() => {
+            // Per spec: ToUint32(limit). NaN -> 0, Infinity -> 0xFFFFFFFF.
             let n = value_to_number(v);
-            if n.is_nan() || n < 0.0 {
-                usize::MAX
+            if n.is_nan() || n == 0.0 {
+                0
+            } else if n.is_infinite() {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    u32::MAX as usize
+                }
             } else {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let l = n as usize;
+                let l = (n as i64 as u32) as usize;
                 l
             }
         }
