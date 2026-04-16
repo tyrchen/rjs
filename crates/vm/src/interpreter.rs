@@ -11339,6 +11339,17 @@ fn same_value(a: JsValue, b: JsValue) -> bool {
 
 fn dispatch_object_has_own(args: &[JsValue]) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    // Per spec: "Let O be ? ToObject(obj)." — null/undefined throw TypeError
+    if obj_val.is_null_or_undefined() {
+        return Err(JsError::Type(format!(
+            "Cannot convert {} to object",
+            if obj_val.is_null() {
+                "null"
+            } else {
+                "undefined"
+            }
+        )));
+    }
     // Use property-key conversion so Symbol keys are looked up by their
     // internal `@@symbol_N` form.
     let prop_name = args
@@ -11549,6 +11560,40 @@ fn dispatch_object_get_prototype_of(
             BuiltinFn::Function as usize
         };
         return Ok(make_builtin_prototype_proxy(builtin_id, runtime).unwrap_or(JsValue::NULL));
+    }
+    // Per spec: "Let obj be ? ToObject(O)." — null/undefined throw TypeError,
+    // primitives return their corresponding prototype.
+    if obj_val.is_null_or_undefined() {
+        return Err(JsError::Type(format!(
+            "Cannot convert {} to object",
+            if obj_val.is_null() {
+                "null"
+            } else {
+                "undefined"
+            }
+        )));
+    }
+    if obj_val.is_number() {
+        return Ok(
+            make_builtin_prototype_proxy(BuiltinFn::Number as usize, runtime)
+                .unwrap_or(JsValue::NULL),
+        );
+    }
+    if obj_val.is_string() {
+        return Ok(
+            make_builtin_prototype_proxy(BuiltinFn::StringFn as usize, runtime)
+                .unwrap_or(JsValue::NULL),
+        );
+    }
+    if obj_val.is_bool() {
+        return Ok(
+            make_builtin_prototype_proxy(BuiltinFn::Boolean as usize, runtime)
+                .unwrap_or(JsValue::NULL),
+        );
+    }
+    if obj_val.is_symbol() {
+        // Symbol.prototype — we don't have a Symbol builtin prototype proxy yet
+        return Ok(JsValue::NULL);
     }
     if !obj_val.is_object() {
         return Ok(JsValue::NULL);
