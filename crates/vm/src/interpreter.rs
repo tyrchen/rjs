@@ -2230,6 +2230,29 @@ fn coerce_object_to_string(
     Ok(value_to_string(obj_val))
 }
 
+/// Get the `length` property of an array-like object, invoking accessor
+/// getters when `length` is defined via `Object.defineProperty`.  This
+/// is the spec-compliant `LengthOfArrayLike(obj)` abstraction.
+fn get_array_length_with_accessors(
+    obj: &JsObject,
+    obj_val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<i32, JsError> {
+    let val = get_object_property_with_accessors(obj, obj_val, "length", state, ctx, runtime)?;
+    if let Some(i) = val.as_int() {
+        Ok(if i <= 0 { 0 } else { i })
+    } else if let Some(f) = val.as_float64() {
+        Ok(methods::to_length_i32(f))
+    } else if val.is_undefined() || val.is_null() {
+        Ok(0)
+    } else {
+        let n = value_to_number(val);
+        Ok(methods::to_length_i32(n))
+    }
+}
+
 /// This is the accessor-aware version of [`collect_array_elements`] that
 /// properly handles `Object.defineProperty` getters on array indices.
 fn collect_array_elements_with_accessors(
@@ -2239,7 +2262,7 @@ fn collect_array_elements_with_accessors(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<Vec<JsValue>, JsError> {
-    let raw_len = get_array_length(obj);
+    let raw_len = get_array_length_with_accessors(obj, obj_val, state, ctx, runtime)?;
     let len = raw_len.clamp(0, 0x7FFF_FFFF) as usize;
     let mut elements = Vec::with_capacity(len);
     for i in 0..len {
