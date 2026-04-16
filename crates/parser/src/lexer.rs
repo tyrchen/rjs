@@ -47,14 +47,49 @@ pub struct Lexer<'src> {
 impl<'src> Lexer<'src> {
     /// Create a new lexer for the given UTF-8 source bytes.
     pub fn new(source: &'src [u8]) -> Self {
-        Self {
+        let mut lexer = Self {
             source,
             pos: 0,
             line: 1,
             col: 1,
             had_newline: false,
             strict_mode: false,
+        };
+        // Skip hashbang comment (#!) at the start of the source.
+        if source.len() >= 2 && source[0] == b'#' && source[1] == b'!' {
+            lexer.pos = 2;
+            lexer.col = 3;
+            while lexer.pos < source.len() {
+                let ch = source[lexer.pos];
+                if ch == b'\n' || ch == b'\r' {
+                    // Check for \r\n sequence
+                    if ch == b'\r' && lexer.pos + 1 < source.len() && source[lexer.pos + 1] == b'\n'
+                    {
+                        lexer.pos += 1;
+                    }
+                    lexer.pos += 1;
+                    lexer.line += 1;
+                    lexer.col = 1;
+                    lexer.had_newline = true;
+                    break;
+                }
+                // Also check for LS (U+2028) and PS (U+2029) encoded as UTF-8
+                if ch == 0xE2
+                    && lexer.pos + 2 < source.len()
+                    && source[lexer.pos + 1] == 0x80
+                    && (source[lexer.pos + 2] == 0xA8 || source[lexer.pos + 2] == 0xA9)
+                {
+                    lexer.pos += 3;
+                    lexer.line += 1;
+                    lexer.col = 1;
+                    lexer.had_newline = true;
+                    break;
+                }
+                lexer.pos += 1;
+                lexer.col += 1;
+            }
         }
+        lexer
     }
 
     /// Get the current 1-based line number.
