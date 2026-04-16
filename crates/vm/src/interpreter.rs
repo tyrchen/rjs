@@ -3219,6 +3219,15 @@ fn exec_set_elem(
                 obj.set_property_by_name("length".to_owned(), JsValue::new_int(new_len));
             }
         }
+    } else if obj_val.tag() == JsTag::FunctionBytecode as i32 {
+        // Store properties on function objects (e.g. Math["0"] = 1) via
+        // the globals-based side channel, matching exec_set_prop behavior.
+        let key_name = to_property_key(key, state, ctx, runtime)?;
+        let func_idx = obj_val.as_ptr().map_or(0, |p| p as usize);
+        let side_key = format!("$$func_prop:{func_idx}:{key_name}");
+        let stored_val = reify_func_value(val, state);
+        let globals = unsafe { &mut *state.globals };
+        globals.insert(side_key, stored_val);
     }
     state.stack.push(val);
     Ok(())
