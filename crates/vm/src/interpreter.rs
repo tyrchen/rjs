@@ -5766,14 +5766,14 @@ fn dispatch_method(
         )),
         MethodId::SetForEach => dispatch_set_foreach(receiver, args, state, ctx, runtime),
         // WeakMap instance methods
-        MethodId::WeakMapGet => Ok(dispatch_weakmap_get(receiver, args)),
+        MethodId::WeakMapGet => dispatch_weakmap_get(receiver, args),
         MethodId::WeakMapSet => dispatch_weakmap_set(receiver, args),
-        MethodId::WeakMapHas => Ok(dispatch_weakmap_has(receiver, args)),
-        MethodId::WeakMapDelete => Ok(dispatch_weakmap_delete(receiver, args)),
+        MethodId::WeakMapHas => dispatch_weakmap_has(receiver, args),
+        MethodId::WeakMapDelete => dispatch_weakmap_delete(receiver, args),
         // WeakSet instance methods
         MethodId::WeakSetAdd => dispatch_weakset_add(receiver, args),
-        MethodId::WeakSetHas => Ok(dispatch_weakset_has(receiver, args)),
-        MethodId::WeakSetDelete => Ok(dispatch_weakset_delete(receiver, args)),
+        MethodId::WeakSetHas => dispatch_weakset_has(receiver, args),
+        MethodId::WeakSetDelete => dispatch_weakset_delete(receiver, args),
         // WeakRef instance method
         MethodId::WeakRefDeref => Ok(dispatch_weakref_deref(receiver)),
         // FinalizationRegistry instance methods
@@ -17276,25 +17276,43 @@ fn weakset_add_entry(ws: JsValue, value: JsValue) {
     entries.set_property_by_name("length".to_owned(), JsValue::new_int(len + 1));
 }
 
-fn dispatch_weakmap_get(receiver: JsValue, args: &[JsValue]) -> JsValue {
-    let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let wm_obj = match obj_ref(receiver) {
-        Some(o) => o,
-        None => return JsValue::UNDEFINED,
-    };
+fn require_weakmap_entries(wm: JsValue) -> Result<&'static mut JsObject, JsError> {
+    let wm_obj = obj_ref(wm).ok_or_else(|| {
+        JsError::Type("Method WeakMap.prototype.* called on incompatible receiver".to_owned())
+    })?;
     let entries_val = wm_obj
         .get_own_property_by_name("$$weakmap_data")
-        .unwrap_or(JsValue::UNDEFINED);
-    let entries = match obj_ref(entries_val) {
-        Some(e) => e,
-        None => return JsValue::UNDEFINED,
-    };
+        .ok_or_else(|| {
+            JsError::Type("Method WeakMap.prototype.* called on incompatible receiver".to_owned())
+        })?;
+    obj_mut(entries_val).ok_or_else(|| {
+        JsError::Type("Method WeakMap.prototype.* called on incompatible receiver".to_owned())
+    })
+}
+
+fn require_weakset_entries(ws: JsValue) -> Result<&'static mut JsObject, JsError> {
+    let ws_obj = obj_ref(ws).ok_or_else(|| {
+        JsError::Type("Method WeakSet.prototype.* called on incompatible receiver".to_owned())
+    })?;
+    let entries_val = ws_obj
+        .get_own_property_by_name("$$weakset_data")
+        .ok_or_else(|| {
+            JsError::Type("Method WeakSet.prototype.* called on incompatible receiver".to_owned())
+        })?;
+    obj_mut(entries_val).ok_or_else(|| {
+        JsError::Type("Method WeakSet.prototype.* called on incompatible receiver".to_owned())
+    })
+}
+
+fn dispatch_weakmap_get(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let entries = require_weakmap_entries(receiver)?;
     if let Some(idx) = weakmap_find_key(entries, key) {
-        return entries
+        return Ok(entries
             .get_own_property_by_name(&(idx + 1).to_string())
-            .unwrap_or(JsValue::UNDEFINED);
+            .unwrap_or(JsValue::UNDEFINED));
     }
-    JsValue::UNDEFINED
+    Ok(JsValue::UNDEFINED)
 }
 
 fn dispatch_weakmap_set(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
@@ -17305,41 +17323,22 @@ fn dispatch_weakmap_set(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, 
             "Invalid value used as weak map key".to_owned(),
         ));
     }
+    require_weakmap_entries(receiver)?;
     weakmap_set_entry(receiver, key, value);
     Ok(receiver)
 }
 
-fn dispatch_weakmap_has(receiver: JsValue, args: &[JsValue]) -> JsValue {
+fn dispatch_weakmap_has(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
     let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let wm_obj = match obj_ref(receiver) {
-        Some(o) => o,
-        None => return JsValue::FALSE,
-    };
-    let entries_val = wm_obj
-        .get_own_property_by_name("$$weakmap_data")
-        .unwrap_or(JsValue::UNDEFINED);
-    let entries = match obj_ref(entries_val) {
-        Some(e) => e,
-        None => return JsValue::FALSE,
-    };
-    JsValue::new_bool(weakmap_find_key(entries, key).is_some())
+    let entries = require_weakmap_entries(receiver)?;
+    Ok(JsValue::new_bool(weakmap_find_key(entries, key).is_some()))
 }
 
-fn dispatch_weakmap_delete(receiver: JsValue, args: &[JsValue]) -> JsValue {
+fn dispatch_weakmap_delete(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
     let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let wm_obj = match obj_mut(receiver) {
-        Some(o) => o,
-        None => return JsValue::FALSE,
-    };
-    let entries_val = wm_obj
-        .get_own_property_by_name("$$weakmap_data")
-        .unwrap_or(JsValue::UNDEFINED);
-    let entries = match obj_mut(entries_val) {
-        Some(e) => e,
-        None => return JsValue::FALSE,
-    };
+    let entries = require_weakmap_entries(receiver)?;
     let Some(idx) = weakmap_find_key(entries, key) else {
-        return JsValue::FALSE;
+        return Ok(JsValue::FALSE);
     };
     // Remove by shifting entries down.
     let len = get_array_length(entries);
@@ -17356,7 +17355,7 @@ fn dispatch_weakmap_delete(receiver: JsValue, args: &[JsValue]) -> JsValue {
         i += 2;
     }
     entries.set_property_by_name("length".to_owned(), JsValue::new_int(len - 2));
-    JsValue::TRUE
+    Ok(JsValue::TRUE)
 }
 
 fn dispatch_weakset_add(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
@@ -17364,48 +17363,29 @@ fn dispatch_weakset_add(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, 
     if !value.is_object() {
         return Err(JsError::Type("Invalid value used in weak set".to_owned()));
     }
+    require_weakset_entries(receiver)?;
     weakset_add_entry(receiver, value);
     Ok(receiver)
 }
 
-fn dispatch_weakset_has(receiver: JsValue, args: &[JsValue]) -> JsValue {
+fn dispatch_weakset_has(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
     let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let ws_obj = match obj_ref(receiver) {
-        Some(o) => o,
-        None => return JsValue::FALSE,
-    };
-    let entries_val = ws_obj
-        .get_own_property_by_name("$$weakset_data")
-        .unwrap_or(JsValue::UNDEFINED);
-    let entries = match obj_ref(entries_val) {
-        Some(e) => e,
-        None => return JsValue::FALSE,
-    };
+    let entries = require_weakset_entries(receiver)?;
     let len = get_array_length(entries);
     for i in 0..len {
         let v = entries
             .get_own_property_by_name(&i.to_string())
             .unwrap_or(JsValue::UNDEFINED);
         if same_value_zero(v, value) {
-            return JsValue::TRUE;
+            return Ok(JsValue::TRUE);
         }
     }
-    JsValue::FALSE
+    Ok(JsValue::FALSE)
 }
 
-fn dispatch_weakset_delete(receiver: JsValue, args: &[JsValue]) -> JsValue {
+fn dispatch_weakset_delete(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
     let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let ws_obj = match obj_mut(receiver) {
-        Some(o) => o,
-        None => return JsValue::FALSE,
-    };
-    let entries_val = ws_obj
-        .get_own_property_by_name("$$weakset_data")
-        .unwrap_or(JsValue::UNDEFINED);
-    let entries = match obj_mut(entries_val) {
-        Some(e) => e,
-        None => return JsValue::FALSE,
-    };
+    let entries = require_weakset_entries(receiver)?;
     let len = get_array_length(entries);
     for i in 0..len {
         let v = entries
@@ -17422,10 +17402,10 @@ fn dispatch_weakset_delete(receiver: JsValue, args: &[JsValue]) -> JsValue {
                 j += 1;
             }
             entries.set_property_by_name("length".to_owned(), JsValue::new_int(len - 1));
-            return JsValue::TRUE;
+            return Ok(JsValue::TRUE);
         }
     }
-    JsValue::FALSE
+    Ok(JsValue::FALSE)
 }
 
 fn dispatch_weakref_deref(receiver: JsValue) -> JsValue {
