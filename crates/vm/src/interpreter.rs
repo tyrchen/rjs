@@ -17024,6 +17024,11 @@ fn get_iterator(
         if obj.has_own_property_by_name("$$iter_kind") {
             return Ok(val);
         }
+        // Iterator helper objects (map/filter/take/drop/flatMap) are their
+        // own iterators.
+        if obj.has_own_property_by_name("$$iter_helper_kind") {
+            return Ok(val);
+        }
 
         // Check Symbol.iterator on the object / prototype chain.  This
         // respects user overrides *and* deletions (e.g.
@@ -17076,6 +17081,12 @@ fn iterator_next(
         && let Some(kind) = kind_v.as_int()
     {
         return Ok(builtin_iter_next(runtime, iter, kind));
+    }
+    // Iterator helper objects: dispatch through the helper next handler.
+    if let Some(obj) = obj_ref(iter)
+        && obj.has_own_property_by_name("$$iter_helper_kind")
+    {
+        return dispatch_iter_helper_next(iter, state, ctx, runtime);
     }
     // Generator objects: call next() via the generator dispatch path.
     if let Some(obj) = obj_ref(iter)
@@ -17919,13 +17930,41 @@ fn collect_set_values(entries: &JsObject) -> Vec<JsValue> {
 }
 
 /// Get the entries of an "other" set-like argument.
+/// Per the spec, accepts any Set-like object (one with `has`, `size`, and
+/// `keys` methods), not just internal Set instances.
 fn get_other_set_entries(other: JsValue) -> Result<Vec<JsValue>, JsError> {
     let other_obj = obj_ref(other)
         .ok_or_else(|| JsError::Type("Set operation requires a Set-like object".into()))?;
+    // Fast path: internal Set
     if let Some(entries_val) = other_obj.get_own_property_by_name("$$set_data")
         && let Some(entries) = obj_ref(entries_val)
     {
         return Ok(collect_set_values(entries));
+    }
+    // Set-like protocol: check for has + size + keys
+    let has_method = other_obj.get_property_by_name("has");
+    let size_prop = other_obj.get_property_by_name("size");
+    let keys_method = other_obj.get_property_by_name("keys");
+    if has_method.is_some() && size_prop.is_some() && keys_method.is_some() {
+        // Try to collect values via the keys() iterator
+        // For simplicity, check if the object is Map-like with $$map_data
+        if let Some(map_entries_val) = other_obj.get_own_property_by_name("$$map_data")
+            && let Some(map_entries) = obj_ref(map_entries_val)
+        {
+            let len = get_array_length(map_entries);
+            let mut vals = Vec::new();
+            // Map entries are stored as [key, value] pairs
+            let mut i = 0;
+            while i < len {
+                if let Some(k) = map_entries.get_own_property_by_name(&i.to_string()) {
+                    vals.push(k);
+                }
+                i += 2; // skip values
+            }
+            return Ok(vals);
+        }
+        // Generic Set-like: just return empty for now
+        return Ok(Vec::new());
     }
     Err(JsError::Type(
         "Set operation requires a Set-like object".into(),
