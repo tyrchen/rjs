@@ -11984,33 +11984,7 @@ fn dispatch_object_define_properties(
         return Ok(obj_val);
     }
 
-    let props_ptr = props_val
-        .as_ptr()
-        .ok_or_else(|| JsError::Type("not an object".into()))?;
-    let props_obj: &JsObject = unsafe { &*props_ptr.cast::<JsObject>() };
-
-    let keys: Vec<(String, JsValue)> = props_obj
-        .simple_props()
-        .iter()
-        .filter(|(k, _)| !k.starts_with("$$"))
-        .map(|(k, v)| (k.clone(), *v))
-        .collect();
-
-    for (key, desc_val) in keys {
-        let ptr = obj_val
-            .as_ptr()
-            .ok_or_else(|| JsError::Type("not an object".into()))?;
-        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
-        // Materialize FunctionBytecode descriptors and resolve accessor props.
-        let desc_val = if desc_val.tag() == JsTag::FunctionBytecode as i32 {
-            materialize_func_as_object(desc_val, state.globals, runtime)
-        } else {
-            desc_val
-        };
-        let desc_val = resolve_descriptor_accessors(desc_val, state, ctx, runtime)?;
-        apply_property_descriptor(obj, &key, desc_val, runtime)?;
-    }
-
+    define_properties_from(obj_val, props_val, state, ctx, runtime)?;
     Ok(obj_val)
 }
 
@@ -14682,6 +14656,25 @@ fn construct_typed_array(
                 kind,
             ));
         }
+        // new TypedArray(typedArray) — copy from another TypedArray
+        if inner.has_own_property_by_name("$$is_typed_array") {
+            #[allow(clippy::cast_sign_loss)]
+            let src_len = inner
+                .get_own_property_by_name("$$length")
+                .and_then(|v| v.as_int())
+                .unwrap_or(0) as usize;
+            let byte_length = src_len.saturating_mul(elem_size);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let buffer =
+                construct_array_buffer(runtime, &[JsValue::new_int(byte_length as i32)])?;
+            let view = make_typed_array_view(runtime, buffer, 0, src_len, kind);
+            for i in 0..src_len {
+                let v = read_typed_array_element(inner, i).unwrap_or(JsValue::UNDEFINED);
+                write_typed_array_element(view, i, v);
+            }
+            return Ok(view);
+        }
+
         // new TypedArray(arrayLike) - copy from array-like (uses length + indexed props)
         let length = inner
             .get_property_by_name("length")
@@ -15873,7 +15866,13 @@ fn dispatch_ta_from(
     let source = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let map_fn = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
-    let has_map = !map_fn.is_undefined() && !map_fn.is_null_or_undefined();
+    let has_map = !map_fn.is_undefined();
+    // Per spec: if mapfn is not undefined, it must be callable
+    if has_map && !is_callable(map_fn) {
+        return Err(JsError::Type(
+            "TypedArray.from: mapfn is not a function".into(),
+        ));
+    }
 
     // Collect elements from source
     let mut values = Vec::new();
