@@ -17943,10 +17943,13 @@ fn try_call_all_handler(
                     coord.errors[index] = value;
                     coord.remaining -= 1;
                     if coord.remaining == 0 {
+                        let errs = coord.errors.clone();
                         let target = coord.result;
                         coord.settled = true;
+                        let errors_arr = create_array_from_values(runtime, &errs);
                         let msg = methods::make_string_value("All promises were rejected");
-                        promise_reject(runtime, target, msg);
+                        let agg_err = create_aggregate_error(runtime, &[errors_arr, msg]);
+                        promise_reject(runtime, target, agg_err);
                         drop(Box::from_raw(coord_ptr));
                     }
                 }
@@ -18004,8 +18007,10 @@ fn dispatch_promise_any(
     let items = collect_iterable_values(args.first().copied().unwrap_or(JsValue::UNDEFINED));
     let result = new_pending_promise(runtime);
     if items.is_empty() {
+        let errors_arr = create_empty_array(runtime);
         let msg = methods::make_string_value("All promises were rejected");
-        promise_reject(runtime, result, msg);
+        let agg_err = create_aggregate_error(runtime, &[errors_arr, msg]);
+        promise_reject(runtime, result, agg_err);
         return Ok(result);
     }
     all_helper(runtime, &items, result, AllKind::Any);
