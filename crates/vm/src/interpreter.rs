@@ -9412,7 +9412,10 @@ fn dispatch_string_replace(
                         )?;
                         result.push_str(&value_to_string(ret));
                     } else {
-                        result.push_str(&value_to_string(replace_arg));
+                        let repl_str = value_to_string(replace_arg);
+                        let matched = &s[*s_idx..*e_idx];
+                        let sub = get_substitution(&repl_str, &s, *s_idx, matched);
+                        result.push_str(&sub);
                     }
                     last_end = *e_idx;
                     start = if *e_idx == *s_idx { *e_idx + 1 } else { *e_idx };
@@ -9451,7 +9454,9 @@ fn dispatch_string_replace(
                 )?;
                 r.push_str(&value_to_string(ret));
             } else {
-                r.push_str(&value_to_string(replace_arg));
+                let repl_str = value_to_string(replace_arg);
+                let sub = get_substitution(&repl_str, &s, pos, &search);
+                r.push_str(&sub);
             }
             r.push_str(&s[pos + search.len()..]);
             r
@@ -9644,16 +9649,72 @@ fn dispatch_string_replace_all(receiver: JsValue, args: &[JsValue]) -> Result<Js
         // Insert replacement between every character and at start/end
         let chars: Vec<char> = s.chars().collect();
         let mut result = String::with_capacity(s.len() + replacement.len() * (chars.len() + 1));
-        result.push_str(&replacement);
-        for ch in &chars {
+        let sub = get_substitution(&replacement, &s, 0, &search);
+        result.push_str(&sub);
+        for (i, ch) in chars.iter().enumerate() {
             result.push(*ch);
-            result.push_str(&replacement);
+            let sub = get_substitution(&replacement, &s, i + 1, &search);
+            result.push_str(&sub);
         }
         return Ok(methods::make_string_value(&result));
     }
-    Ok(methods::make_string_value(
-        &s.replace(&search, &replacement),
-    ))
+    // Find all match positions, then build result
+    let mut result = String::with_capacity(s.len());
+    let mut last_end = 0;
+    let mut start = 0;
+    while let Some(pos) = s[start..].find(&search) {
+        let match_pos = start + pos;
+        result.push_str(&s[last_end..match_pos]);
+        let sub = get_substitution(&replacement, &s, match_pos, &search);
+        result.push_str(&sub);
+        last_end = match_pos + search.len();
+        start = last_end;
+    }
+    result.push_str(&s[last_end..]);
+    Ok(methods::make_string_value(&result))
+}
+
+/// Apply replacement substitution patterns per ES spec GetSubstitution.
+/// Handles: `$$` -> `$`, `$&` -> matched, `` $` `` -> before match, `$'` -> after match.
+fn get_substitution(replacement: &str, input: &str, position: usize, matched: &str) -> String {
+    let bytes = replacement.as_bytes();
+    let mut result = String::with_capacity(replacement.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'$' => {
+                    result.push('$');
+                    i += 2;
+                }
+                b'&' => {
+                    result.push_str(matched);
+                    i += 2;
+                }
+                b'`' => {
+                    result.push_str(&input[..position]);
+                    i += 2;
+                }
+                b'\'' => {
+                    let after = position + matched.len();
+                    if after <= input.len() {
+                        result.push_str(&input[after..]);
+                    }
+                    i += 2;
+                }
+                _ => {
+                    result.push('$');
+                    i += 1;
+                }
+            }
+        } else {
+            // Safe: we handle multi-byte chars correctly by using char boundaries
+            let ch = replacement[i..].chars().next().unwrap_or('\0');
+            result.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    result
 }
 
 fn dispatch_string_search(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
