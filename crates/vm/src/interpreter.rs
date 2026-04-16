@@ -4298,7 +4298,7 @@ fn exec_instanceof(state: &mut VmState<'_>) -> Result<(), JsError> {
     }
 
     let rhs_builtin_id = extract_builtin_id(rhs);
-    let result = instanceof_check(lhs, rhs, rhs_builtin_id);
+    let result = instanceof_check(lhs, rhs, rhs_builtin_id, state.globals);
     state.stack.push(JsValue::new_bool(result));
     Ok(())
 }
@@ -4370,7 +4370,12 @@ fn builtin_to_string_tag(builtin_id: usize) -> &'static str {
 }
 
 /// Perform the instanceof check given a builtin constructor id and the rhs value.
-fn instanceof_check(lhs: JsValue, rhs: JsValue, rhs_builtin_id: Option<usize>) -> bool {
+fn instanceof_check(
+    lhs: JsValue,
+    rhs: JsValue,
+    rhs_builtin_id: Option<usize>,
+    globals: *mut HashMap<String, JsValue>,
+) -> bool {
     if let Some(rhs_id) = rhs_builtin_id {
         // `x instanceof Object` -- all objects are instances of Object
         if rhs_id == BuiltinFn::Object as usize {
@@ -4473,6 +4478,18 @@ fn instanceof_check(lhs: JsValue, rhs: JsValue, rhs_builtin_id: Option<usize>) -
     {
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
         obj.get_own_property_by_name("prototype")
+    } else if effective_rhs.tag() == JsTag::FunctionBytecode as i32 {
+        // User-defined functions store their prototype in globals as
+        // $$func_prop:{func_idx}:prototype. Retrieve it the same way as
+        // get_or_create_func_prototype.
+        let func_idx = effective_rhs.as_ptr().map_or(0, |p| p as usize);
+        if func_idx < BUILTIN_FN_MARKER {
+            let proto_key = format!("$$func_prop:{func_idx}:prototype");
+            let globals_ref = unsafe { &*globals };
+            globals_ref.get(&proto_key).copied()
+        } else {
+            None
+        }
     } else {
         None
     };
