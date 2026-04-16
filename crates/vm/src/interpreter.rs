@@ -10208,6 +10208,7 @@ fn dispatch_string_replace(
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
         if let Some(compiled) = get_compiled_regexp(obj) {
             let is_global = compiled.flags.global;
+            let named_groups = compiled.named_groups.clone();
             let mut result = String::with_capacity(s.len());
             let mut last_end = 0;
             let mut start = 0;
@@ -10219,13 +10220,33 @@ fn dispatch_string_replace(
                 if let Some(Some((s_idx, e_idx))) = m.captures.first() {
                     result.push_str(&s[last_end..*s_idx]);
                     if replace_is_fn {
-                        let matched = methods::make_string_value(&s[*s_idx..*e_idx]);
+                        // Per spec: replacer(matched, p1, p2, ..., offset, string[, groups])
+                        let mut fn_args = Vec::with_capacity(m.captures.len() + 3);
+                        fn_args.push(methods::make_string_value(&s[*s_idx..*e_idx]));
+                        // Add capture group values (skip group 0)
+                        for cap in m.captures.iter().skip(1) {
+                            if let Some((cs, ce)) = cap {
+                                fn_args.push(methods::make_string_value(&s[*cs..*ce]));
+                            } else {
+                                fn_args.push(JsValue::UNDEFINED);
+                            }
+                        }
                         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                        let offset = JsValue::new_int(*s_idx as i32);
-                        let str_val = methods::make_string_value(&s);
+                        fn_args.push(JsValue::new_int(*s_idx as i32));
+                        fn_args.push(methods::make_string_value(&s));
+                        // Add named groups object if any
+                        if !named_groups.is_empty() {
+                            let groups_obj = build_named_groups_object(
+                                runtime,
+                                &named_groups,
+                                &m.captures,
+                                &s,
+                            );
+                            fn_args.push(groups_obj);
+                        }
                         let ret = call_js_function(
                             replace_arg,
-                            &[matched, offset, str_val],
+                            &fn_args,
                             state,
                             ctx,
                             runtime,
@@ -10234,7 +10255,14 @@ fn dispatch_string_replace(
                     } else {
                         let repl_str = value_to_string(replace_arg);
                         let matched = &s[*s_idx..*e_idx];
-                        let sub = get_substitution(&repl_str, &s, *s_idx, matched);
+                        let sub = get_substitution_with_captures(
+                            &repl_str,
+                            &s,
+                            *s_idx,
+                            matched,
+                            &m.captures,
+                            &named_groups,
+                        );
                         result.push_str(&sub);
                     }
                     last_end = *e_idx;
@@ -10595,26 +10623,119 @@ fn dispatch_string_replace_all(
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    let search = if let Some(&arg) = args.first() {
-        js_to_string(arg, state, ctx, runtime)?
-    } else {
-        "undefined".to_owned()
-    };
-    let replacement = if let Some(&arg) = args.get(1) {
-        js_to_string(arg, state, ctx, runtime)?
-    } else {
-        "undefined".to_owned()
-    };
+    let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let replace_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let replace_is_fn = is_callable(replace_arg);
+
+    // Per spec step 2: If searchValue is a RegExp, it must have the global flag
+    if arg0.is_object()
+        && let Some(ptr) = arg0.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(compiled) = get_compiled_regexp(obj) {
+            if !compiled.flags.global {
+                return Err(JsError::Type(
+                    "String.prototype.replaceAll called with a non-global RegExp argument".into(),
+                ));
+            }
+            // Delegate to replace logic with global flag (already loops)
+            let named_groups = compiled.named_groups.clone();
+            let mut result = String::with_capacity(s.len());
+            let mut last_end = 0;
+            let mut start = 0;
+            loop {
+                let m = rjs_regexp::exec(compiled, &s, start);
+                if !m.matched {
+                    break;
+                }
+                if let Some(Some((s_idx, e_idx))) = m.captures.first() {
+                    result.push_str(&s[last_end..*s_idx]);
+                    if replace_is_fn {
+                        let mut fn_args = Vec::with_capacity(m.captures.len() + 3);
+                        fn_args.push(methods::make_string_value(&s[*s_idx..*e_idx]));
+                        for cap in m.captures.iter().skip(1) {
+                            if let Some((cs, ce)) = cap {
+                                fn_args.push(methods::make_string_value(&s[*cs..*ce]));
+                            } else {
+                                fn_args.push(JsValue::UNDEFINED);
+                            }
+                        }
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                        fn_args.push(JsValue::new_int(*s_idx as i32));
+                        fn_args.push(methods::make_string_value(&s));
+                        if !named_groups.is_empty() {
+                            fn_args.push(build_named_groups_object(
+                                runtime,
+                                &named_groups,
+                                &m.captures,
+                                &s,
+                            ));
+                        }
+                        let ret = call_js_function(
+                            replace_arg, &fn_args, state, ctx, runtime,
+                        )?;
+                        result.push_str(&value_to_string(ret));
+                    } else {
+                        let repl_str = value_to_string(replace_arg);
+                        let matched = &s[*s_idx..*e_idx];
+                        let sub = get_substitution_with_captures(
+                            &repl_str, &s, *s_idx, matched, &m.captures, &named_groups,
+                        );
+                        result.push_str(&sub);
+                    }
+                    last_end = *e_idx;
+                    start = if *e_idx == *s_idx {
+                        advance_string_index(&s, *e_idx)
+                    } else {
+                        *e_idx
+                    };
+                    if start > s.len() {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            result.push_str(&s[last_end..]);
+            return Ok(methods::make_string_value(&result));
+        }
+    }
+
+    // String search path
+    let search = js_to_string(arg0, state, ctx, runtime)?;
     if search.is_empty() {
         // Insert replacement between every character and at start/end
         let chars: Vec<char> = s.chars().collect();
-        let mut result = String::with_capacity(s.len() + replacement.len() * (chars.len() + 1));
-        let sub = get_substitution(&replacement, &s, 0, &search);
-        result.push_str(&sub);
-        for (i, ch) in chars.iter().enumerate() {
-            result.push(*ch);
-            let sub = get_substitution(&replacement, &s, i + 1, &search);
+        let cap = s.len() + 64;
+        let mut result = String::with_capacity(cap);
+        if replace_is_fn {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            for i in 0..=chars.len() {
+                if i > 0 {
+                    result.push(chars[i - 1]);
+                }
+                let ret = call_js_function(
+                    replace_arg,
+                    &[
+                        methods::make_string_value(""),
+                        JsValue::new_int(i as i32),
+                        methods::make_string_value(&s),
+                    ],
+                    state,
+                    ctx,
+                    runtime,
+                )?;
+                result.push_str(&value_to_string(ret));
+            }
+        } else {
+            let repl_str = value_to_string(replace_arg);
+            let sub = get_substitution(&repl_str, &s, 0, &search);
             result.push_str(&sub);
+            for (i, ch) in chars.iter().enumerate() {
+                result.push(*ch);
+                let sub = get_substitution(&repl_str, &s, i + 1, &search);
+                result.push_str(&sub);
+            }
         }
         return Ok(methods::make_string_value(&result));
     }
@@ -10625,8 +10746,25 @@ fn dispatch_string_replace_all(
     while let Some(pos) = s[start..].find(&search) {
         let match_pos = start + pos;
         result.push_str(&s[last_end..match_pos]);
-        let sub = get_substitution(&replacement, &s, match_pos, &search);
-        result.push_str(&sub);
+        if replace_is_fn {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let ret = call_js_function(
+                replace_arg,
+                &[
+                    methods::make_string_value(&search),
+                    JsValue::new_int(match_pos as i32),
+                    methods::make_string_value(&s),
+                ],
+                state,
+                ctx,
+                runtime,
+            )?;
+            result.push_str(&value_to_string(ret));
+        } else {
+            let repl_str = value_to_string(replace_arg);
+            let sub = get_substitution(&repl_str, &s, match_pos, &search);
+            result.push_str(&sub);
+        }
         last_end = match_pos + search.len();
         start = last_end;
     }
@@ -10634,9 +10772,39 @@ fn dispatch_string_replace_all(
     Ok(methods::make_string_value(&result))
 }
 
-/// Apply replacement substitution patterns per ES spec GetSubstitution.
-/// Handles: `$$` -> `$`, `$&` -> matched, `` $` `` -> before match, `$'` -> after match.
-fn get_substitution(replacement: &str, input: &str, position: usize, matched: &str) -> String {
+/// Build a named groups object for `String.prototype.replace` function replacer.
+fn build_named_groups_object(
+    runtime: &mut JsRuntime,
+    named_groups: &[(String, u16)],
+    captures: &[Option<(usize, usize)>],
+    input: &str,
+) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    for (name, idx) in named_groups {
+        let cap_idx = *idx as usize;
+        let val = if let Some(Some((cs, ce))) = captures.get(cap_idx) {
+            methods::make_string_value(&input[*cs..*ce])
+        } else {
+            JsValue::UNDEFINED
+        };
+        obj.set_property_by_name(name.clone(), val);
+    }
+    leak_object(runtime, obj)
+}
+
+/// Apply replacement substitution patterns per ES spec `GetSubstitution`.
+///
+/// Handles: `$$` -> `$`, `$&` -> matched, `` $` `` -> before match,
+/// `$'` -> after match, `$n`/`$nn` -> capture group, `$<name>` -> named capture.
+fn get_substitution_with_captures(
+    replacement: &str,
+    input: &str,
+    position: usize,
+    matched: &str,
+    captures: &[Option<(usize, usize)>],
+    named_groups: &[(String, u16)],
+) -> String {
     let bytes = replacement.as_bytes();
     let mut result = String::with_capacity(replacement.len());
     let mut i = 0;
@@ -10662,6 +10830,58 @@ fn get_substitution(replacement: &str, input: &str, position: usize, matched: &s
                     }
                     i += 2;
                 }
+                b'<' => {
+                    // Named capture group: $<name>
+                    if let Some(close) = replacement[i + 2..].find('>') {
+                        let name = &replacement[i + 2..i + 2 + close];
+                        if !named_groups.is_empty() {
+                            if let Some(&(_, idx)) =
+                                named_groups.iter().find(|(n, _)| n == name)
+                            {
+                                let cap_idx = idx as usize;
+                                if let Some(Some((cs, ce))) = captures.get(cap_idx) {
+                                    result.push_str(&input[*cs..*ce]);
+                                }
+                            }
+                            // If name not found, append nothing (per spec)
+                        } else {
+                            // No named groups: $<...> is literal
+                            result.push_str(&replacement[i..i + 2 + close + 1]);
+                        }
+                        i += 2 + close + 1;
+                    } else {
+                        result.push('$');
+                        i += 1;
+                    }
+                }
+                c if c.is_ascii_digit() => {
+                    // $n or $nn capture group reference
+                    let d1 = (c - b'0') as usize;
+                    // Check for two-digit reference $nn
+                    if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
+                        let d2 = (bytes[i + 2] - b'0') as usize;
+                        let nn = d1 * 10 + d2;
+                        // Use two-digit if it's a valid capture index
+                        if nn > 0 && nn < captures.len() {
+                            if let Some(Some((cs, ce))) = captures.get(nn) {
+                                result.push_str(&input[*cs..*ce]);
+                            }
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    // Single-digit reference
+                    if d1 > 0 && d1 < captures.len() {
+                        if let Some(Some((cs, ce))) = captures.get(d1) {
+                            result.push_str(&input[*cs..*ce]);
+                        }
+                        i += 2;
+                    } else {
+                        // Invalid capture reference: keep literal
+                        result.push('$');
+                        i += 1;
+                    }
+                }
                 _ => {
                     result.push('$');
                     i += 1;
@@ -10675,6 +10895,11 @@ fn get_substitution(replacement: &str, input: &str, position: usize, matched: &s
         }
     }
     result
+}
+
+/// Simplified substitution for non-regex string replace (no captures).
+fn get_substitution(replacement: &str, input: &str, position: usize, matched: &str) -> String {
+    get_substitution_with_captures(replacement, input, position, matched, &[], &[])
 }
 
 fn dispatch_string_search(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
