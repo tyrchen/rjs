@@ -9392,13 +9392,15 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::Swap);
         self.emit_op(Op::CallMethod);
         self.emit_u16(0); // 0 args
-        self.emit_op(Op::Pop);
+        // Use SilentPop so iterator-close doesn't clobber the eval
+        // completion value (last_pop) from the loop body.
+        self.emit_op(Op::SilentPop);
         let done_label = self.emit_label();
         self.emit_op(Op::Jump);
         self.emit_jump_placeholder(done_label);
         // No return method: just pop the undefined
         self.patch_label(no_return_label);
-        self.emit_op(Op::Pop);
+        self.emit_op(Op::SilentPop);
         self.patch_label(done_label);
 
         self.patch_label(skip_label);
@@ -9434,14 +9436,16 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::Swap);
         self.emit_op(Op::CallMethod);
         self.emit_u16(0);
-        self.emit_op(Op::Pop);
+        // Use SilentPop so iterator-close doesn't clobber the eval
+        // completion value (last_pop) from the loop body.
+        self.emit_op(Op::SilentPop);
         let done_label = self.emit_label();
         self.emit_op(Op::Jump);
         self.emit_jump_placeholder(done_label);
         // No return method: pop the duplicate
         self.patch_label(no_return_label);
         self.patch_label(null_label);
-        self.emit_op(Op::Pop);
+        self.emit_op(Op::SilentPop);
         self.patch_label(done_label);
     }
 
