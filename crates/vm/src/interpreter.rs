@@ -4247,6 +4247,17 @@ fn instanceof_check(lhs: JsValue, rhs: JsValue, rhs_builtin_id: Option<usize>) -
             id if id == BuiltinFn::Promise as usize => {
                 obj.has_own_property_by_name("$$promise_state")
             }
+            id if id == BuiltinFn::Map as usize => obj.has_own_property_by_name("$$map_data"),
+            id if id == BuiltinFn::Set as usize => obj.has_own_property_by_name("$$set_data"),
+            id if id == BuiltinFn::WeakMap as usize => {
+                obj.has_own_property_by_name("$$weakmap_data")
+            }
+            id if id == BuiltinFn::WeakSet as usize => {
+                obj.has_own_property_by_name("$$weakset_data")
+            }
+            id if id == BuiltinFn::WeakRef as usize => {
+                obj.has_own_property_by_name("$$weakref_target")
+            }
             id if id == BuiltinFn::Function as usize => is_callable_obj,
             _ => false,
         };
@@ -12682,7 +12693,8 @@ fn construct_date(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, 
     };
 
     let shape = rjs_core::Shape::new(None);
-    let obj = JsObject::with_data(shape, rjs_core::CLASS_DATE, ObjectData::Date(tv));
+    let mut obj = JsObject::with_data(shape, rjs_core::CLASS_DATE, ObjectData::Date(tv));
+    set_builtin_proto(&mut obj, BuiltinFn::Date as usize, runtime);
     Ok(leak_object(runtime, obj))
 }
 
@@ -15785,6 +15797,7 @@ fn new_pending_promise(runtime: &mut JsRuntime) -> JsValue {
         "$$promise_state".to_owned(),
         JsValue::new_int(PROMISE_MARKER_PENDING),
     );
+    set_builtin_proto(&mut obj, BuiltinFn::Promise as usize, runtime);
     leak_object(runtime, obj)
 }
 
@@ -17775,6 +17788,7 @@ fn make_empty_map(runtime: &mut JsRuntime) -> JsValue {
     let entries = create_array_from_values(runtime, &[]);
     obj.set_property_by_name("$$map_data".to_owned(), entries);
     obj.set_property_by_name("size".to_owned(), JsValue::new_int(0));
+    set_builtin_proto(&mut obj, BuiltinFn::Map as usize, runtime);
     leak_object(runtime, obj)
 }
 
@@ -17784,6 +17798,7 @@ fn make_empty_set(runtime: &mut JsRuntime) -> JsValue {
     let entries = create_array_from_values(runtime, &[]);
     obj.set_property_by_name("$$set_data".to_owned(), entries);
     obj.set_property_by_name("size".to_owned(), JsValue::new_int(0));
+    set_builtin_proto(&mut obj, BuiltinFn::Set as usize, runtime);
     leak_object(runtime, obj)
 }
 
@@ -18801,6 +18816,7 @@ fn make_empty_weak_map(runtime: &mut JsRuntime) -> JsValue {
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
     let entries = create_array_from_values(runtime, &[]);
     obj.set_property_by_name("$$weakmap_data".to_owned(), entries);
+    set_builtin_proto(&mut obj, BuiltinFn::WeakMap as usize, runtime);
     leak_object(runtime, obj)
 }
 
@@ -18809,6 +18825,7 @@ fn make_empty_weak_set(runtime: &mut JsRuntime) -> JsValue {
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
     let entries = create_array_from_values(runtime, &[]);
     obj.set_property_by_name("$$weakset_data".to_owned(), entries);
+    set_builtin_proto(&mut obj, BuiltinFn::WeakSet as usize, runtime);
     leak_object(runtime, obj)
 }
 
