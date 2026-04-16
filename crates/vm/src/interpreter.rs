@@ -10679,6 +10679,33 @@ fn build_function_value_descriptor(
                 let len = JsValue::new_int(func.fn_length as i32);
                 make_data_descriptor(len, false, false, true, runtime)
             }
+            "prototype" => {
+                // Create prototype on demand if not yet created.
+                // Arrow functions don't have a prototype property.
+                if func.is_arrow {
+                    JsValue::UNDEFINED
+                } else {
+                    let proto_key = format!("$$func_prop:{func_idx}:prototype");
+                    let globals_mut = unsafe { &mut *globals };
+                    let proto_val = globals_mut.get(&proto_key).copied().unwrap_or_else(|| {
+                        let constructor_val =
+                            JsValue::new_ptr(JsTag::FunctionBytecode, func_idx as *mut u8);
+                        let shape = rjs_core::Shape::new(None);
+                        let mut proto_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+                        proto_obj.set_property_with_flags(
+                            "constructor".to_owned(),
+                            constructor_val,
+                            PropertyFlags::from_raw(
+                                PropertyFlags::WRITABLE.bits() | PropertyFlags::CONFIGURABLE.bits(),
+                            ),
+                        );
+                        let pv = leak_object(runtime, proto_obj);
+                        globals_mut.insert(proto_key, pv);
+                        pv
+                    });
+                    make_data_descriptor(proto_val, true, false, false, runtime)
+                }
+            }
             _ => JsValue::UNDEFINED,
         };
     }
