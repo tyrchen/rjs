@@ -6867,12 +6867,34 @@ fn dispatch_regexp_exec(
 
     // Set the `index` property (byte offset of the match start).
     if let Some(Some((start_idx, _))) = result.captures.first() {
+        // Convert byte offset to character offset for proper ECMAScript semantics.
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        arr.set_property_by_name("index".to_owned(), JsValue::new_int(*start_idx as i32));
+        let char_idx = input[..*start_idx].chars().count() as i32;
+        arr.set_property_by_name("index".to_owned(), JsValue::new_int(char_idx));
     }
 
     // Set the `input` property.
     arr.set_property_by_name("input".to_owned(), make_string_value(&input));
+
+    // Set the `groups` property for named capturing groups.
+    if !compiled.named_groups.is_empty() {
+        let shape = rjs_core::Shape::new(None);
+        let mut groups_inner =
+            JsObject::with_data(shape, rjs_core::CLASS_OBJECT, rjs_core::ObjectData::None);
+        for (name, idx) in &compiled.named_groups {
+            let val = result
+                .captures
+                .get(*idx as usize)
+                .and_then(|c| c.as_ref())
+                .map(|(s, e)| make_string_value(&input[*s..*e]))
+                .unwrap_or(JsValue::UNDEFINED);
+            groups_inner.set_property_by_name(name.clone(), val);
+        }
+        let groups_val = leak_object(runtime, groups_inner);
+        arr.set_property_by_name("groups".to_owned(), groups_val);
+    } else {
+        arr.set_property_by_name("groups".to_owned(), JsValue::UNDEFINED);
+    }
 
     Ok(arr_val)
 }

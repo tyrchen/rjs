@@ -280,7 +280,6 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "import.meta",
     "new.target",
     "regexp-lookbehind",
-    "regexp-named-groups",
     "regexp-unicode-property-escapes",
     "regexp-v-flag",
     "tail-call-optimization",
@@ -298,11 +297,12 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "explicit-resource-management",
     "iterator-helpers",
     "Temporal",
-    "symbols-as-weakmap-keys",
     "FinalizationRegistry",
     "WeakRef",
     "cross-realm",
     "legacy-regexp",
+    "symbols-as-weakmap-keys",
+    "iterator-sequencing",
 ];
 
 /// Flags that cause a test to be skipped.
@@ -424,6 +424,13 @@ fn should_skip(meta: &TestMetadata, source: &str) -> Option<String> {
     // detachArrayBuffer, etc.) which we do not implement.
     if source.contains("$262") {
         return Some("uses $262 harness API".into());
+    }
+
+    // Skip tests whose harness includes use $262 (e.g. detachArrayBuffer.js).
+    for inc in &meta.includes {
+        if inc == "detachArrayBuffer.js" || inc == "atomicsHelper.js" {
+            return Some(format!("include {inc} requires $262"));
+        }
     }
 
     None

@@ -41,6 +41,12 @@ pub enum RegExpOp {
     SaveEnd = 14,
     /// Back-reference: `[op] [u16 group]`.
     BackRef = 15,
+    /// Positive lookahead: `[op] [i32 body_len]` followed by body bytecode.
+    /// Matches if body succeeds at current position without consuming input.
+    Lookahead = 16,
+    /// Negative lookahead: `[op] [i32 body_len]` followed by body bytecode.
+    /// Matches if body fails at current position without consuming input.
+    NegLookahead = 17,
 }
 
 /// Errors that can occur during regex compilation.
@@ -389,11 +395,110 @@ impl<'a> Compiler<'a> {
             b't' => self.emit_char_match('\t'),
             b'f' => self.emit_char_match('\u{000C}'),
             b'v' => self.emit_char_match('\u{000B}'),
-            b'0' => self.emit_char_match('\0'),
+            b'0' => {
+                // \0 followed by octal digits is octal escape, otherwise NUL
+                if let Some(d @ b'0'..=b'7') = self.peek() {
+                    let mut val = u32::from(d - b'0');
+                    self.advance();
+                    if let Some(d2 @ b'0'..=b'7') = self.peek() {
+                        val = val * 8 + u32::from(d2 - b'0');
+                        self.advance();
+                    }
+                    if let Some(ch) = char::from_u32(val) {
+                        self.emit_char_match(ch);
+                    } else {
+                        self.emit_char_match('\0');
+                    }
+                } else {
+                    self.emit_char_match('\0');
+                }
+            }
+            b'x' => {
+                // Hex escape \xHH
+                let h1 = self.advance().ok_or(RegExpError::UnterminatedPattern)?;
+                let h2 = self.advance().ok_or(RegExpError::UnterminatedPattern)?;
+                let val = hex_val(h1) * 16 + hex_val(h2);
+                if let Some(ch) = char::from_u32(val) {
+                    self.emit_char_match(ch);
+                } else {
+                    return Err(RegExpError::InvalidEscape('x'));
+                }
+            }
+            b'u' => {
+                // Unicode escape \uHHHH or \u{HHHH}
+                if self.peek() == Some(b'{') {
+                    self.advance();
+                    let mut val = 0u32;
+                    while let Some(h) = self.peek() {
+                        if h == b'}' {
+                            self.advance();
+                            break;
+                        }
+                        val = val * 16 + hex_val(h);
+                        self.advance();
+                    }
+                    if let Some(ch) = char::from_u32(val) {
+                        self.emit_char_match(ch);
+                    } else {
+                        return Err(RegExpError::InvalidEscape('u'));
+                    }
+                } else {
+                    let h1 = self.advance().ok_or(RegExpError::UnterminatedPattern)?;
+                    let h2 = self.advance().ok_or(RegExpError::UnterminatedPattern)?;
+                    let h3 = self.advance().ok_or(RegExpError::UnterminatedPattern)?;
+                    let h4 = self.advance().ok_or(RegExpError::UnterminatedPattern)?;
+                    let val =
+                        hex_val(h1) * 4096 + hex_val(h2) * 256 + hex_val(h3) * 16 + hex_val(h4);
+                    if let Some(ch) = char::from_u32(val) {
+                        self.emit_char_match(ch);
+                    } else {
+                        return Err(RegExpError::InvalidEscape('u'));
+                    }
+                }
+            }
             b'1'..=b'9' => {
-                let group = u16::from(c - b'0');
+                // Multi-digit backreference: \12 means group 12 (not \1 followed by '2')
+                let mut group_num = u32::from(c - b'0');
+                while let Some(d @ b'0'..=b'9') = self.peek() {
+                    group_num = group_num * 10 + u32::from(d - b'0');
+                    self.advance();
+                }
+                let group = u16::try_from(group_num).map_err(|_| RegExpError::PatternTooLarge)?;
                 self.emit_op(RegExpOp::BackRef);
                 self.emit_u16(group);
+            }
+            b'k' => {
+                // Named backreference \k<name>
+                if self.peek() == Some(b'<') {
+                    self.advance(); // consume '<'
+                    let name_start = self.pos;
+                    while self.peek() != Some(b'>') {
+                        if self.peek().is_none() {
+                            return Err(RegExpError::UnterminatedPattern);
+                        }
+                        self.advance();
+                    }
+                    let name_end = self.pos;
+                    self.advance(); // consume '>'
+                    let name =
+                        String::from_utf8_lossy(&self.pattern[name_start..name_end]).to_string();
+                    // Find the group index for this name
+                    let group_idx = self
+                        .named_groups
+                        .iter()
+                        .find(|(n, _)| n == &name)
+                        .map(|(_, idx)| *idx);
+                    if let Some(idx) = group_idx {
+                        self.emit_op(RegExpOp::BackRef);
+                        self.emit_u16(idx);
+                    } else {
+                        // Forward reference to named group - emit as backref 0 (empty match)
+                        self.emit_op(RegExpOp::BackRef);
+                        self.emit_u16(0);
+                    }
+                } else {
+                    self.emit_char_match('k');
+                }
             }
             b'\\' | b'/' | b'.' | b'*' | b'+' | b'?' | b'^' | b'$' | b'{' | b'}' | b'(' | b')'
             | b'[' | b']' | b'|' => {
@@ -477,6 +582,35 @@ impl<'a> Compiler<'a> {
                     b'f' => Ok(0x0C),
                     b'v' => Ok(0x0B),
                     b'0' => Ok(0),
+                    b'x' => {
+                        let h1 = self.advance().ok_or(RegExpError::UnterminatedPattern)?;
+                        let h2 = self.advance().ok_or(RegExpError::UnterminatedPattern)?;
+                        Ok(hex_val(h1) * 16 + hex_val(h2))
+                    }
+                    b'u' => {
+                        if self.peek() == Some(b'{') {
+                            self.advance();
+                            let mut val = 0u32;
+                            while let Some(h) = self.peek() {
+                                if h == b'}' {
+                                    self.advance();
+                                    break;
+                                }
+                                val = val * 16 + hex_val(h);
+                                self.advance();
+                            }
+                            Ok(val)
+                        } else {
+                            let h1 = self.advance().ok_or(RegExpError::UnterminatedPattern)?;
+                            let h2 = self.advance().ok_or(RegExpError::UnterminatedPattern)?;
+                            let h3 = self.advance().ok_or(RegExpError::UnterminatedPattern)?;
+                            let h4 = self.advance().ok_or(RegExpError::UnterminatedPattern)?;
+                            Ok(hex_val(h1) * 4096
+                                + hex_val(h2) * 256
+                                + hex_val(h3) * 16
+                                + hex_val(h4))
+                        }
+                    }
                     b'\\' | b'/' | b']' | b'[' | b'^' | b'-' | b'.' | b'*' | b'+' | b'?' | b'{'
                     | b'}' | b'(' | b')' | b'|' => Ok(u32::from(c)),
                     _ => {
@@ -532,13 +666,60 @@ impl<'a> Compiler<'a> {
 
         let is_capturing;
         let group_index;
+        let mut is_lookahead = false;
+        let mut is_neg_lookahead = false;
 
         if self.peek() == Some(b'?') {
             self.advance();
-            match self.advance() {
+            match self.peek() {
                 Some(b':') => {
+                    self.advance();
                     is_capturing = false;
                     group_index = 0;
+                }
+                Some(b'=') => {
+                    self.advance();
+                    is_capturing = false;
+                    group_index = 0;
+                    is_lookahead = true;
+                }
+                Some(b'!') => {
+                    self.advance();
+                    is_capturing = false;
+                    group_index = 0;
+                    is_neg_lookahead = true;
+                }
+                Some(b'<') => {
+                    // Named group (?<name>...) or lookbehind (?<=...) / (?<!...)
+                    self.advance();
+                    match self.peek() {
+                        Some(b'=') | Some(b'!') => {
+                            // Lookbehind - not yet supported
+                            return Err(RegExpError::UnterminatedPattern);
+                        }
+                        _ => {
+                            // Named capturing group (?<name>...)
+                            // Skip the name until '>'
+                            let name_start = self.pos;
+                            while self.peek() != Some(b'>') {
+                                if self.peek().is_none() {
+                                    return Err(RegExpError::UnterminatedPattern);
+                                }
+                                self.advance();
+                            }
+                            let name_end = self.pos;
+                            self.advance(); // consume '>'
+                            let name = String::from_utf8_lossy(&self.pattern[name_start..name_end])
+                                .to_string();
+                            is_capturing = true;
+                            group_index = self.capture_count;
+                            self.capture_count = self
+                                .capture_count
+                                .checked_add(1)
+                                .ok_or(RegExpError::PatternTooLarge)?;
+                            self.named_groups.push((name, group_index));
+                        }
+                    }
                 }
                 _ => return Err(RegExpError::UnterminatedPattern),
             }
@@ -549,6 +730,32 @@ impl<'a> Compiler<'a> {
                 .capture_count
                 .checked_add(1)
                 .ok_or(RegExpError::PatternTooLarge)?;
+        }
+
+        if is_lookahead || is_neg_lookahead {
+            let op = if is_lookahead {
+                RegExpOp::Lookahead
+            } else {
+                RegExpOp::NegLookahead
+            };
+            self.emit_op(op);
+            let len_offset = self.current_offset();
+            self.emit_i32(0); // placeholder for body length
+
+            let body_start = self.current_offset();
+            self.compile_disjunction()?;
+            self.emit_op(RegExpOp::Match); // end marker for lookahead body
+            let body_len = self.current_offset() - body_start;
+
+            // Patch body length
+            let bytes = (body_len as i32).to_le_bytes();
+            self.bytecode[len_offset] = bytes[0];
+            self.bytecode[len_offset + 1] = bytes[1];
+            self.bytecode[len_offset + 2] = bytes[2];
+            self.bytecode[len_offset + 3] = bytes[3];
+
+            self.expect(b')').map_err(|_| RegExpError::UnmatchedParen)?;
+            return Ok(());
         }
 
         if is_capturing {
@@ -787,6 +994,16 @@ enum BuiltinClass {
     Digit,
     Word,
     Space,
+}
+
+/// Convert a hex digit byte to its numeric value.
+fn hex_val(b: u8) -> u32 {
+    match b {
+        b'0'..=b'9' => u32::from(b - b'0'),
+        b'a'..=b'f' => u32::from(b - b'a') + 10,
+        b'A'..=b'F' => u32::from(b - b'A') + 10,
+        _ => 0,
+    }
 }
 
 /// Get ranges for a built-in character class.

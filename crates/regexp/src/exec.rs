@@ -282,6 +282,31 @@ impl<'a> Vm<'a> {
                     }
                     // If group not yet captured, backreference matches empty string (per spec)
                 }
+                x if x == RegExpOp::Lookahead as u8 || x == RegExpOp::NegLookahead as u8 => {
+                    let negated = x == RegExpOp::NegLookahead as u8;
+                    let body_len = self.read_i32(pc + 1) as usize;
+                    let body_start = pc + 5;
+                    let after_lookahead = body_start + body_len;
+
+                    // Run the lookahead body in a sub-VM to avoid disturbing
+                    // the current backtracking stack and captures.
+                    let body_bytecode = &self.bytecode[body_start..body_start + body_len];
+                    let mut sub_vm = Vm::new(body_bytecode, self.input, self.captures.len());
+                    sub_vm.captures = self.captures.clone();
+                    sub_vm.steps = self.steps;
+                    let matched = sub_vm.run(pos);
+                    self.steps = sub_vm.steps;
+
+                    if matched != negated {
+                        // For positive lookahead, preserve any captures set inside
+                        if !negated {
+                            self.captures = sub_vm.captures;
+                        }
+                        pc = after_lookahead;
+                    } else if !self.backtrack(&mut stack, &mut pc, &mut pos) {
+                        return false;
+                    }
+                }
                 _ => return false, // Unknown opcode
             }
         }
