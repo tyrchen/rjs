@@ -2376,6 +2376,33 @@ fn collect_array_elements_with_accessors(
     Ok(elements)
 }
 
+/// Sparse version of element collection: returns `None` for indices where
+/// the object does not have the property (`HasProperty` returns false).
+/// This is needed for array methods like `filter`, `map`, `forEach`, etc.
+/// that must skip holes per the ES spec.
+fn collect_sparse_array_elements(
+    obj: &JsObject,
+    obj_val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(usize, Vec<Option<JsValue>>), JsError> {
+    let raw_len = get_array_length_with_accessors(obj, obj_val, state, ctx, runtime)?;
+    let len = raw_len.clamp(0, 0x7FFF_FFFF) as usize;
+    let mut elements = Vec::with_capacity(len);
+    for i in 0..len {
+        let name = i.to_string();
+        if obj.has_property_by_name(&name) {
+            let val =
+                get_object_property_with_accessors(obj, obj_val, &name, state, ctx, runtime)?;
+            elements.push(Some(val));
+        } else {
+            elements.push(None);
+        }
+    }
+    Ok((len, elements))
+}
+
 /// Build an object that acts as the `prototype` of a builtin constructor
 /// (`Array.prototype`, `Object.prototype`, etc.).
 ///
@@ -8685,7 +8712,8 @@ fn dispatch_array_index_of(
 ) -> Result<JsValue, JsError> {
     let search = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let (_total_len, elements) =
+        collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let len = elements.len() as i32;
     let from_index = if args.len() >= 2 {
@@ -8702,9 +8730,11 @@ fn dispatch_array_index_of(
     };
     #[allow(clippy::cast_sign_loss)]
     for (i, elem) in elements.iter().enumerate().skip(from_index as usize) {
-        if strict_equal(*elem, search) {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            return Ok(JsValue::new_int(i as i32));
+        if let Some(val) = elem {
+            if strict_equal(*val, search) {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                return Ok(JsValue::new_int(i as i32));
+            }
         }
     }
     Ok(JsValue::new_int(-1))
@@ -8780,21 +8810,26 @@ fn dispatch_array_map(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let (len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
 
-    let mut results = Vec::with_capacity(elements.len());
+    // map creates a result array of the same length; holes stay as holes
+    let mut results = Vec::with_capacity(len);
     for (i, elem) in elements.iter().enumerate() {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let idx_val = JsValue::new_int(i as i32);
-        let result = call_js_function_with_this(
-            callback,
-            this_arg,
-            &[*elem, idx_val, receiver],
-            state,
-            ctx,
-            runtime,
-        )?;
-        results.push(result);
+        if let Some(val) = elem {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let idx_val = JsValue::new_int(i as i32);
+            let result = call_js_function_with_this(
+                callback,
+                this_arg,
+                &[*val, idx_val, receiver],
+                state,
+                ctx,
+                runtime,
+            )?;
+            results.push(result);
+        } else {
+            results.push(JsValue::UNDEFINED);
+        }
     }
     Ok(build_array_from_vec(runtime, &results))
 }
@@ -8809,22 +8844,24 @@ fn dispatch_array_filter(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let (_len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
 
     let mut results = Vec::new();
     for (i, elem) in elements.iter().enumerate() {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let idx_val = JsValue::new_int(i as i32);
-        let result = call_js_function_with_this(
-            callback,
-            this_arg,
-            &[*elem, idx_val, receiver],
-            state,
-            ctx,
-            runtime,
-        )?;
-        if is_truthy(result) {
-            results.push(*elem);
+        if let Some(val) = elem {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let idx_val = JsValue::new_int(i as i32);
+            let result = call_js_function_with_this(
+                callback,
+                this_arg,
+                &[*val, idx_val, receiver],
+                state,
+                ctx,
+                runtime,
+            )?;
+            if is_truthy(result) {
+                results.push(*val);
+            }
         }
     }
     Ok(build_array_from_vec(runtime, &results))
@@ -8840,19 +8877,21 @@ fn dispatch_array_foreach(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let (_len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
 
     for (i, elem) in elements.iter().enumerate() {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let idx_val = JsValue::new_int(i as i32);
-        call_js_function_with_this(
-            callback,
-            this_arg,
-            &[*elem, idx_val, receiver],
-            state,
-            ctx,
-            runtime,
-        )?;
+        if let Some(val) = elem {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let idx_val = JsValue::new_int(i as i32);
+            call_js_function_with_this(
+                callback,
+                this_arg,
+                &[*val, idx_val, receiver],
+                state,
+                ctx,
+                runtime,
+            )?;
+        }
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -9090,21 +9129,23 @@ fn dispatch_array_every(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let (_len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
 
     for (i, elem) in elements.iter().enumerate() {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let idx_val = JsValue::new_int(i as i32);
-        let result = call_js_function_with_this(
-            callback,
-            this_arg,
-            &[*elem, idx_val, receiver],
-            state,
-            ctx,
-            runtime,
-        )?;
-        if !is_truthy(result) {
-            return Ok(JsValue::FALSE);
+        if let Some(val) = elem {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let idx_val = JsValue::new_int(i as i32);
+            let result = call_js_function_with_this(
+                callback,
+                this_arg,
+                &[*val, idx_val, receiver],
+                state,
+                ctx,
+                runtime,
+            )?;
+            if !is_truthy(result) {
+                return Ok(JsValue::FALSE);
+            }
         }
     }
     Ok(JsValue::TRUE)
@@ -9120,21 +9161,23 @@ fn dispatch_array_some(
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let (_len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
 
     for (i, elem) in elements.iter().enumerate() {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let idx_val = JsValue::new_int(i as i32);
-        let result = call_js_function_with_this(
-            callback,
-            this_arg,
-            &[*elem, idx_val, receiver],
-            state,
-            ctx,
-            runtime,
-        )?;
-        if is_truthy(result) {
-            return Ok(JsValue::TRUE);
+        if let Some(val) = elem {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let idx_val = JsValue::new_int(i as i32);
+            let result = call_js_function_with_this(
+                callback,
+                this_arg,
+                &[*val, idx_val, receiver],
+                state,
+                ctx,
+                runtime,
+            )?;
+            if is_truthy(result) {
+                return Ok(JsValue::TRUE);
+            }
         }
     }
     Ok(JsValue::FALSE)
@@ -9149,30 +9192,39 @@ fn dispatch_array_reduce(
 ) -> Result<JsValue, JsError> {
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let (_len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
 
-    if elements.is_empty() && args.len() < 2 {
+    let has_initial = args.len() >= 2;
+    let mut accumulator = if has_initial {
+        args[1]
+    } else {
+        JsValue::UNDEFINED
+    };
+    let mut found_initial = has_initial;
+
+    for (i, elem) in elements.iter().enumerate() {
+        if let Some(val) = elem {
+            if !found_initial {
+                accumulator = *val;
+                found_initial = true;
+                continue;
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let idx_val = JsValue::new_int(i as i32);
+            accumulator = call_js_function(
+                callback,
+                &[accumulator, *val, idx_val, receiver],
+                state,
+                ctx,
+                runtime,
+            )?;
+        }
+    }
+
+    if !found_initial {
         return Err(JsError::Type(
             "Reduce of empty array with no initial value".into(),
         ));
-    }
-
-    let (mut accumulator, start_idx) = if args.len() >= 2 {
-        (args[1], 0)
-    } else {
-        (elements[0], 1)
-    };
-
-    for (i, elem) in elements.iter().enumerate().skip(start_idx) {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let idx_val = JsValue::new_int(i as i32);
-        accumulator = call_js_function(
-            callback,
-            &[accumulator, *elem, idx_val, receiver],
-            state,
-            ctx,
-            runtime,
-        )?;
     }
     Ok(accumulator)
 }
@@ -9186,30 +9238,39 @@ fn dispatch_array_reduce_right(
 ) -> Result<JsValue, JsError> {
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let (_len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
 
-    if elements.is_empty() && args.len() < 2 {
+    let has_initial = args.len() >= 2;
+    let mut accumulator = if has_initial {
+        args[1]
+    } else {
+        JsValue::UNDEFINED
+    };
+    let mut found_initial = has_initial;
+
+    for i in (0..elements.len()).rev() {
+        if let Some(val) = elements[i] {
+            if !found_initial {
+                accumulator = val;
+                found_initial = true;
+                continue;
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let idx_val = JsValue::new_int(i as i32);
+            accumulator = call_js_function(
+                callback,
+                &[accumulator, val, idx_val, receiver],
+                state,
+                ctx,
+                runtime,
+            )?;
+        }
+    }
+
+    if !found_initial {
         return Err(JsError::Type(
             "Reduce of empty array with no initial value".into(),
         ));
-    }
-
-    let (mut accumulator, start_idx) = if args.len() >= 2 {
-        (args[1], elements.len())
-    } else {
-        (elements[elements.len() - 1], elements.len() - 1)
-    };
-
-    for i in (0..start_idx).rev() {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let idx_val = JsValue::new_int(i as i32);
-        accumulator = call_js_function(
-            callback,
-            &[accumulator, elements[i], idx_val, receiver],
-            state,
-            ctx,
-            runtime,
-        )?;
     }
     Ok(accumulator)
 }
@@ -9270,7 +9331,8 @@ fn dispatch_array_last_index_of(
 ) -> Result<JsValue, JsError> {
     let search = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let (_total_len, elements) =
+        collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let from = if args.len() >= 2 {
         let raw = value_to_number(args[1]);
@@ -9286,8 +9348,10 @@ fn dispatch_array_last_index_of(
     };
 
     for i in (0..=from).rev() {
-        if strict_equal(elements[i as usize], search) {
-            return Ok(JsValue::new_int(i));
+        if let Some(val) = elements[i as usize] {
+            if strict_equal(val, search) {
+                return Ok(JsValue::new_int(i));
+            }
         }
     }
     Ok(JsValue::new_int(-1))
