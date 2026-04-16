@@ -5734,7 +5734,7 @@ fn dispatch_method(
         MethodId::StringNormalize => dispatch_string_normalize(receiver),
         MethodId::StringCodePointAt => dispatch_string_code_point_at(receiver, args),
         MethodId::StringLocaleCompare => dispatch_string_locale_compare(receiver, args),
-        MethodId::ObjectKeys => dispatch_object_keys(runtime, args),
+        MethodId::ObjectKeys => dispatch_object_keys(runtime, args, state),
         MethodId::ObjectValues => dispatch_object_values(runtime, args, state, ctx),
         MethodId::ObjectEntries => dispatch_object_entries(runtime, args, state, ctx),
         MethodId::ObjectCreate => dispatch_object_create(runtime, args, state, ctx),
@@ -9761,7 +9761,11 @@ fn dispatch_string_raw(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsVa
 
 // -- Object static methods --
 
-fn dispatch_object_keys(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_object_keys(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+    state: &VmState<'_>,
+) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     // ES2015+: Object.keys auto-wraps primitives. Strings produce index keys.
     if obj_val.is_string() {
@@ -9776,6 +9780,22 @@ fn dispatch_object_keys(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsV
         return Err(JsError::Type(
             "Cannot convert undefined or null to object".into(),
         ));
+    }
+    // FunctionBytecode: collect user-set properties from the $$func_prop: side channel
+    if obj_val.tag() == JsTag::FunctionBytecode as i32 {
+        let func_idx = obj_val.as_ptr().map_or(0, |p| p as usize);
+        let prefix = format!("$$func_prop:{func_idx}:");
+        let globals = unsafe { &*state.globals };
+        let key_vals: Vec<JsValue> = globals
+            .keys()
+            .filter(|k| k.starts_with(&prefix))
+            .map(|k| methods::make_string_value(&k[prefix.len()..]))
+            .filter(|v| {
+                let s = methods::js_value_to_rust_string(*v);
+                s != "prototype" && s != "length" && s != "name" && !s.starts_with("$$")
+            })
+            .collect();
+        return Ok(build_array_from_vec(runtime, &key_vals));
     }
     if !obj_val.is_object() {
         // Numbers, booleans — no enumerable own properties
