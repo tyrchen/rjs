@@ -11393,7 +11393,10 @@ fn dispatch_array_is_array(args: &[JsValue]) -> Result<JsValue, JsError> {
         None => return Ok(JsValue::FALSE),
     };
     let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-    Ok(JsValue::new_bool(obj.class_id() == rjs_core::CLASS_ARRAY))
+    Ok(JsValue::new_bool(
+        obj.class_id() == rjs_core::CLASS_ARRAY
+            || obj.has_own_property_by_name("$$array_proto_proxy"),
+    ))
 }
 
 // -- Math methods --
