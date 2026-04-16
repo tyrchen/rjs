@@ -16067,7 +16067,37 @@ fn exec_call_new(
     args.reverse();
 
     // Pop the constructor function.
-    let constructor = stack_pop(&mut state.stack)?;
+    let mut constructor = stack_pop(&mut state.stack)?;
+
+    // Unwrap bound functions: prepend bound args but ignore bound this for `new`
+    if constructor.is_object()
+        && let Some(ptr) = constructor.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if obj.has_own_property_by_name("$$bound_target") {
+            let (_target, _bound_this, full_args) =
+                resolve_bound_callable(constructor, JsValue::UNDEFINED, &args, runtime)?;
+            args = full_args;
+            // Unwrap to the ultimate target constructor
+            let mut cur = constructor;
+            loop {
+                if !cur.is_object() {
+                    break;
+                }
+                if let Some(p) = cur.as_ptr() {
+                    let o: &JsObject = unsafe { &*p.cast::<JsObject>() };
+                    if let Some(t) = o.get_own_property_by_name("$$bound_target") {
+                        cur = t;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            constructor = cur;
+        }
+    }
 
     // Check for class constructor object
     if constructor.is_object()
@@ -19720,9 +19750,16 @@ fn is_constructor_value(val: JsValue) -> bool {
     {
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
         // Class constructors and closure functions are constructors
-        return obj.has_own_property_by_name("$$class_func_ptr")
+        if obj.has_own_property_by_name("$$class_func_ptr")
             || obj.has_own_property_by_name("$$class_ctor")
-            || obj.has_own_property_by_name("$$closure_func_ptr");
+            || obj.has_own_property_by_name("$$closure_func_ptr")
+        {
+            return true;
+        }
+        // Bound functions are constructable if the underlying target is constructable
+        if let Some(target) = obj.get_own_property_by_name("$$bound_target") {
+            return is_constructor_value(target);
+        }
     }
     false
 }
