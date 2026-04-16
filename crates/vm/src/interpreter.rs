@@ -9390,7 +9390,10 @@ fn dispatch_string_replace(
         }
     }
 
-    let search = value_to_string(arg0);
+    // Per spec, step 6: ToString(searchValue) — must call user-defined
+    // toString() / valueOf() via ToPrimitive.
+    let search_prim = to_primitive_hint(arg0, "string", state, ctx, runtime)?;
+    let search = to_string(search_prim);
     // JS replace() only replaces the first occurrence (without /g flag)
     let result = match s.find(&search) {
         Some(pos) => {
