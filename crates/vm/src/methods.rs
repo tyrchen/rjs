@@ -2322,6 +2322,37 @@ pub fn value_to_number(val: JsValue) -> f64 {
         }
         t if t == JsTag::Null as i32 => 0.0,
         t if t == JsTag::Undefined as i32 => f64::NAN,
+        t if t == JsTag::String as i32 || t == JsTag::StringRope as i32 => {
+            let s = val
+                .as_ptr()
+                .map(|p| unsafe { &*p.cast::<JsString>() }.to_rust_string())
+                .unwrap_or_default();
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                0.0
+            } else if trimmed == "Infinity" || trimmed == "+Infinity" {
+                f64::INFINITY
+            } else if trimmed == "-Infinity" {
+                f64::NEG_INFINITY
+            } else if let Some(rest) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
+                u64::from_str_radix(rest, 16).map_or(f64::NAN, |n| n as f64)
+            } else if let Some(rest) = trimmed
+                .strip_prefix("0o")
+                .or_else(|| trimmed.strip_prefix("0O"))
+            {
+                u64::from_str_radix(rest, 8).map_or(f64::NAN, |n| n as f64)
+            } else if let Some(rest) = trimmed
+                .strip_prefix("0b")
+                .or_else(|| trimmed.strip_prefix("0B"))
+            {
+                u64::from_str_radix(rest, 2).map_or(f64::NAN, |n| n as f64)
+            } else {
+                trimmed.parse::<f64>().unwrap_or(f64::NAN)
+            }
+        }
         _ => f64::NAN,
     }
 }
