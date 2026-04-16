@@ -10664,9 +10664,43 @@ fn dispatch_object_get_own_property_descriptor(
         ));
     }
 
+    // Per spec: "Let obj be ? ToObject(O)." — null/undefined throw TypeError
+    if obj_val.is_null_or_undefined() {
+        return Err(JsError::Type(format!(
+            "Cannot convert {} to object",
+            if obj_val.is_null() {
+                "null"
+            } else {
+                "undefined"
+            }
+        )));
+    }
     if !obj_val.is_object() {
-        // Per spec, should call ToObject first — for non-object primitives
-        // and function references that aren't real JsObjects, return undefined.
+        // Primitive (number, string, bool, symbol): ToObject wraps; then we
+        // check own properties on the wrapper. For simplicity, return undefined
+        // for non-matching properties on primitives.
+        if obj_val.is_string() && prop_name == "length" {
+            let s = to_string(obj_val);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let len = s.chars().count() as i32;
+            let desc = build_data_descriptor(runtime, JsValue::new_int(len), false, false, false);
+            return Ok(desc);
+        }
+        if obj_val.is_string()
+            && let Ok(idx) = prop_name.parse::<usize>()
+        {
+            let s = to_string(obj_val);
+            if let Some(ch) = s.chars().nth(idx) {
+                let desc = build_data_descriptor(
+                    runtime,
+                    make_string_value(&ch.to_string()),
+                    false,
+                    true,
+                    false,
+                );
+                return Ok(desc);
+            }
+        }
         return Ok(JsValue::UNDEFINED);
     }
     let ptr = match obj_val.as_ptr() {
@@ -11020,6 +11054,23 @@ fn build_property_descriptor(runtime: &mut JsRuntime, obj: &JsObject, prop_name:
         JsValue::new_bool(flags.contains(PropertyFlags::CONFIGURABLE)),
     );
 
+    leak_object(runtime, desc)
+}
+
+/// Build a data property descriptor object with explicit flags.
+fn build_data_descriptor(
+    runtime: &mut JsRuntime,
+    value: JsValue,
+    writable: bool,
+    enumerable: bool,
+    configurable: bool,
+) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut desc = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    desc.set_property_by_name("value".to_owned(), value);
+    desc.set_property_by_name("writable".to_owned(), JsValue::new_bool(writable));
+    desc.set_property_by_name("enumerable".to_owned(), JsValue::new_bool(enumerable));
+    desc.set_property_by_name("configurable".to_owned(), JsValue::new_bool(configurable));
     leak_object(runtime, desc)
 }
 
