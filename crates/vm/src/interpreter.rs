@@ -2191,6 +2191,45 @@ fn get_object_property_with_accessors(
 
 /// Collect array elements from a JsObject, invoking accessor getters.
 ///
+/// Coerce an object to a string by calling its `toString()` or `valueOf()`
+/// methods (ToPrimitive with hint "string").  Falls back to the engine-level
+/// `value_to_string` when no user-defined method is found.
+fn coerce_object_to_string(
+    obj_val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<String, JsError> {
+    if let Some(ptr) = obj_val.as_ptr() {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        // Check for $$primitive_value first (String wrapper objects)
+        if let Some(prim) = obj.get_own_property_by_name("$$primitive_value")
+            && prim.is_string()
+        {
+            return Ok(methods::js_value_to_rust_string(prim));
+        }
+        // Try user-defined toString()
+        if let Some(to_str) = obj.get_property_by_name("toString")
+            && is_callable(to_str)
+        {
+            let result = invoke_callable(to_str, obj_val, &[], state, ctx, runtime)?;
+            if !result.is_object() {
+                return Ok(value_to_string(result));
+            }
+        }
+        // Try valueOf()
+        if let Some(val_of) = obj.get_property_by_name("valueOf")
+            && is_callable(val_of)
+        {
+            let result = invoke_callable(val_of, obj_val, &[], state, ctx, runtime)?;
+            if !result.is_object() {
+                return Ok(value_to_string(result));
+            }
+        }
+    }
+    Ok(value_to_string(obj_val))
+}
+
 /// This is the accessor-aware version of [`collect_array_elements`] that
 /// properly handles `Object.defineProperty` getters on array indices.
 fn collect_array_elements_with_accessors(
@@ -5543,6 +5582,18 @@ fn dispatch_method(
     } else {
         receiver
     };
+
+    // For String.prototype methods, coerce `this` to a string value when the
+    // receiver is a non-string object.  Per spec, step 2 of most String
+    // prototype algorithms is `Let S = ? ToString(thisValue)`.  We call the
+    // JS `toString` / `valueOf` methods so user-defined coercions take effect.
+    let receiver = if is_string_method(method_id) && !receiver.is_string() && receiver.is_object() {
+        let s = coerce_object_to_string(receiver, state, ctx, runtime)?;
+        make_string_value(&s)
+    } else {
+        receiver
+    };
+
     match method_id {
         MethodId::ToString => dispatch_to_string(receiver),
         MethodId::BooleanToString => dispatch_boolean_to_string(receiver),
