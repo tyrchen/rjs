@@ -5865,12 +5865,8 @@ fn dispatch_method(
         MethodId::ArrayPush => dispatch_array_push(receiver, args),
         MethodId::ArrayPop => dispatch_array_pop(receiver),
         MethodId::ArrayJoin => dispatch_array_join(receiver, args, state, ctx, runtime),
-        MethodId::ArrayIndexOf => {
-            dispatch_array_index_of(receiver, args, state, ctx, runtime)
-        }
-        MethodId::ArrayIncludes => {
-            dispatch_array_includes(receiver, args, state, ctx, runtime)
-        }
+        MethodId::ArrayIndexOf => dispatch_array_index_of(receiver, args, state, ctx, runtime),
+        MethodId::ArrayIncludes => dispatch_array_includes(receiver, args, state, ctx, runtime),
         MethodId::ArrayMap => dispatch_array_map(receiver, args, state, ctx, runtime),
         MethodId::ArrayFilter => dispatch_array_filter(receiver, args, state, ctx, runtime),
         MethodId::ArrayForEach => dispatch_array_foreach(receiver, args, state, ctx, runtime),
@@ -5925,23 +5921,17 @@ fn dispatch_method(
         }
         MethodId::StringIndexOf => dispatch_string_index_of(receiver, args, state, ctx, runtime),
         MethodId::StringSlice => dispatch_string_slice(receiver, args, state, ctx, runtime),
-        MethodId::StringSubstring => {
-            dispatch_string_substring(receiver, args, state, ctx, runtime)
-        }
+        MethodId::StringSubstring => dispatch_string_substring(receiver, args, state, ctx, runtime),
         MethodId::StringToUpperCase => dispatch_string_to_upper(receiver),
         MethodId::StringToLowerCase => dispatch_string_to_lower(receiver),
         MethodId::StringTrim => dispatch_string_trim(receiver),
         MethodId::StringSplit => dispatch_string_split(runtime, receiver, args, state, ctx),
         MethodId::StringReplace => dispatch_string_replace(receiver, args, state, ctx, runtime),
-        MethodId::StringIncludes => {
-            dispatch_string_includes(receiver, args, state, ctx, runtime)
-        }
+        MethodId::StringIncludes => dispatch_string_includes(receiver, args, state, ctx, runtime),
         MethodId::StringStartsWith => {
             dispatch_string_starts_with(receiver, args, state, ctx, runtime)
         }
-        MethodId::StringEndsWith => {
-            dispatch_string_ends_with(receiver, args, state, ctx, runtime)
-        }
+        MethodId::StringEndsWith => dispatch_string_ends_with(receiver, args, state, ctx, runtime),
         MethodId::StringLastIndexOf => {
             dispatch_string_last_index_of(receiver, args, state, ctx, runtime)
         }
