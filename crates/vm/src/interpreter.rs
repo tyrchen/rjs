@@ -10037,6 +10037,40 @@ fn dispatch_object_define_property(
     let prop_name = to_property_key(prop_key, state, ctx, runtime)?;
     let desc_val = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
 
+    // Handle Object.defineProperty on FunctionBytecode values by storing
+    // the property value in the globals side channel.
+    if obj_val.tag() == JsTag::FunctionBytecode as i32 {
+        let func_idx = obj_val.as_ptr().map_or(0, |p| p as usize);
+        // Resolve descriptor to get the value being defined
+        let desc_val = if desc_val.tag() == JsTag::FunctionBytecode as i32 {
+            materialize_func_as_object(desc_val, state.globals, runtime)
+        } else {
+            desc_val
+        };
+        let desc_val = resolve_descriptor_accessors(desc_val, state, ctx, runtime)?;
+        if desc_val.is_object()
+            && let Some(dptr) = desc_val.as_ptr()
+        {
+            let desc_obj: &JsObject = unsafe { &*dptr.cast::<JsObject>() };
+            if let Some(value) = desc_obj.get_property_by_name("value") {
+                let key = format!("$$func_prop:{func_idx}:{prop_name}");
+                let globals = unsafe { &mut *state.globals };
+                globals.insert(key, value);
+            }
+            if let Some(getter) = desc_obj.get_property_by_name("get") {
+                let key = format!("$$func_prop:{func_idx}:$$get_{prop_name}");
+                let globals = unsafe { &mut *state.globals };
+                globals.insert(key, getter);
+            }
+            if let Some(setter) = desc_obj.get_property_by_name("set") {
+                let key = format!("$$func_prop:{func_idx}:$$set_{prop_name}");
+                let globals = unsafe { &mut *state.globals };
+                globals.insert(key, setter);
+            }
+        }
+        return Ok(obj_val);
+    }
+
     if !obj_val.is_object() {
         return Err(JsError::Type(
             "Object.defineProperty called on non-object".into(),
