@@ -16692,13 +16692,11 @@ fn dispatch_map_foreach(
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let entries_val = obj_ref(receiver)
-        .and_then(|o| o.get_own_property_by_name("$$map_data"))
-        .unwrap_or(JsValue::UNDEFINED);
-    let entries = match obj_ref(entries_val) {
-        Some(e) => e,
-        None => return Ok(JsValue::UNDEFINED),
-    };
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let entries = require_map_entries(receiver)?;
+    if !is_callable(callback) {
+        return Err(JsError::Type("callback is not a function".to_owned()));
+    }
     let len = get_array_length(entries);
     let mut i = 0;
     while i < len {
@@ -16708,7 +16706,7 @@ fn dispatch_map_foreach(
         let v = entries
             .get_own_property_by_name(&(i + 1).to_string())
             .unwrap_or(JsValue::UNDEFINED);
-        call_js_function(callback, &[v, k, receiver], state, ctx, runtime)?;
+        call_js_function_with_this(callback, this_arg, &[v, k, receiver], state, ctx, runtime)?;
         i += 2;
     }
     Ok(JsValue::UNDEFINED)
@@ -16789,19 +16787,17 @@ fn dispatch_set_foreach(
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let entries_val = obj_ref(receiver)
-        .and_then(|o| o.get_own_property_by_name("$$set_data"))
-        .unwrap_or(JsValue::UNDEFINED);
-    let entries = match obj_ref(entries_val) {
-        Some(e) => e,
-        None => return Ok(JsValue::UNDEFINED),
-    };
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let entries = require_set_entries(receiver)?;
+    if !is_callable(callback) {
+        return Err(JsError::Type("callback is not a function".to_owned()));
+    }
     let len = get_array_length(entries);
     for i in 0..len {
         let v = entries
             .get_own_property_by_name(&i.to_string())
             .unwrap_or(JsValue::UNDEFINED);
-        call_js_function(callback, &[v, v, receiver], state, ctx, runtime)?;
+        call_js_function_with_this(callback, this_arg, &[v, v, receiver], state, ctx, runtime)?;
     }
     Ok(JsValue::UNDEFINED)
 }
