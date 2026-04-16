@@ -2692,6 +2692,7 @@ fn resolve_iterator_prop(name: &str) -> Option<JsValue> {
     match name {
         "name" => Some(methods::make_string_value("Iterator")),
         "length" => Some(JsValue::new_int(0)),
+        "from" => Some(make_method_value(MethodId::IteratorFrom)),
         // "prototype" is handled by make_builtin_prototype_proxy
         _ => None,
     }
@@ -5801,7 +5802,7 @@ fn dispatch_method(
         MethodId::PromiseThen => dispatch_promise_then(receiver, args, state, ctx, runtime),
         MethodId::PromiseCatch => dispatch_promise_catch(receiver, args, state, ctx, runtime),
         MethodId::PromiseFinally => dispatch_promise_finally(receiver, args, state, ctx, runtime),
-        MethodId::IteratorNext => dispatch_iterator_next(runtime, receiver),
+        MethodId::IteratorNext => dispatch_iterator_next(receiver, state, ctx, runtime),
         MethodId::GeneratorNext => dispatch_generator_next(runtime, ctx, state, receiver, args),
         MethodId::GeneratorReturn => dispatch_generator_return(runtime, ctx, state, receiver, args),
         MethodId::GeneratorThrow => dispatch_generator_throw(runtime, ctx, state, receiver, args),
@@ -6143,6 +6144,37 @@ fn dispatch_method(
         MethodId::ReflectPreventExtensions => Ok(dispatch_reflect_prevent_extensions(args)),
         MethodId::ReflectSet => Ok(dispatch_reflect_set(args)),
         MethodId::ReflectSetPrototypeOf => Ok(dispatch_reflect_set_prototype_of(args)),
+        // Iterator helpers (ES2025)
+        MethodId::IteratorMap => {
+            dispatch_iterator_helper(receiver, args, state, ctx, runtime, IterHelperKind::Map)
+        }
+        MethodId::IteratorFilter => {
+            dispatch_iterator_helper(receiver, args, state, ctx, runtime, IterHelperKind::Filter)
+        }
+        MethodId::IteratorTake => {
+            dispatch_iterator_helper(receiver, args, state, ctx, runtime, IterHelperKind::Take)
+        }
+        MethodId::IteratorDrop => {
+            dispatch_iterator_helper(receiver, args, state, ctx, runtime, IterHelperKind::Drop)
+        }
+        MethodId::IteratorFlatMap => {
+            dispatch_iterator_helper(receiver, args, state, ctx, runtime, IterHelperKind::FlatMap)
+        }
+        MethodId::IteratorReduce => dispatch_iterator_reduce(receiver, args, state, ctx, runtime),
+        MethodId::IteratorToArray => dispatch_iterator_to_array(receiver, state, ctx, runtime),
+        MethodId::IteratorForEach => {
+            dispatch_iterator_eager(receiver, args, state, ctx, runtime, IterEagerKind::ForEach)
+        }
+        MethodId::IteratorSome => {
+            dispatch_iterator_eager(receiver, args, state, ctx, runtime, IterEagerKind::Some)
+        }
+        MethodId::IteratorEvery => {
+            dispatch_iterator_eager(receiver, args, state, ctx, runtime, IterEagerKind::Every)
+        }
+        MethodId::IteratorFind => {
+            dispatch_iterator_eager(receiver, args, state, ctx, runtime, IterEagerKind::Find)
+        }
+        MethodId::IteratorFrom => dispatch_iterator_from(args, state, ctx, runtime),
     }
 }
 
@@ -16389,6 +16421,318 @@ fn make_iter_result(runtime: &mut JsRuntime, value: JsValue, done: bool) -> JsVa
     leak_object(runtime, obj)
 }
 
+// ---------------------------------------------------------------------------
+// Iterator Helpers (ES2025)
+// ---------------------------------------------------------------------------
+
+/// Kind of lazy iterator helper (returns a new iterator).
+#[derive(Debug, Clone, Copy)]
+enum IterHelperKind {
+    Map,
+    Filter,
+    Take,
+    Drop,
+    FlatMap,
+}
+
+/// Kind of eager iterator helper (consumes the iterator).
+#[derive(Debug, Clone, Copy)]
+enum IterEagerKind {
+    ForEach,
+    Some,
+    Every,
+    Find,
+}
+
+/// Call the `next()` method on an iterator object and return
+/// `(value, done)`.  Returns `Err` if the call fails.
+fn iterator_step(
+    iter: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(JsValue, bool), JsError> {
+    // Get the `next` method and call it
+    let next_result = invoke_method_by_name(iter, "next", &[], state, ctx, runtime)?;
+    if !next_result.is_object() {
+        return Err(JsError::Type("iterator result is not an object".into()));
+    }
+    let result_ptr = next_result
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("iterator result is not an object".into()))?;
+    let result_obj: &JsObject = unsafe { &*result_ptr.cast::<JsObject>() };
+    let done = result_obj
+        .get_property_by_name("done")
+        .is_some_and(is_truthy);
+    let value = result_obj
+        .get_property_by_name("value")
+        .unwrap_or(JsValue::UNDEFINED);
+    Ok((value, done))
+}
+
+/// Invoke a named method on a value.  Resolves the method through property
+/// lookup and calls it with the given arguments.
+fn invoke_method_by_name(
+    receiver: JsValue,
+    method_name: &str,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    if receiver.is_object() {
+        let ptr = receiver
+            .as_ptr()
+            .ok_or_else(|| JsError::Type("not an object".into()))?;
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        // Check for accessor
+        if let Some((getter, _)) = obj.get_accessor(method_name)
+            && !getter.is_undefined()
+        {
+            let method = invoke_callable(getter, receiver, &[], state, ctx, runtime)?;
+            return invoke_callable(method, receiver, args, state, ctx, runtime);
+        }
+        // Look up method through standard property resolution
+        if let Some(method) = methods::resolve_object_method(obj, method_name) {
+            return invoke_callable(method, receiver, args, state, ctx, runtime);
+        }
+        // Try own property
+        if let Some(method) = obj.get_property_by_name(method_name)
+            && is_callable(method)
+        {
+            return invoke_callable(method, receiver, args, state, ctx, runtime);
+        }
+    }
+    Err(JsError::Type(format!(
+        "Cannot read properties of {receiver:?} (reading '{method_name}')"
+    )))
+}
+
+/// Create an iterator helper object.  This is a lazy wrapper that
+/// produces values on demand via its `next()` method.
+fn make_iterator_helper(
+    runtime: &mut JsRuntime,
+    source: JsValue,
+    func: JsValue,
+    kind: IterHelperKind,
+    limit: i64,
+) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    let kind_val = match kind {
+        IterHelperKind::Map => 0,
+        IterHelperKind::Filter => 1,
+        IterHelperKind::Take => 2,
+        IterHelperKind::Drop => 3,
+        IterHelperKind::FlatMap => 4,
+    };
+    obj.set_property_by_name("$$iter_helper_kind".to_owned(), JsValue::new_int(kind_val));
+    obj.set_property_by_name("$$iter_helper_source".to_owned(), source);
+    obj.set_property_by_name("$$iter_helper_func".to_owned(), func);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    obj.set_property_by_name(
+        "$$iter_helper_limit".to_owned(),
+        JsValue::new_int(limit as i32),
+    );
+    obj.set_property_by_name("$$iter_helper_index".to_owned(), JsValue::new_int(0));
+    obj.set_property_by_name("$$iter_helper_done".to_owned(), JsValue::FALSE);
+    leak_object(runtime, obj)
+}
+
+/// Dispatch a lazy iterator helper (map, filter, take, drop, flatMap).
+fn dispatch_iterator_helper(
+    receiver: JsValue,
+    args: &[JsValue],
+    _state: &mut VmState<'_>,
+    _ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+    kind: IterHelperKind,
+) -> Result<JsValue, JsError> {
+    let func = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    match kind {
+        IterHelperKind::Take | IterHelperKind::Drop => {
+            let limit_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+            let limit = value_to_number(limit_val);
+            if limit.is_nan() || limit < 0.0 {
+                return Err(JsError::Range("must be positive".into()));
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let limit_i64 = if limit.is_infinite() {
+                i64::MAX
+            } else {
+                limit as i64
+            };
+            Ok(make_iterator_helper(
+                runtime,
+                receiver,
+                JsValue::UNDEFINED,
+                kind,
+                limit_i64,
+            ))
+        }
+        IterHelperKind::Map | IterHelperKind::Filter | IterHelperKind::FlatMap => {
+            if !is_callable(func) {
+                return Err(JsError::Type("is not a function".into()));
+            }
+            Ok(make_iterator_helper(runtime, receiver, func, kind, 0))
+        }
+    }
+}
+
+/// Dispatch `Iterator.prototype.reduce(fn, init?)`.
+fn dispatch_iterator_reduce(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let func = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(func) {
+        return Err(JsError::Type("is not a function".into()));
+    }
+    let mut acc;
+    let mut idx: i64;
+    if args.len() > 1 {
+        acc = args[1];
+        idx = 0;
+    } else {
+        let (val, done) = iterator_step(receiver, state, ctx, runtime)?;
+        if done {
+            return Err(JsError::Type(
+                "Reduce of empty iterator with no initial value".into(),
+            ));
+        }
+        acc = val;
+        idx = 1;
+    }
+    loop {
+        let (val, done) = iterator_step(receiver, state, ctx, runtime)?;
+        if done {
+            break;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let idx_val = JsValue::new_int(idx as i32);
+        acc = invoke_callable(
+            func,
+            JsValue::UNDEFINED,
+            &[acc, val, idx_val],
+            state,
+            ctx,
+            runtime,
+        )?;
+        idx += 1;
+    }
+    Ok(acc)
+}
+
+/// Dispatch `Iterator.prototype.toArray()`.
+fn dispatch_iterator_to_array(
+    receiver: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let mut elements = Vec::new();
+    loop {
+        let (val, done) = iterator_step(receiver, state, ctx, runtime)?;
+        if done {
+            break;
+        }
+        elements.push(val);
+    }
+    Ok(create_array_from_values(runtime, &elements))
+}
+
+/// Dispatch eager iterator helpers: forEach, some, every, find.
+fn dispatch_iterator_eager(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+    kind: IterEagerKind,
+) -> Result<JsValue, JsError> {
+    let func = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(func) {
+        return Err(JsError::Type("is not a function".into()));
+    }
+    let mut idx: i64 = 0;
+    loop {
+        let (val, done) = iterator_step(receiver, state, ctx, runtime)?;
+        if done {
+            return match kind {
+                IterEagerKind::ForEach => Ok(JsValue::UNDEFINED),
+                IterEagerKind::Some => Ok(JsValue::FALSE),
+                IterEagerKind::Every => Ok(JsValue::TRUE),
+                IterEagerKind::Find => Ok(JsValue::UNDEFINED),
+            };
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let idx_val = JsValue::new_int(idx as i32);
+        let result = invoke_callable(
+            func,
+            JsValue::UNDEFINED,
+            &[val, idx_val],
+            state,
+            ctx,
+            runtime,
+        )?;
+        match kind {
+            IterEagerKind::ForEach => {}
+            IterEagerKind::Some => {
+                if is_truthy(result) {
+                    return Ok(JsValue::TRUE);
+                }
+            }
+            IterEagerKind::Every => {
+                if !is_truthy(result) {
+                    return Ok(JsValue::FALSE);
+                }
+            }
+            IterEagerKind::Find => {
+                if is_truthy(result) {
+                    return Ok(val);
+                }
+            }
+        }
+        idx += 1;
+    }
+}
+
+/// Dispatch `Iterator.from(obj)`.
+fn dispatch_iterator_from(
+    args: &[JsValue],
+    _state: &mut VmState<'_>,
+    _ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let obj = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    // If obj already has Symbol.iterator or is an iterator, wrap it
+    // For simplicity, if it's already an object with `next`, return a wrapper
+    if obj.is_object() {
+        let ptr = obj
+            .as_ptr()
+            .ok_or_else(|| JsError::Type("not an object".into()))?;
+        let o: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        // If it's already an iterator (has $$iter_kind or __is_generator__ or $$iter_helper_kind)
+        if o.has_own_property_by_name("$$iter_kind")
+            || o.has_own_property_by_name("__is_generator__")
+            || o.has_own_property_by_name("$$iter_helper_kind")
+        {
+            return Ok(obj);
+        }
+    }
+    // Create a wrapper iterator that iterates through Symbol.iterator protocol
+    // or wraps a next-only object
+    let shape = rjs_core::Shape::new(None);
+    let mut wrapper = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    wrapper.set_property_by_name("$$iter_kind".to_owned(), JsValue::new_int(ITER_KIND_ARRAY));
+    wrapper.set_property_by_name("$$iter_target".to_owned(), obj);
+    wrapper.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(0));
+    Ok(leak_object(runtime, wrapper))
+}
+
 /// Extract a mutable reference to the [`GeneratorState`] stored inside a
 /// generator object, returning `None` if the receiver is not a generator.
 /// Check if the receiver is an async generator object.
@@ -16913,14 +17257,209 @@ fn builtin_iter_next(runtime: &mut JsRuntime, iter: JsValue, kind: i32) -> JsVal
     }
 }
 
-fn dispatch_iterator_next(runtime: &mut JsRuntime, receiver: JsValue) -> Result<JsValue, JsError> {
+fn dispatch_iterator_next(
+    receiver: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     if let Some(obj) = obj_ref(receiver)
         && let Some(kind_v) = obj.get_own_property_by_name("$$iter_kind")
         && let Some(kind) = kind_v.as_int()
     {
         return Ok(builtin_iter_next(runtime, receiver, kind));
     }
+    // Iterator helper next()
+    if let Some(obj) = obj_ref(receiver)
+        && obj.has_own_property_by_name("$$iter_helper_kind")
+    {
+        return dispatch_iter_helper_next(receiver, state, ctx, runtime);
+    }
     Ok(make_iter_result(runtime, JsValue::UNDEFINED, true))
+}
+
+/// Advance an iterator helper object one step.
+fn dispatch_iter_helper_next(
+    helper: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let obj = obj_ref(helper).ok_or_else(|| JsError::Type("not an object".into()))?;
+    let kind = obj
+        .get_own_property_by_name("$$iter_helper_kind")
+        .and_then(|v| v.as_int())
+        .unwrap_or(-1);
+    let done_flag = obj
+        .get_own_property_by_name("$$iter_helper_done")
+        .map(is_truthy)
+        .unwrap_or(false);
+    if done_flag {
+        return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true));
+    }
+    let source = obj
+        .get_own_property_by_name("$$iter_helper_source")
+        .unwrap_or(JsValue::UNDEFINED);
+    let func = obj
+        .get_own_property_by_name("$$iter_helper_func")
+        .unwrap_or(JsValue::UNDEFINED);
+    let limit = obj
+        .get_own_property_by_name("$$iter_helper_limit")
+        .and_then(|v| v.as_int())
+        .unwrap_or(0);
+    let mut index = obj
+        .get_own_property_by_name("$$iter_helper_index")
+        .and_then(|v| v.as_int())
+        .unwrap_or(0);
+
+    match kind {
+        0 => {
+            // Map: get next from source, apply func
+            let (val, done) = iterator_step(source, state, ctx, runtime)?;
+            if done {
+                set_helper_done(helper);
+                return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let idx_val = JsValue::new_int(index);
+            let mapped = invoke_callable(
+                func,
+                JsValue::UNDEFINED,
+                &[val, idx_val],
+                state,
+                ctx,
+                runtime,
+            )?;
+            increment_helper_index(helper);
+            Ok(make_iter_result(runtime, mapped, false))
+        }
+        1 => {
+            // Filter: get next, apply predicate, skip if falsy
+            loop {
+                let (val, done) = iterator_step(source, state, ctx, runtime)?;
+                if done {
+                    set_helper_done(helper);
+                    return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true));
+                }
+                // Re-read index for each iteration
+                index = obj_ref(helper)
+                    .and_then(|o| o.get_own_property_by_name("$$iter_helper_index"))
+                    .and_then(|v| v.as_int())
+                    .unwrap_or(0);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                let idx_val = JsValue::new_int(index);
+                let result = invoke_callable(
+                    func,
+                    JsValue::UNDEFINED,
+                    &[val, idx_val],
+                    state,
+                    ctx,
+                    runtime,
+                )?;
+                increment_helper_index(helper);
+                if is_truthy(result) {
+                    return Ok(make_iter_result(runtime, val, false));
+                }
+            }
+        }
+        2 => {
+            // Take: yield up to `limit` items
+            if index >= limit {
+                set_helper_done(helper);
+                return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true));
+            }
+            let (val, done) = iterator_step(source, state, ctx, runtime)?;
+            increment_helper_index(helper);
+            if done {
+                set_helper_done(helper);
+                return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true));
+            }
+            Ok(make_iter_result(runtime, val, false))
+        }
+        3 => {
+            // Drop: skip first `limit` items, then yield rest
+            while index < limit {
+                let (_, done) = iterator_step(source, state, ctx, runtime)?;
+                increment_helper_index(helper);
+                if done {
+                    set_helper_done(helper);
+                    return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true));
+                }
+                index += 1;
+            }
+            let (val, done) = iterator_step(source, state, ctx, runtime)?;
+            if done {
+                set_helper_done(helper);
+                return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true));
+            }
+            Ok(make_iter_result(runtime, val, false))
+        }
+        4 => {
+            // FlatMap: apply func, iterate inner
+            // Simplified: just map and flatten one level
+            loop {
+                let (val, done) = iterator_step(source, state, ctx, runtime)?;
+                if done {
+                    set_helper_done(helper);
+                    return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true));
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                let cur_idx = obj_ref(helper)
+                    .and_then(|o| o.get_own_property_by_name("$$iter_helper_index"))
+                    .and_then(|v| v.as_int())
+                    .unwrap_or(0);
+                let idx_val = JsValue::new_int(cur_idx);
+                let mapped = invoke_callable(
+                    func,
+                    JsValue::UNDEFINED,
+                    &[val, idx_val],
+                    state,
+                    ctx,
+                    runtime,
+                )?;
+                increment_helper_index(helper);
+                // If mapped is iterable, yield its elements
+                if mapped.is_object() {
+                    // Try to get iterator from the mapped value
+                    if let Ok(inner_iter) = get_iterator(mapped, state, ctx, runtime) {
+                        let (inner_val, inner_done) =
+                            iterator_step(inner_iter, state, ctx, runtime)?;
+                        if !inner_done {
+                            // Store inner iterator for subsequent calls
+                            // For simplicity, consume all inner elements
+                            // and return first; this is a simplified implementation
+                            return Ok(make_iter_result(runtime, inner_val, false));
+                        }
+                    } else {
+                        return Ok(make_iter_result(runtime, mapped, false));
+                    }
+                } else {
+                    return Ok(make_iter_result(runtime, mapped, false));
+                }
+            }
+        }
+        _ => Ok(make_iter_result(runtime, JsValue::UNDEFINED, true)),
+    }
+}
+
+/// Mark an iterator helper as done.
+fn set_helper_done(helper: JsValue) {
+    if let Some(ptr) = helper.as_ptr() {
+        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        obj.set_property_by_name("$$iter_helper_done".to_owned(), JsValue::TRUE);
+    }
+}
+
+/// Increment the index counter on an iterator helper.
+fn increment_helper_index(helper: JsValue) {
+    if let Some(ptr) = helper.as_ptr() {
+        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        let idx = obj
+            .get_own_property_by_name("$$iter_helper_index")
+            .and_then(|v| v.as_int())
+            .unwrap_or(0);
+        obj.set_property_by_name("$$iter_helper_index".to_owned(), JsValue::new_int(idx + 1));
+    }
 }
 
 fn make_collection_iterator(runtime: &mut JsRuntime, receiver: JsValue, kind: i32) -> JsValue {

@@ -174,6 +174,31 @@ pub enum MethodId {
     GeneratorReturn = 132,
     /// Generator.prototype.throw
     GeneratorThrow = 133,
+    // Iterator.prototype helper methods (ES2025)
+    /// Iterator.prototype.map(fn)
+    IteratorMap = 870,
+    /// Iterator.prototype.filter(fn)
+    IteratorFilter = 871,
+    /// Iterator.prototype.take(n)
+    IteratorTake = 872,
+    /// Iterator.prototype.drop(n)
+    IteratorDrop = 873,
+    /// Iterator.prototype.flatMap(fn)
+    IteratorFlatMap = 874,
+    /// Iterator.prototype.reduce(fn, init)
+    IteratorReduce = 875,
+    /// Iterator.prototype.toArray()
+    IteratorToArray = 876,
+    /// Iterator.prototype.forEach(fn)
+    IteratorForEach = 877,
+    /// Iterator.prototype.some(fn)
+    IteratorSome = 878,
+    /// Iterator.prototype.every(fn)
+    IteratorEvery = 879,
+    /// Iterator.prototype.find(fn)
+    IteratorFind = 880,
+    /// Iterator.from(obj)
+    IteratorFrom = 881,
     // Map instance methods
     MapGet = 140,
     MapSet = 141,
@@ -544,6 +569,19 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::GeneratorNext => ("next", 1),
         MethodId::GeneratorReturn => ("return", 1),
         MethodId::GeneratorThrow => ("throw", 1),
+        // Iterator helpers (ES2025)
+        MethodId::IteratorMap => ("map", 1),
+        MethodId::IteratorFilter => ("filter", 1),
+        MethodId::IteratorTake => ("take", 1),
+        MethodId::IteratorDrop => ("drop", 1),
+        MethodId::IteratorFlatMap => ("flatMap", 1),
+        MethodId::IteratorReduce => ("reduce", 1),
+        MethodId::IteratorToArray => ("toArray", 0),
+        MethodId::IteratorForEach => ("forEach", 1),
+        MethodId::IteratorSome => ("some", 1),
+        MethodId::IteratorEvery => ("every", 1),
+        MethodId::IteratorFind => ("find", 1),
+        MethodId::IteratorFrom => ("from", 1),
         // Map instance methods
         MethodId::MapGet => ("get", 1),
         MethodId::MapSet => ("set", 2),
@@ -1116,6 +1154,19 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         855 => Some(MethodId::DataViewSetUint32),
         856 => Some(MethodId::DataViewSetFloat32),
         857 => Some(MethodId::DataViewSetFloat64),
+        // Iterator helpers (ES2025)
+        870 => Some(MethodId::IteratorMap),
+        871 => Some(MethodId::IteratorFilter),
+        872 => Some(MethodId::IteratorTake),
+        873 => Some(MethodId::IteratorDrop),
+        874 => Some(MethodId::IteratorFlatMap),
+        875 => Some(MethodId::IteratorReduce),
+        876 => Some(MethodId::IteratorToArray),
+        877 => Some(MethodId::IteratorForEach),
+        878 => Some(MethodId::IteratorSome),
+        879 => Some(MethodId::IteratorEvery),
+        880 => Some(MethodId::IteratorFind),
+        881 => Some(MethodId::IteratorFrom),
         _ => None,
     }
 }
@@ -1377,6 +1428,24 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
         return Some(v);
     }
 
+    // Iterator.prototype proxy
+    if obj.has_own_property_by_name("$$iterator_proto_proxy") {
+        match name {
+            "map" => return Some(make_method_value(MethodId::IteratorMap)),
+            "filter" => return Some(make_method_value(MethodId::IteratorFilter)),
+            "take" => return Some(make_method_value(MethodId::IteratorTake)),
+            "drop" => return Some(make_method_value(MethodId::IteratorDrop)),
+            "flatMap" => return Some(make_method_value(MethodId::IteratorFlatMap)),
+            "reduce" => return Some(make_method_value(MethodId::IteratorReduce)),
+            "toArray" => return Some(make_method_value(MethodId::IteratorToArray)),
+            "forEach" => return Some(make_method_value(MethodId::IteratorForEach)),
+            "some" => return Some(make_method_value(MethodId::IteratorSome)),
+            "every" => return Some(make_method_value(MethodId::IteratorEvery)),
+            "find" => return Some(make_method_value(MethodId::IteratorFind)),
+            _ => {}
+        }
+    }
+
     // WeakMap.prototype proxy (returned from `WeakMap.prototype` access)
     if obj.has_own_property_by_name("$$weakmap_proto_proxy") {
         match name {
@@ -1547,8 +1616,41 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
     }
 
     // Iterator instance method (detected via `$$iter_kind` marker)
-    if obj.has_own_property_by_name("$$iter_kind") && name == "next" {
-        return Some(make_method_value(MethodId::IteratorNext));
+    if obj.has_own_property_by_name("$$iter_kind") {
+        match name {
+            "next" => return Some(make_method_value(MethodId::IteratorNext)),
+            "map" => return Some(make_method_value(MethodId::IteratorMap)),
+            "filter" => return Some(make_method_value(MethodId::IteratorFilter)),
+            "take" => return Some(make_method_value(MethodId::IteratorTake)),
+            "drop" => return Some(make_method_value(MethodId::IteratorDrop)),
+            "flatMap" => return Some(make_method_value(MethodId::IteratorFlatMap)),
+            "reduce" => return Some(make_method_value(MethodId::IteratorReduce)),
+            "toArray" => return Some(make_method_value(MethodId::IteratorToArray)),
+            "forEach" => return Some(make_method_value(MethodId::IteratorForEach)),
+            "some" => return Some(make_method_value(MethodId::IteratorSome)),
+            "every" => return Some(make_method_value(MethodId::IteratorEvery)),
+            "find" => return Some(make_method_value(MethodId::IteratorFind)),
+            _ => {}
+        }
+    }
+    // Iterator helper instance methods (detected via `$$iter_helper_kind` marker)
+    if obj.has_own_property_by_name("$$iter_helper_kind") {
+        match name {
+            "next" => return Some(make_method_value(MethodId::IteratorNext)),
+            "return" => return Some(make_method_value(MethodId::GeneratorReturn)),
+            "map" => return Some(make_method_value(MethodId::IteratorMap)),
+            "filter" => return Some(make_method_value(MethodId::IteratorFilter)),
+            "take" => return Some(make_method_value(MethodId::IteratorTake)),
+            "drop" => return Some(make_method_value(MethodId::IteratorDrop)),
+            "flatMap" => return Some(make_method_value(MethodId::IteratorFlatMap)),
+            "reduce" => return Some(make_method_value(MethodId::IteratorReduce)),
+            "toArray" => return Some(make_method_value(MethodId::IteratorToArray)),
+            "forEach" => return Some(make_method_value(MethodId::IteratorForEach)),
+            "some" => return Some(make_method_value(MethodId::IteratorSome)),
+            "every" => return Some(make_method_value(MethodId::IteratorEvery)),
+            "find" => return Some(make_method_value(MethodId::IteratorFind)),
+            _ => {}
+        }
     }
 
     // Generator instance methods (detected via `__is_generator__` marker
@@ -1558,6 +1660,17 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
             "next" => return Some(make_method_value(MethodId::GeneratorNext)),
             "return" => return Some(make_method_value(MethodId::GeneratorReturn)),
             "throw" => return Some(make_method_value(MethodId::GeneratorThrow)),
+            "map" => return Some(make_method_value(MethodId::IteratorMap)),
+            "filter" => return Some(make_method_value(MethodId::IteratorFilter)),
+            "take" => return Some(make_method_value(MethodId::IteratorTake)),
+            "drop" => return Some(make_method_value(MethodId::IteratorDrop)),
+            "flatMap" => return Some(make_method_value(MethodId::IteratorFlatMap)),
+            "reduce" => return Some(make_method_value(MethodId::IteratorReduce)),
+            "toArray" => return Some(make_method_value(MethodId::IteratorToArray)),
+            "forEach" => return Some(make_method_value(MethodId::IteratorForEach)),
+            "some" => return Some(make_method_value(MethodId::IteratorSome)),
+            "every" => return Some(make_method_value(MethodId::IteratorEvery)),
+            "find" => return Some(make_method_value(MethodId::IteratorFind)),
             _ => {}
         }
     }
