@@ -4365,7 +4365,7 @@ fn exec_pos(
     if a.is_number() {
         state.stack.push(a);
     } else {
-        let a = to_primitive_call(a, state, ctx, runtime)?;
+        let a = to_primitive_hint(a, "number", state, ctx, runtime)?;
         if a.tag() == JsTag::Symbol as i32 {
             return Err(JsError::Type(
                 "cannot convert a Symbol value to a number".into(),
@@ -4387,7 +4387,7 @@ fn exec_to_numeric(
     if a.is_number() || a.is_int() || get_bigint_value(a).is_some() {
         state.stack.push(a);
     } else {
-        let a = to_primitive_call(a, state, ctx, runtime)?;
+        let a = to_primitive_hint(a, "number", state, ctx, runtime)?;
         if get_bigint_value(a).is_some() {
             state.stack.push(a);
         } else if a.tag() == JsTag::Symbol as i32 {
