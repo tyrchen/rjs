@@ -9472,7 +9472,17 @@ fn dispatch_string_includes(receiver: JsValue, args: &[JsValue]) -> Result<JsVal
         .first()
         .copied()
         .map_or_else(|| "undefined".to_owned(), value_to_string);
-    Ok(JsValue::new_bool(s.contains(&search)))
+    // Per spec: position = ToIntegerOrInfinity(position), clamped to [0, len].
+    let pos = args.get(1).copied().map_or(0, |v| {
+        let n = value_to_number(v);
+        if n.is_nan() || n < 0.0 { 0 } else { n as usize }
+    });
+    let chars: Vec<char> = s.chars().collect();
+    if pos > chars.len() {
+        return Ok(JsValue::FALSE);
+    }
+    let search_from: String = chars[pos..].iter().collect();
+    Ok(JsValue::new_bool(search_from.contains(&search)))
 }
 
 fn dispatch_string_starts_with(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
@@ -9481,7 +9491,17 @@ fn dispatch_string_starts_with(receiver: JsValue, args: &[JsValue]) -> Result<Js
         .first()
         .copied()
         .map_or_else(|| "undefined".to_owned(), value_to_string);
-    Ok(JsValue::new_bool(s.starts_with(&prefix)))
+    let chars: Vec<char> = s.chars().collect();
+    let pos = args.get(1).copied().map_or(0, |v| {
+        let n = value_to_number(v);
+        if n.is_nan() || n < 0.0 {
+            0
+        } else {
+            (n as usize).min(chars.len())
+        }
+    });
+    let from: String = chars[pos..].iter().collect();
+    Ok(JsValue::new_bool(from.starts_with(&prefix)))
 }
 
 fn dispatch_string_ends_with(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
@@ -9490,7 +9510,21 @@ fn dispatch_string_ends_with(receiver: JsValue, args: &[JsValue]) -> Result<JsVa
         .first()
         .copied()
         .map_or_else(|| "undefined".to_owned(), value_to_string);
-    Ok(JsValue::new_bool(s.ends_with(&suffix)))
+    let chars: Vec<char> = s.chars().collect();
+    // Per spec: endPosition defaults to length of string
+    let end_pos = args.get(1).copied().map_or(chars.len(), |v| {
+        if v.is_undefined() {
+            return chars.len();
+        }
+        let n = value_to_number(v);
+        if n.is_nan() || n < 0.0 {
+            0
+        } else {
+            (n as usize).min(chars.len())
+        }
+    });
+    let up_to: String = chars[..end_pos].iter().collect();
+    Ok(JsValue::new_bool(up_to.ends_with(&suffix)))
 }
 
 fn dispatch_string_last_index_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
