@@ -652,27 +652,35 @@ fn dispatch_op(
         Some(Op::GetException) => exec_get_exception(state, ctx)?,
         Some(Op::EnterFinally) => {}
         Some(Op::LeaveFinally) => {
-            // If the finally block was entered due to a pending throw,
-            // rethrow now. If due to a pending abrupt-return, return.
-            // If due to a pending abrupt-jump (break/continue through
-            // finally), jump to the stored target.
-            // Normal fall-through is a no-op.
+            // Per ECMAScript spec, abrupt completions inside the finally
+            // block override any pending completion that caused the finally
+            // to be entered.  The completions are mutually exclusive:
+            //   1. abrupt return overrides everything,
+            //   2. abrupt jump (break/continue) overrides pending throw,
+            //   3. pending throw is rethrown only if nothing else intervened.
             if let Some(v) = state.pending_abrupt_return.take() {
+                // Discard any pending throw / jump -- return wins.
+                state.pending_throw.take();
+                state.pending_abrupt_jump.take();
                 return Ok(DispatchResult::Return(v));
-            }
-            if let Some(target) = state.pending_abrupt_jump.take() {
+            } else if let Some(target) = state.pending_abrupt_jump.take() {
+                // break/continue inside finally overrides the pending throw.
+                state.pending_throw.take();
                 state.pc = target;
-            }
-            if let Some(thrown) = state.pending_throw.take() {
+            } else if let Some(thrown) = state.pending_throw.take() {
                 ctx.throw_exception(thrown);
                 return Err(JsError::Exception);
             }
         }
         Some(Op::SetAbruptJump) => {
             // Read relative offset and compute absolute target PC.
+            // When executed inside a finally block that was entered due to
+            // an exception, the abrupt jump (break/continue) overrides the
+            // pending throw -- clear it immediately.
             let rel = read_i32(state)?;
             let abs_target = (state.pc as i32 + rel) as usize;
             state.pending_abrupt_jump = Some(abs_target);
+            state.pending_throw.take();
         }
         Some(Op::ForInKeys) => exec_for_in_keys(state, runtime)?,
         Some(Op::MakeClosure) => exec_make_closure(state)?,
