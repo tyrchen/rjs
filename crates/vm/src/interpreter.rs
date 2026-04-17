@@ -601,7 +601,7 @@ fn dispatch_op(
         Some(Op::Gt) => exec_comparison(state, ctx, runtime, CmpOp::Gt)?,
         Some(Op::Ge) => exec_comparison(state, ctx, runtime, CmpOp::Ge)?,
         Some(Op::InstanceOf) => exec_instanceof(state)?,
-        Some(Op::In) => exec_in(state)?,
+        Some(Op::In) => exec_in(state, ctx, runtime)?,
         Some(Op::Neg) => exec_neg(state, ctx, runtime)?,
         Some(Op::Pos) => exec_pos(state, ctx, runtime)?,
         Some(Op::Not) => exec_log_not(state)?,
@@ -1926,6 +1926,12 @@ fn exec_get_prop(
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+        // Proxy object: dispatch via `get` trap.
+        if obj.has_own_property_by_name(PROXY_TARGET) {
+            let result = proxy_get(obj_val, &name, obj_val, state, ctx, runtime)?;
+            state.stack.push(result);
+            return Ok(());
+        }
         // Check own data property first (takes priority over inherited accessors)
         if let Some(val) = obj.get_own_property_by_name(&name) {
             state.stack.push(val);
@@ -3146,6 +3152,17 @@ fn exec_set_prop(
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+        // Proxy object: dispatch via `set` trap.
+        if obj.has_own_property_by_name(PROXY_TARGET) {
+            let ok = proxy_set(obj_val, &name, val, obj_val, state, ctx, runtime)?;
+            if !ok && state.is_strict {
+                return Err(JsError::Type(format!(
+                    "'set' on proxy: trap returned falsish for property '{name}'"
+                )));
+            }
+            state.stack.push(val);
+            return Ok(());
+        }
         // Check for accessor property (setter)
         if let Some((_getter, setter)) = obj.get_accessor(&name) {
             if !setter.is_undefined() {
@@ -3288,6 +3305,13 @@ fn exec_get_elem(
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+        // Proxy object: dispatch via `get` trap (computed access).
+        if obj.has_own_property_by_name(PROXY_TARGET) {
+            let name = to_property_key(key, state, ctx, runtime)?;
+            let result = proxy_get(obj_val, &name, obj_val, state, ctx, runtime)?;
+            state.stack.push(result);
+            return Ok(());
+        }
         // Typed array indexed access
         if obj.has_own_property_by_name("$$is_typed_array") {
             let idx_opt = if let Some(i) = key.as_int() {
@@ -3431,6 +3455,18 @@ fn exec_set_elem(
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+        // Proxy object: dispatch via `set` trap (computed access).
+        if obj.has_own_property_by_name(PROXY_TARGET) {
+            let key_name = to_property_key(key, state, ctx, runtime)?;
+            let ok = proxy_set(obj_val, &key_name, val, obj_val, state, ctx, runtime)?;
+            if !ok && state.is_strict {
+                return Err(JsError::Type(format!(
+                    "'set' on proxy: trap returned falsish for property '{key_name}'"
+                )));
+            }
+            state.stack.push(val);
+            return Ok(());
+        }
         // Check for accessor property (setter) first
         let key_name = to_property_key(key, state, ctx, runtime)?;
         if let Some((_getter, setter)) = obj.get_accessor(&key_name) {
@@ -4647,7 +4683,11 @@ fn instanceof_check(
 }
 
 /// `in` operator: check if a property name exists on an object.
-fn exec_in(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_in(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let obj_val = stack_pop(&mut state.stack)?;
     let key = stack_pop(&mut state.stack)?;
 
@@ -4658,6 +4698,12 @@ fn exec_in(state: &mut VmState<'_>) -> Result<(), JsError> {
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+        // Proxy: dispatch via `has` trap.
+        if obj.has_own_property_by_name(PROXY_TARGET) {
+            let result = proxy_has(obj_val, &name, state, ctx, runtime)?;
+            state.stack.push(JsValue::new_bool(result));
+            return Ok(());
+        }
         // Check own + prototype chain properties
         let result = obj.has_property_by_name(&name)
             // Also check built-in methods that would be on Object.prototype
@@ -5382,6 +5428,21 @@ fn dispatch_any_callable(
         return Ok(());
     }
 
+    // Revoke closure for `Proxy.revocable`.
+    if let Some(r) = try_call_proxy_revoker(func_val) {
+        state.stack.push(r?);
+        return Ok(());
+    }
+
+    // Proxy call: dispatch via `apply` trap.
+    if is_proxy(func_val) {
+        let this_val = state.last_prop_receiver;
+        let result = proxy_apply(func_val, this_val, &args, state, ctx, runtime)?;
+        state.stack.push(result);
+        state.last_prop_receiver = JsValue::UNDEFINED;
+        return Ok(());
+    }
+
     // Check for class constructor or bound function object.
     if func_val.is_object()
         && let Some(ptr) = func_val.as_ptr()
@@ -5477,6 +5538,21 @@ fn exec_call(
     }
     if let Some(r) = try_call_all_handler(func_val, &args, runtime) {
         state.stack.push(r?);
+        return Ok(());
+    }
+
+    // Revoke closure for `Proxy.revocable`.
+    if let Some(r) = try_call_proxy_revoker(func_val) {
+        state.stack.push(r?);
+        return Ok(());
+    }
+
+    // Proxy call: dispatch via `apply` trap.
+    if is_proxy(func_val) {
+        let this_val = state.last_prop_receiver;
+        let result = proxy_apply(func_val, this_val, &args, state, ctx, runtime)?;
+        state.stack.push(result);
+        state.last_prop_receiver = JsValue::UNDEFINED;
         return Ok(());
     }
 
@@ -21028,12 +21104,12 @@ fn get_proxy_method(
 fn construct_proxy(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let handler = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    if !target.is_object() {
+    if !is_proxy_valid_argument(target) {
         return Err(JsError::Type(
             "Cannot create proxy with a non-object as target".into(),
         ));
     }
-    if !handler.is_object() {
+    if !is_proxy_valid_argument(handler) {
         return Err(JsError::Type(
             "Cannot create proxy with a non-object as handler".into(),
         ));
@@ -21061,6 +21137,13 @@ fn construct_proxy(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue,
     proxy_obj.set_property_by_name(PROXY_IS_FUNC.to_owned(), JsValue::new_bool(is_func));
     proxy_obj.set_property_by_name(PROXY_REVOKED.to_owned(), JsValue::FALSE);
     Ok(leak_object(runtime, proxy_obj))
+}
+
+/// Does this value qualify as an object for Proxy target/handler purposes?
+/// Accepts regular objects, `FunctionBytecode`-tagged callables (user
+/// functions, closures, bound methods), and existing proxies.
+fn is_proxy_valid_argument(val: JsValue) -> bool {
+    val.is_object() || val.tag() == JsTag::FunctionBytecode as i32
 }
 
 /// Is a value callable, treating proxies transitively (a proxy wrapping a
@@ -21128,6 +21211,316 @@ fn try_call_proxy_revoker(func: JsValue) -> Option<Result<JsValue, JsError>> {
         p.set_property_by_name(PROXY_HANDLER.to_owned(), JsValue::NULL);
     }
     Some(Ok(JsValue::UNDEFINED))
+}
+
+/// Dispatch a property [[Get]] on a Proxy via the `get` trap. If the handler
+/// does not define `get`, the lookup is forwarded to the target.
+///
+/// Enforces the ES spec invariant (9.5.8): for a non-configurable
+/// non-writable data property on the target, the trap must return the same
+/// value, and for a non-configurable accessor with no getter, the trap must
+/// return undefined.
+fn proxy_get(
+    proxy: JsValue,
+    name: &str,
+    receiver: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let (target, handler, method) = get_proxy_method(proxy, "get", state, ctx, runtime)?;
+    if method.is_undefined() {
+        return proxy_forward_get(target, name, receiver, state, ctx, runtime);
+    }
+    let key_val = property_key_to_value(name);
+    let trap_result = invoke_callable(
+        method,
+        handler,
+        &[target, key_val, receiver],
+        state,
+        ctx,
+        runtime,
+    )?;
+    // Invariant checks: look up the own descriptor on target and enforce
+    // consistency with the trap's return value.
+    if let Some(target_obj) = obj_ref(target) {
+        let has_own_data = target_obj.has_own_property_by_name(name)
+            && target_obj.get_own_accessor(name).is_none();
+        let has_own_accessor = target_obj.get_own_accessor(name).is_some();
+        if has_own_data {
+            let flags = target_obj.get_property_flags(name);
+            if !flags.contains(PropertyFlags::CONFIGURABLE)
+                && !flags.contains(PropertyFlags::WRITABLE)
+            {
+                let target_val = target_obj
+                    .get_own_property_by_name(name)
+                    .unwrap_or(JsValue::UNDEFINED);
+                if !same_value(target_val, trap_result) {
+                    return Err(JsError::Type(
+                        "'get' on proxy: property is a non-configurable non-writable data \
+                         property, but trap returned a different value"
+                            .into(),
+                    ));
+                }
+            }
+        } else if has_own_accessor {
+            let flags = target_obj.get_property_flags(name);
+            let (getter, _setter) = target_obj
+                .get_own_accessor(name)
+                .unwrap_or((JsValue::UNDEFINED, JsValue::UNDEFINED));
+            if !flags.contains(PropertyFlags::CONFIGURABLE)
+                && getter.is_undefined()
+                && !trap_result.is_undefined()
+            {
+                return Err(JsError::Type(
+                    "'get' on proxy: non-configurable accessor has undefined getter but trap \
+                     returned a non-undefined value"
+                        .into(),
+                ));
+            }
+        }
+    }
+    Ok(trap_result)
+}
+
+/// Forward a [[Get]] to the proxy's target (when no trap is defined).
+/// Handles accessor properties with the `receiver` acting as `this`.
+fn proxy_forward_get(
+    target: JsValue,
+    name: &str,
+    receiver: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    if is_proxy(target) {
+        return proxy_get(target, name, receiver, state, ctx, runtime);
+    }
+    let target_obj = match obj_ref(target) {
+        Some(o) => o,
+        None => return Ok(JsValue::UNDEFINED),
+    };
+    if let Some((getter, _)) = target_obj.get_accessor(name) {
+        if getter.is_undefined() {
+            return Ok(JsValue::UNDEFINED);
+        }
+        return invoke_callable(getter, receiver, &[], state, ctx, runtime);
+    }
+    if let Some(val) = target_obj.get_property_by_name(name) {
+        return Ok(val);
+    }
+    // Built-in method lookup for this object type.
+    if let Some(m) = methods::resolve_object_method(target_obj, name) {
+        return Ok(m);
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+/// Dispatch a property [[Set]] on a Proxy via the `set` trap. Returns the
+/// written value (matching assignment-expression semantics). If the handler
+/// does not define `set`, the write is forwarded to the target.
+///
+/// Enforces the ES spec invariant (9.5.9): when the trap returns a truthy
+/// value, the write must be consistent with any non-configurable
+/// non-writable data property or non-configurable accessor with no setter
+/// on the target.
+fn proxy_set(
+    proxy: JsValue,
+    name: &str,
+    value: JsValue,
+    receiver: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<bool, JsError> {
+    let (target, handler, method) = get_proxy_method(proxy, "set", state, ctx, runtime)?;
+    if method.is_undefined() {
+        return proxy_forward_set(target, name, value, receiver, state, ctx, runtime);
+    }
+    let key_val = property_key_to_value(name);
+    let trap_result = invoke_callable(
+        method,
+        handler,
+        &[target, key_val, value, receiver],
+        state,
+        ctx,
+        runtime,
+    )?;
+    let succeeded = is_truthy(trap_result);
+    if !succeeded {
+        return Ok(false);
+    }
+    if let Some(target_obj) = obj_ref(target) {
+        let has_own_data = target_obj.has_own_property_by_name(name)
+            && target_obj.get_own_accessor(name).is_none();
+        let has_own_accessor = target_obj.get_own_accessor(name).is_some();
+        if has_own_data {
+            let flags = target_obj.get_property_flags(name);
+            if !flags.contains(PropertyFlags::CONFIGURABLE)
+                && !flags.contains(PropertyFlags::WRITABLE)
+            {
+                let target_val = target_obj
+                    .get_own_property_by_name(name)
+                    .unwrap_or(JsValue::UNDEFINED);
+                if !same_value(target_val, value) {
+                    return Err(JsError::Type(
+                        "'set' on proxy: trap returned truthy for a non-configurable \
+                         non-writable data property"
+                            .into(),
+                    ));
+                }
+            }
+        } else if has_own_accessor {
+            let flags = target_obj.get_property_flags(name);
+            let (_getter, setter) = target_obj
+                .get_own_accessor(name)
+                .unwrap_or((JsValue::UNDEFINED, JsValue::UNDEFINED));
+            if !flags.contains(PropertyFlags::CONFIGURABLE) && setter.is_undefined() {
+                return Err(JsError::Type(
+                    "'set' on proxy: trap returned truthy for a property with an undefined setter"
+                        .into(),
+                ));
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Forward a [[Set]] to the proxy's target (when no trap is defined).
+fn proxy_forward_set(
+    target: JsValue,
+    name: &str,
+    value: JsValue,
+    receiver: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<bool, JsError> {
+    if is_proxy(target) {
+        return proxy_set(target, name, value, receiver, state, ctx, runtime);
+    }
+    let Some(target_obj) = obj_ref(target) else {
+        return Ok(false);
+    };
+    if let Some((_, setter)) = target_obj.get_accessor(name) {
+        if setter.is_undefined() {
+            return Ok(false);
+        }
+        invoke_callable(setter, receiver, &[value], state, ctx, runtime)?;
+        return Ok(true);
+    }
+    if !target_obj.is_extensible() && !target_obj.has_own_property_by_name(name) {
+        return Ok(false);
+    }
+    if target_obj.has_own_property_by_name(name) {
+        let flags = target_obj.get_property_flags(name);
+        if !flags.contains(PropertyFlags::WRITABLE) && !flags.contains(PropertyFlags::GETSET) {
+            return Ok(false);
+        }
+    }
+    let Some(target_mut) = obj_mut(target) else {
+        return Ok(false);
+    };
+    target_mut.set_property_by_name(name.to_owned(), value);
+    Ok(true)
+}
+
+/// Dispatch the `has` trap for the `in` operator and `HasProperty`.
+/// Enforces the invariant that a non-configurable property on the target
+/// cannot be hidden by the trap.
+fn proxy_has(
+    proxy: JsValue,
+    name: &str,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<bool, JsError> {
+    let (target, handler, method) = get_proxy_method(proxy, "has", state, ctx, runtime)?;
+    if method.is_undefined() {
+        return proxy_forward_has(target, name, state, ctx, runtime);
+    }
+    let key_val = property_key_to_value(name);
+    let trap_result = invoke_callable(method, handler, &[target, key_val], state, ctx, runtime)?;
+    let result = is_truthy(trap_result);
+    if !result {
+        // Invariant: a non-configurable own property or a property on a
+        // non-extensible target cannot be hidden by the trap.
+        if let Some(target_obj) = obj_ref(target)
+            && (target_obj.has_own_property_by_name(name)
+                || target_obj.get_own_accessor(name).is_some())
+        {
+            let flags = target_obj.get_property_flags(name);
+            if !flags.contains(PropertyFlags::CONFIGURABLE) || !target_obj.is_extensible() {
+                return Err(JsError::Type(
+                    "'has' on proxy: trap returned falsish for a non-configurable property or a \
+                     property on a non-extensible target"
+                        .into(),
+                ));
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Forward a [[HasProperty]] to the proxy's target (no trap defined).
+fn proxy_forward_has(
+    target: JsValue,
+    name: &str,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<bool, JsError> {
+    if is_proxy(target) {
+        return proxy_has(target, name, state, ctx, runtime);
+    }
+    let target_obj = match obj_ref(target) {
+        Some(o) => o,
+        None => return Ok(false),
+    };
+    Ok(target_obj.has_property_by_name(name)
+        || methods::resolve_object_method(target_obj, name).is_some())
+}
+
+/// Convert a property-key string back to a `JsValue`. Symbol keys (with the
+/// `@@symbol_N` convention used elsewhere) are reconstituted as the matching
+/// `JsSymbol`; all other keys become ordinary strings.
+fn property_key_to_value(name: &str) -> JsValue {
+    // Symbol keys are stored as `@@symbol_<id>` internally; convert them back
+    // to their well-known symbol values where possible. We cannot fabricate
+    // user symbols from a string alone, so we pass well-known ones through
+    // the symbol static resolver and leave other symbol keys as strings
+    // (callers rarely rely on round-tripping user symbols through a proxy
+    // trap in practice).
+    if let Some(rest) = name.strip_prefix("@@symbol_")
+        && let Ok(id) = rest.parse::<u32>()
+    {
+        if let Some(v) = well_known_symbol_for_id(id) {
+            return v;
+        }
+    }
+    make_string_value(name)
+}
+
+/// Look up a well-known symbol by its internal id. Returns `None` for
+/// non-well-known ids.
+fn well_known_symbol_for_id(id: u32) -> Option<JsValue> {
+    let (name, desc) = match id {
+        SYM_ITERATOR => ("iterator", "Symbol.iterator"),
+        SYM_ASYNC_ITERATOR => ("asyncIterator", "Symbol.asyncIterator"),
+        SYM_HAS_INSTANCE => ("hasInstance", "Symbol.hasInstance"),
+        SYM_TO_PRIMITIVE => ("toPrimitive", "Symbol.toPrimitive"),
+        SYM_TO_STRING_TAG => ("toStringTag", "Symbol.toStringTag"),
+        SYM_SPECIES => ("species", "Symbol.species"),
+        SYM_IS_CONCAT_SPREADABLE => ("isConcatSpreadable", "Symbol.isConcatSpreadable"),
+        SYM_MATCH => ("match", "Symbol.match"),
+        SYM_REPLACE => ("replace", "Symbol.replace"),
+        SYM_SEARCH => ("search", "Symbol.search"),
+        SYM_SPLIT => ("split", "Symbol.split"),
+        SYM_UNSCOPABLES => ("unscopables", "Symbol.unscopables"),
+        _ => return None,
+    };
+    let _ = name;
+    Some(make_well_known_symbol(id, desc))
 }
 
 /// Dispatch a function-call on a Proxy via the `apply` trap. If the handler
