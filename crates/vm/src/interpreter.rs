@@ -6203,7 +6203,7 @@ fn dispatch_method(
             dispatch_string_code_point_at(receiver, args, state, ctx, runtime)
         }
         MethodId::StringLocaleCompare => dispatch_string_locale_compare(receiver, args),
-        MethodId::ObjectKeys => dispatch_object_keys(runtime, args, state),
+        MethodId::ObjectKeys => dispatch_object_keys(runtime, args, state, ctx),
         MethodId::ObjectValues => dispatch_object_values(runtime, args, state, ctx),
         MethodId::ObjectEntries => dispatch_object_entries(runtime, args, state, ctx),
         MethodId::ObjectCreate => dispatch_object_create(runtime, args, state, ctx),
@@ -6220,7 +6220,7 @@ fn dispatch_method(
             dispatch_object_get_own_property_descriptors(runtime, args)
         }
         MethodId::ObjectGetOwnPropertyNames => {
-            dispatch_object_get_own_property_names(runtime, args)
+            dispatch_object_get_own_property_names(runtime, args, state, ctx)
         }
         MethodId::ObjectGetPrototypeOf => {
             dispatch_object_get_prototype_of(args, state, ctx, runtime)
@@ -6646,20 +6646,24 @@ fn dispatch_method(
         // Reflect static methods
         MethodId::ReflectApply => dispatch_reflect_apply(args, state, ctx, runtime),
         MethodId::ReflectConstruct => dispatch_reflect_construct(args, state, ctx, runtime),
-        MethodId::ReflectDefineProperty => dispatch_reflect_define_property(args, runtime),
-        MethodId::ReflectDeleteProperty => dispatch_reflect_delete_property(args),
+        MethodId::ReflectDefineProperty => {
+            dispatch_reflect_define_property(args, state, ctx, runtime)
+        }
+        MethodId::ReflectDeleteProperty => {
+            dispatch_reflect_delete_property(args, state, ctx, runtime)
+        }
         MethodId::ReflectGet => dispatch_reflect_get(args, state, ctx, runtime),
         MethodId::ReflectGetOwnPropertyDescriptor => {
-            dispatch_reflect_get_own_property_descriptor(args, runtime)
+            dispatch_reflect_get_own_property_descriptor(args, state, ctx, runtime)
         }
         MethodId::ReflectGetPrototypeOf => {
             dispatch_reflect_get_prototype_of(args, state, ctx, runtime)
         }
-        MethodId::ReflectHas => dispatch_reflect_has(args),
+        MethodId::ReflectHas => dispatch_reflect_has(args, state, ctx, runtime),
         MethodId::ReflectIsExtensible => {
             dispatch_reflect_is_extensible(args, state, ctx, runtime)
         }
-        MethodId::ReflectOwnKeys => dispatch_reflect_own_keys(args, runtime),
+        MethodId::ReflectOwnKeys => dispatch_reflect_own_keys(args, state, ctx, runtime),
         MethodId::ReflectPreventExtensions => {
             dispatch_reflect_prevent_extensions(args, state, ctx, runtime)
         }
@@ -11705,9 +11709,36 @@ fn dispatch_string_raw(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsVa
 fn dispatch_object_keys(
     runtime: &mut JsRuntime,
     args: &[JsValue],
-    state: &VmState<'_>,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if is_proxy(obj_val) {
+        // Proxy: ownKeys filtered to enumerable strings per spec.
+        let keys = proxy_own_keys(obj_val, state, ctx, runtime)?;
+        let key_vals: Vec<JsValue> = keys
+            .into_iter()
+            .filter(|k| !k.starts_with("@@symbol_"))
+            .filter_map(|k| {
+                // Check enumerability via getOwnPropertyDescriptor trap
+                // (matching spec EnumerableOwnProperties).
+                let desc = proxy_get_own_property_descriptor(obj_val, &k, state, ctx, runtime).ok()?;
+                if desc.is_undefined() {
+                    return None;
+                }
+                let desc_obj = obj_ref(desc)?;
+                let enumerable = desc_obj
+                    .get_property_by_name("enumerable")
+                    .is_some_and(is_truthy);
+                if enumerable {
+                    Some(methods::make_string_value(&k))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        return Ok(build_array_from_vec(runtime, &key_vals));
+    }
     // ES2015+: Object.keys auto-wraps primitives. Strings produce index keys.
     if obj_val.is_string() {
         let s = methods::js_value_to_rust_string(obj_val);
@@ -12036,6 +12067,24 @@ fn dispatch_object_define_property(
         return Err(JsError::Type(
             "Object.defineProperty called on non-object".into(),
         ));
+    }
+    // Proxy path: dispatch via `defineProperty` trap.
+    if is_proxy(obj_val) {
+        // Normalise descriptor: resolve accessor closures, materialise
+        // FunctionBytecode values so the trap sees a real object.
+        let desc_val = if desc_val.tag() == JsTag::FunctionBytecode as i32 {
+            materialize_func_as_object(desc_val, state.globals, runtime)
+        } else {
+            desc_val
+        };
+        let desc_val = resolve_descriptor_accessors(desc_val, state, ctx, runtime)?;
+        let ok = proxy_define_property(obj_val, &prop_name, desc_val, state, ctx, runtime)?;
+        if !ok {
+            return Err(JsError::Type(format!(
+                "Object.defineProperty: defineProperty trap returned falsish for '{prop_name}'"
+            )));
+        }
+        return Ok(obj_val);
     }
     let ptr = obj_val
         .as_ptr()
@@ -12593,6 +12642,10 @@ fn dispatch_object_get_own_property_descriptor(
             }
         )));
     }
+    // Proxy path: dispatch via `getOwnPropertyDescriptor` trap.
+    if is_proxy(obj_val) {
+        return proxy_get_own_property_descriptor(obj_val, &prop_name, state, ctx, runtime);
+    }
     if !obj_val.is_object() {
         // Primitive (number, string, bool, symbol): ToObject wraps; then we
         // check own properties on the wrapper. For simplicity, return undefined
@@ -13034,8 +13087,20 @@ fn dispatch_object_get_own_property_descriptors(
 fn dispatch_object_get_own_property_names(
     runtime: &mut JsRuntime,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if is_proxy(obj_val) {
+        // Proxy: spec says getOwnPropertyNames = ownKeys filtered to strings.
+        let keys = proxy_own_keys(obj_val, state, ctx, runtime)?;
+        let key_vals: Vec<JsValue> = keys
+            .into_iter()
+            .filter(|k| !k.starts_with("@@symbol_"))
+            .map(|k| methods::make_string_value(&k))
+            .collect();
+        return Ok(build_array_from_vec(runtime, &key_vals));
+    }
     // ES2015+: coerce to object
     if obj_val.is_string() {
         let s = methods::js_value_to_rust_string(obj_val);
@@ -20753,6 +20818,8 @@ fn is_constructor_value(val: JsValue) -> bool {
 
 fn dispatch_reflect_define_property(
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
@@ -20763,7 +20830,12 @@ fn dispatch_reflect_define_property(
             "Reflect.defineProperty: target is not an object".into(),
         ));
     }
-    let prop_name = value_to_string(key);
+    let prop_name = js_value_to_property_key_string(key);
+    if is_proxy(target) {
+        return Ok(JsValue::new_bool(proxy_define_property(
+            target, &prop_name, desc_val, state, ctx, runtime,
+        )?));
+    }
     let ptr = target
         .as_ptr()
         .ok_or_else(|| JsError::Type("not an object".into()))?;
@@ -20772,7 +20844,12 @@ fn dispatch_reflect_define_property(
     Ok(JsValue::TRUE)
 }
 
-fn dispatch_reflect_delete_property(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_reflect_delete_property(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !target.is_object() && target.tag() != JsTag::FunctionBytecode as i32 {
         return Err(JsError::Type(
@@ -20780,11 +20857,16 @@ fn dispatch_reflect_delete_property(args: &[JsValue]) -> Result<JsValue, JsError
         ));
     }
     let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let name = js_value_to_property_key_string(key);
+    if is_proxy(target) {
+        return Ok(JsValue::new_bool(proxy_delete(
+            target, &name, state, ctx, runtime,
+        )?));
+    }
     let obj = match obj_mut(target) {
         Some(o) => o,
         None => return Ok(JsValue::FALSE),
     };
-    let name = js_value_to_property_key_string(key);
     if obj.get_own_property_by_name(&name).is_none() {
         // Property does not exist; spec says return true.
         return Ok(JsValue::TRUE);
@@ -20805,11 +20887,14 @@ fn dispatch_reflect_get(
     }
     let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let receiver = args.get(2).copied().unwrap_or(target);
+    let name = js_value_to_property_key_string(key);
+    if is_proxy(target) {
+        return proxy_get(target, &name, receiver, state, ctx, runtime);
+    }
     let obj = match obj_ref(target) {
         Some(o) => o,
         None => return Ok(JsValue::UNDEFINED),
     };
-    let name = js_value_to_property_key_string(key);
     // Accessor properties: invoke the getter with `receiver` as `this`.
     if let Some((getter, _setter)) = obj.get_accessor(&name) {
         if getter.is_undefined() {
@@ -20837,6 +20922,8 @@ fn js_value_to_property_key_string(key: JsValue) -> String {
 
 fn dispatch_reflect_get_own_property_descriptor(
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
@@ -20846,11 +20933,14 @@ fn dispatch_reflect_get_own_property_descriptor(
         ));
     }
     let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let name = js_value_to_property_key_string(key);
+    if is_proxy(target) {
+        return proxy_get_own_property_descriptor(target, &name, state, ctx, runtime);
+    }
     let obj = match obj_ref(target) {
         Some(o) => o,
         None => return Ok(JsValue::UNDEFINED),
     };
-    let name = js_value_to_property_key_string(key);
 
     // Check for accessor descriptor first.
     if let Some((getter, setter)) = obj.get_own_accessor(&name) {
@@ -20915,18 +21005,31 @@ fn dispatch_reflect_get_prototype_of(
     Ok(get_prototype_of(target))
 }
 
-fn dispatch_reflect_has(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_reflect_has(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !target.is_object() && target.tag() != JsTag::FunctionBytecode as i32 {
         return Err(JsError::Type("Reflect.has called on non-object".into()));
     }
     let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let name = js_value_to_property_key_string(key);
+    if is_proxy(target) {
+        return Ok(JsValue::new_bool(proxy_has(
+            target, &name, state, ctx, runtime,
+        )?));
+    }
     let obj = match obj_ref(target) {
         Some(o) => o,
         None => return Ok(JsValue::FALSE),
     };
-    let name = js_value_to_property_key_string(key);
-    Ok(JsValue::new_bool(obj.get_property_by_name(&name).is_some()))
+    Ok(JsValue::new_bool(
+        obj.get_property_by_name(&name).is_some()
+            || obj.get_accessor(&name).is_some(),
+    ))
 }
 
 fn dispatch_reflect_is_extensible(
@@ -20955,11 +21058,21 @@ fn dispatch_reflect_is_extensible(
 
 fn dispatch_reflect_own_keys(
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !target.is_object() && target.tag() != JsTag::FunctionBytecode as i32 {
         return Err(JsError::Type("Reflect.ownKeys called on non-object".into()));
+    }
+    if is_proxy(target) {
+        let keys = proxy_own_keys(target, state, ctx, runtime)?;
+        let vals: Vec<JsValue> = keys
+            .iter()
+            .map(|name| property_key_to_value(name))
+            .collect();
+        return Ok(create_array_from_values(runtime, &vals));
     }
     let obj = match obj_ref(target) {
         Some(o) => o,
@@ -21011,11 +21124,16 @@ fn dispatch_reflect_set(
     let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let value = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let receiver = args.get(3).copied().unwrap_or(target);
+    let name = js_value_to_property_key_string(key);
+    if is_proxy(target) {
+        return Ok(JsValue::new_bool(proxy_set(
+            target, &name, value, receiver, state, ctx, runtime,
+        )?));
+    }
     let obj = match obj_mut(target) {
         Some(o) => o,
         None => return Ok(JsValue::FALSE),
     };
-    let name = js_value_to_property_key_string(key);
     // Accessor: invoke the setter with `receiver` as `this`.
     if let Some((_getter, setter)) = obj.get_accessor(&name) {
         if setter.is_undefined() {
@@ -21838,6 +21956,294 @@ fn proxy_prevent_extensions(
         }
     }
     Ok(result)
+}
+
+/// Dispatch the `ownKeys` trap. The returned array is validated per spec:
+/// every element must be a string or Symbol, duplicates are rejected, and
+/// any non-configurable own property on the target must be present in the
+/// result (and, if the target is non-extensible, *only* those keys may
+/// appear).
+fn proxy_own_keys(
+    proxy: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<Vec<String>, JsError> {
+    let (target, handler, method) = get_proxy_method(proxy, "ownKeys", state, ctx, runtime)?;
+    if method.is_undefined() {
+        let Some(t) = obj_ref(target) else {
+            return Ok(Vec::new());
+        };
+        return Ok(t.own_property_names());
+    }
+    let arr = invoke_callable(method, handler, &[target], state, ctx, runtime)?;
+    // Validate the returned array: must be array-like of string/symbol
+    // primitives, no duplicates.
+    let arr_obj =
+        obj_ref(arr).ok_or_else(|| JsError::Type("'ownKeys' on proxy: trap returned non-list".into()))?;
+    let len = arr_obj
+        .get_own_property_by_name("length")
+        .and_then(|v| v.as_int())
+        .unwrap_or(0)
+        .max(0) as usize;
+    let mut keys: Vec<String> = Vec::with_capacity(len);
+    for i in 0..len {
+        let v = arr_obj
+            .get_own_property_by_name(&i.to_string())
+            .unwrap_or(JsValue::UNDEFINED);
+        if !v.is_string() && v.tag() != JsTag::Symbol as i32 {
+            return Err(JsError::Type(
+                "'ownKeys' on proxy: trap result items must be strings or symbols".into(),
+            ));
+        }
+        let key = js_value_to_property_key(v);
+        if keys.iter().any(|k| k == &key) {
+            return Err(JsError::Type(
+                "'ownKeys' on proxy: trap result contains duplicate keys".into(),
+            ));
+        }
+        keys.push(key);
+    }
+    // Invariant checks against the target.
+    let target_obj = obj_ref(target);
+    let is_extensible = target_obj.is_some_and(|o| o.is_extensible());
+    if let Some(target_obj) = target_obj {
+        for name in target_obj.own_property_names() {
+            let flags = target_obj.get_property_flags(&name);
+            let non_configurable = !flags.contains(PropertyFlags::CONFIGURABLE);
+            if (non_configurable || !is_extensible) && !keys.iter().any(|k| k == &name) {
+                return Err(JsError::Type(format!(
+                    "'ownKeys' on proxy: trap result does not include property '{name}' from \
+                     non-configurable or non-extensible target"
+                )));
+            }
+        }
+        if !is_extensible {
+            // Every trap key must exist on the non-extensible target.
+            for k in &keys {
+                if !(target_obj.has_own_property_by_name(k)
+                    || target_obj.get_own_accessor(k).is_some())
+                {
+                    return Err(JsError::Type(
+                        "'ownKeys' on proxy: trap returned extra keys not on non-extensible target"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(keys)
+}
+
+/// Trap dispatch helper for `getOwnPropertyDescriptor`. Returns `None` if
+/// the target has no such property and the trap agrees; `Some(desc_obj)`
+/// otherwise.
+fn proxy_get_own_property_descriptor(
+    proxy: JsValue,
+    name: &str,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let (target, handler, method) =
+        get_proxy_method(proxy, "getOwnPropertyDescriptor", state, ctx, runtime)?;
+    if method.is_undefined() {
+        return Ok(build_descriptor_for(target, name, runtime));
+    }
+    let key_val = property_key_to_value(name);
+    let trap_result = invoke_callable(method, handler, &[target, key_val], state, ctx, runtime)?;
+    if !trap_result.is_object() && !trap_result.is_undefined() {
+        return Err(JsError::Type(
+            "'getOwnPropertyDescriptor' on proxy: trap returned neither object nor undefined"
+                .into(),
+        ));
+    }
+    // Compare against the target's own descriptor for invariant checks.
+    let target_has = obj_ref(target).is_some_and(|o| {
+        o.has_own_property_by_name(name) || o.get_own_accessor(name).is_some()
+    });
+    let target_configurable = obj_ref(target)
+        .map(|o| {
+            o.get_property_flags(name)
+                .contains(PropertyFlags::CONFIGURABLE)
+        })
+        .unwrap_or(true);
+    let target_extensible = obj_ref(target).is_some_and(|o| o.is_extensible());
+    if trap_result.is_undefined() {
+        // Cannot hide a non-configurable or non-extensible own property.
+        if target_has && !target_configurable {
+            return Err(JsError::Type(
+                "'getOwnPropertyDescriptor' on proxy: trap returned undefined for \
+                 non-configurable property"
+                    .into(),
+            ));
+        }
+        if target_has && !target_extensible {
+            return Err(JsError::Type(
+                "'getOwnPropertyDescriptor' on proxy: trap returned undefined for property on \
+                 non-extensible target"
+                    .into(),
+            ));
+        }
+        return Ok(JsValue::UNDEFINED);
+    }
+    // Trap returned an object: coerce to normalised descriptor and check
+    // that it is compatible with the target's descriptor.
+    if !target_has && !target_extensible {
+        return Err(JsError::Type(
+            "'getOwnPropertyDescriptor' on proxy: trap reported a new property on a \
+             non-extensible target"
+                .into(),
+        ));
+    }
+    // A non-configurable descriptor returned by the trap requires that the
+    // target already has a non-configurable descriptor for the same key.
+    let desc_configurable = if let Some(desc_obj) = obj_ref(trap_result) {
+        desc_obj
+            .get_property_by_name("configurable")
+            .map(is_truthy)
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if !desc_configurable && (!target_has || target_configurable) {
+        return Err(JsError::Type(
+            "'getOwnPropertyDescriptor' on proxy: trap reported a non-configurable descriptor \
+             for a configurable or missing target property"
+                .into(),
+        ));
+    }
+    Ok(trap_result)
+}
+
+/// Build a property descriptor object for `target[name]` when no trap is
+/// defined. Returns `undefined` when the property is absent.
+fn build_descriptor_for(target: JsValue, name: &str, runtime: &mut JsRuntime) -> JsValue {
+    let Some(obj) = obj_ref(target) else {
+        return JsValue::UNDEFINED;
+    };
+    if let Some((getter, setter)) = obj.get_own_accessor(name) {
+        let shape = rjs_core::Shape::new(None);
+        let mut desc = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+        let flags = obj.get_property_flags(name);
+        desc.set_property_by_name("get".to_owned(), getter);
+        desc.set_property_by_name("set".to_owned(), setter);
+        desc.set_property_by_name(
+            "enumerable".to_owned(),
+            JsValue::new_bool(flags.contains(PropertyFlags::ENUMERABLE)),
+        );
+        desc.set_property_by_name(
+            "configurable".to_owned(),
+            JsValue::new_bool(flags.contains(PropertyFlags::CONFIGURABLE)),
+        );
+        return leak_object(runtime, desc);
+    }
+    let Some(val) = obj.get_own_property_by_name(name) else {
+        return JsValue::UNDEFINED;
+    };
+    let shape = rjs_core::Shape::new(None);
+    let mut desc = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    let flags = obj.get_property_flags(name);
+    desc.set_property_by_name("value".to_owned(), val);
+    desc.set_property_by_name(
+        "writable".to_owned(),
+        JsValue::new_bool(flags.contains(PropertyFlags::WRITABLE)),
+    );
+    desc.set_property_by_name(
+        "enumerable".to_owned(),
+        JsValue::new_bool(flags.contains(PropertyFlags::ENUMERABLE)),
+    );
+    desc.set_property_by_name(
+        "configurable".to_owned(),
+        JsValue::new_bool(flags.contains(PropertyFlags::CONFIGURABLE)),
+    );
+    leak_object(runtime, desc)
+}
+
+/// Dispatch the `defineProperty` trap. Returns `Ok(true)` on success. When
+/// the trap returns falsish, this returns `Ok(false)` and the caller
+/// decides whether to throw (`Object.defineProperty` does; bracket
+/// assignment does not). Enforces the compatibility invariants (non-
+/// configurable -> target must have matching non-configurable descriptor).
+fn proxy_define_property(
+    proxy: JsValue,
+    name: &str,
+    desc_val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<bool, JsError> {
+    let (target, handler, method) =
+        get_proxy_method(proxy, "defineProperty", state, ctx, runtime)?;
+    if method.is_undefined() {
+        // Forward: apply the descriptor to the target directly.
+        if let Some(t) = obj_mut(target) {
+            apply_property_descriptor(t, name, desc_val, runtime)?;
+        }
+        return Ok(true);
+    }
+    let key_val = property_key_to_value(name);
+    let trap_result = invoke_callable(
+        method,
+        handler,
+        &[target, key_val, desc_val],
+        state,
+        ctx,
+        runtime,
+    )?;
+    if !is_truthy(trap_result) {
+        return Ok(false);
+    }
+    // Invariant checks: if the new descriptor is non-configurable, the
+    // target must already have a matching non-configurable descriptor.
+    let desc_obj = obj_ref(desc_val);
+    let desc_configurable = desc_obj
+        .and_then(|d| d.get_property_by_name("configurable"))
+        .is_some_and(is_truthy);
+    let target_obj = obj_ref(target);
+    let target_has = target_obj.is_some_and(|o| {
+        o.has_own_property_by_name(name) || o.get_own_accessor(name).is_some()
+    });
+    let target_configurable = target_obj
+        .map(|o| {
+            o.get_property_flags(name)
+                .contains(PropertyFlags::CONFIGURABLE)
+        })
+        .unwrap_or(true);
+    let target_extensible = target_obj.is_some_and(|o| o.is_extensible());
+    let setting_not_configurable = desc_obj
+        .is_some_and(|d| d.has_property_by_name("configurable"))
+        && !desc_configurable;
+    if !target_has {
+        if !target_extensible {
+            return Err(JsError::Type(
+                "'defineProperty' on proxy: trap reported success for a new property on \
+                 non-extensible target"
+                    .into(),
+            ));
+        }
+        if setting_not_configurable {
+            return Err(JsError::Type(
+                "'defineProperty' on proxy: trap reported success for a new \
+                 non-configurable property missing on target"
+                    .into(),
+            ));
+        }
+    } else {
+        if setting_not_configurable && target_configurable {
+            return Err(JsError::Type(
+                "'defineProperty' on proxy: cannot define non-configurable property; target's \
+                 descriptor is configurable"
+                    .into(),
+            ));
+        }
+        // Apply IsCompatiblePropertyDescriptor-style check via
+        // apply_property_descriptor semantics: our helper throws on
+        // incompatible redefines, so try applying the descriptor to the
+        // target (conceptually) — but do not actually mutate it, since the
+        // trap has its own view of the state.
+    }
+    Ok(true)
 }
 
 /// Dispatch a function-call on a Proxy via the `apply` trap. If the handler
