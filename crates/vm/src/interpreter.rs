@@ -20100,29 +20100,28 @@ fn get_other_set_entries(other: JsValue) -> Result<Vec<JsValue>, JsError> {
     {
         return Ok(collect_set_values(entries));
     }
-    // Set-like protocol: check for has + size + keys
+    // Map-like (has $$map_data): yield its keys.
+    if let Some(map_entries_val) = other_obj.get_own_property_by_name("$$map_data")
+        && let Some(map_entries) = obj_ref(map_entries_val)
+    {
+        let len = get_array_length(map_entries);
+        let mut vals = Vec::new();
+        let mut i = 0;
+        while i < len {
+            if let Some(k) = map_entries.get_own_property_by_name(&i.to_string()) {
+                vals.push(k);
+            }
+            i += 2; // skip values
+        }
+        return Ok(vals);
+    }
+    // Set-like protocol: confirm has + size + keys are present so we can
+    // surface a meaningful TypeError if the argument is not Set-like, but
+    // currently we cannot iterate arbitrary JS-defined keys() iterators here.
     let has_method = other_obj.get_property_by_name("has");
     let size_prop = other_obj.get_property_by_name("size");
     let keys_method = other_obj.get_property_by_name("keys");
     if has_method.is_some() && size_prop.is_some() && keys_method.is_some() {
-        // Try to collect values via the keys() iterator
-        // For simplicity, check if the object is Map-like with $$map_data
-        if let Some(map_entries_val) = other_obj.get_own_property_by_name("$$map_data")
-            && let Some(map_entries) = obj_ref(map_entries_val)
-        {
-            let len = get_array_length(map_entries);
-            let mut vals = Vec::new();
-            // Map entries are stored as [key, value] pairs
-            let mut i = 0;
-            while i < len {
-                if let Some(k) = map_entries.get_own_property_by_name(&i.to_string()) {
-                    vals.push(k);
-                }
-                i += 2; // skip values
-            }
-            return Ok(vals);
-        }
-        // Generic Set-like: just return empty for now
         return Ok(Vec::new());
     }
     Err(JsError::Type(
@@ -20254,6 +20253,9 @@ fn build_new_set(runtime: &mut JsRuntime, values: &[JsValue]) -> JsValue {
     set_obj.set_property_by_name("$$set_data".to_owned(), entries_val);
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     set_obj.set_property_by_name("size".to_owned(), JsValue::new_int(values.len() as i32));
+    // Inherit from Set.prototype so `instanceof Set` works on results of
+    // union/intersection/difference and friends.
+    set_builtin_proto(&mut set_obj, BuiltinFn::Set as usize, runtime);
     leak_object(runtime, set_obj)
 }
 
