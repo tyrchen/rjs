@@ -6442,7 +6442,7 @@ fn dispatch_method(
         // Function.prototype.call / apply / bind / toString
         MethodId::FunctionCall => dispatch_function_call(receiver, args, state, ctx, runtime),
         MethodId::FunctionApply => dispatch_function_apply(receiver, args, state, ctx, runtime),
-        MethodId::FunctionBind => dispatch_function_bind(receiver, args, runtime),
+        MethodId::FunctionBind => dispatch_function_bind(receiver, args, state, runtime),
         MethodId::FunctionToString => dispatch_function_to_string(receiver),
         // JSON static methods
         MethodId::JsonParse => dispatch_json_parse(runtime, args, state, ctx),
@@ -6593,6 +6593,7 @@ fn extract_apply_args(args_array: JsValue) -> Vec<JsValue> {
 fn dispatch_function_bind(
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     // Step 2: If IsCallable(Target) is false, throw a TypeError.
@@ -6609,8 +6610,43 @@ fn dispatch_function_bind(
         receiver,
         this_arg,
         &partial_args,
+        state,
         runtime,
     ))
+}
+
+/// Resolve the textual `name` and numeric `length` of a callable for use by
+/// `Function.prototype.bind` (which derives the bound function's metadata from
+/// the target). Falls back to empty/0 for unknown callables.
+fn callable_name_and_length(target: JsValue, state: &VmState<'_>) -> (String, i32) {
+    if target.tag() == JsTag::FunctionBytecode as i32 {
+        let idx = target.as_ptr().map_or(0, |p| p as usize);
+        let name_v = resolve_function_name(idx, state);
+        let len_v = resolve_function_length(idx, state);
+        let name = if name_v.is_string() {
+            methods::js_value_to_rust_string(name_v)
+        } else {
+            String::new()
+        };
+        let length = len_v.as_int().unwrap_or(0);
+        return (name, length);
+    }
+    if target.is_object()
+        && let Some(ptr) = target.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        let name = obj
+            .get_own_property_by_name("name")
+            .filter(|v| v.is_string())
+            .map(methods::js_value_to_rust_string)
+            .unwrap_or_default();
+        let length = obj
+            .get_own_property_by_name("length")
+            .and_then(|v| v.as_int())
+            .unwrap_or(0);
+        return (name, length);
+    }
+    (String::new(), 0)
 }
 
 /// Create a bound function object with `$$bound_target`, `$$bound_this`, and
@@ -6619,8 +6655,11 @@ fn create_bound_function(
     target: JsValue,
     this_arg: JsValue,
     partial_args: &[JsValue],
+    state: &VmState<'_>,
     runtime: &mut JsRuntime,
 ) -> JsValue {
+    let (target_name, target_length) = callable_name_and_length(target, state);
+
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
     obj.set_property_by_name("$$bound_target".to_owned(), target);
@@ -6641,12 +6680,24 @@ fn create_bound_function(
     let args_val = leak_object(runtime, args_obj);
     obj.set_property_by_name("$$bound_args".to_owned(), args_val);
 
-    // Set name = "bound <original>" and length = max(0, original.length - partial.length)
-    let name = make_string_value("bound ");
-    obj.set_property_by_name("name".to_owned(), name);
+    // SetFunctionName: prepend "bound " to the target's name.
+    let bound_name = if target_name.is_empty() {
+        "bound ".to_owned()
+    } else {
+        format!("bound {target_name}")
+    };
+    let non_enum_conf =
+        PropertyFlags::from_raw(PropertyFlags::CONFIGURABLE.bits());
+    obj.set_property_with_flags("name".to_owned(), make_string_value(&bound_name), non_enum_conf);
+
+    // SetFunctionLength: max(0, target.length - bound_args.len()).
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let bound_length = JsValue::new_int(0);
-    obj.set_property_by_name("length".to_owned(), bound_length);
+    let bound_length = (target_length - partial_args.len() as i32).max(0);
+    obj.set_property_with_flags(
+        "length".to_owned(),
+        JsValue::new_int(bound_length),
+        non_enum_conf,
+    );
 
     // Bound functions inherit from Function.prototype per spec
     set_builtin_proto(&mut obj, BuiltinFn::Function as usize, runtime);
