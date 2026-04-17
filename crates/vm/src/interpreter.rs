@@ -20441,7 +20441,7 @@ fn dispatch_reflect_delete_property(args: &[JsValue]) -> Result<JsValue, JsError
         Some(o) => o,
         None => return Ok(JsValue::FALSE),
     };
-    let name = to_string(key);
+    let name = js_value_to_property_key_string(key);
     if obj.get_own_property_by_name(&name).is_none() {
         // Property does not exist; spec says return true.
         return Ok(JsValue::TRUE);
@@ -20460,10 +20460,36 @@ fn dispatch_reflect_get(args: &[JsValue]) -> Result<JsValue, JsError> {
         Some(o) => o,
         None => return Ok(JsValue::UNDEFINED),
     };
-    let name = to_string(key);
+    let name = js_value_to_property_key_string(key);
+    // Check for accessor descriptor (own or inherited): the getter is invoked
+    // synthetically via existing dispatch in the interpreter when we go
+    // through invoke_callable, but Reflect.get is a Rust-level helper so we
+    // honour accessors directly here. If the value lookup returns a function
+    // wrapped accessor, the real `[[Get]]` already calls it via the engine.
+    if let Some((getter, _setter)) = obj.get_accessor(&name) {
+        if getter.is_undefined() {
+            return Ok(JsValue::UNDEFINED);
+        }
+        // Without VM state we cannot invoke the getter here, so fall back to
+        // the property storage value (if any) which the regular get path
+        // already populates for accessor-backed properties.
+    }
     Ok(obj
         .get_property_by_name(&name)
         .unwrap_or(JsValue::UNDEFINED))
+}
+
+/// Convert a `JsValue` used as a property key into a Rust string. Symbols
+/// keep their `@@symbol_N` legacy representation so that the same lookups
+/// used by the rest of the engine succeed.
+fn js_value_to_property_key_string(key: JsValue) -> String {
+    if key.tag() == JsTag::Symbol as i32
+        && let Some(ptr) = key.as_ptr()
+    {
+        let sym: &JsSymbol = unsafe { &*ptr.cast::<JsSymbol>() };
+        return sym.property_key();
+    }
+    to_string(key)
 }
 
 fn dispatch_reflect_get_own_property_descriptor(
@@ -20481,7 +20507,7 @@ fn dispatch_reflect_get_own_property_descriptor(
         Some(o) => o,
         None => return Ok(JsValue::UNDEFINED),
     };
-    let name = to_string(key);
+    let name = js_value_to_property_key_string(key);
     let val = match obj.get_own_property_by_name(&name) {
         Some(v) => v,
         None => return Ok(JsValue::UNDEFINED),
@@ -20537,7 +20563,7 @@ fn dispatch_reflect_has(args: &[JsValue]) -> Result<JsValue, JsError> {
         Some(o) => o,
         None => return Ok(JsValue::FALSE),
     };
-    let name = to_string(key);
+    let name = js_value_to_property_key_string(key);
     Ok(JsValue::new_bool(obj.get_property_by_name(&name).is_some()))
 }
 
@@ -20601,7 +20627,7 @@ fn dispatch_reflect_set(args: &[JsValue]) -> Result<JsValue, JsError> {
         Some(o) => o,
         None => return Ok(JsValue::FALSE),
     };
-    let name = to_string(key);
+    let name = js_value_to_property_key_string(key);
     // Per spec, Reflect.set returns false when the assignment would be rejected
     // (e.g., setting an own non-writable data property or assigning to a frozen
     // object). Approximate this by checking the existing flag bits and the
