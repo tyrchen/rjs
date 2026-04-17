@@ -4959,6 +4959,14 @@ fn exec_typeof(state: &mut VmState<'_>) -> Result<(), JsError> {
                 } else if obj.has_own_property_by_name(PROXY_REVOKER) {
                     // Revoker closures from Proxy.revocable report as "function".
                     "function"
+                } else if obj.has_own_property_by_name("$$resolver_kind")
+                    || obj.has_own_property_by_name("$$comb_handler_coord")
+                    || obj.has_own_property_by_name("$$capability_exec_ptr")
+                {
+                    // Internal callable helper objects: executor, resolvers,
+                    // combinator handlers — observable to user code as
+                    // functions (e.g. `typeof executor === 'function'`).
+                    "function"
                 } else {
                     "object"
                 }
@@ -6411,10 +6419,13 @@ fn dispatch_method(
         MethodId::StringFromCharCode => dispatch_string_from_char_code(args),
         MethodId::StringFromCodePoint => dispatch_string_from_code_point(args),
         MethodId::StringRaw => dispatch_string_raw(runtime, args),
-        MethodId::PromiseResolve => Ok(promise_create_resolved(
-            runtime,
+        MethodId::PromiseResolve => dispatch_promise_static_resolve(
+            receiver,
             args.first().copied().unwrap_or(JsValue::UNDEFINED),
-        )),
+            state,
+            ctx,
+            runtime,
+        ),
         MethodId::PromiseReject => Ok(promise_create_rejected(
             runtime,
             args.first().copied().unwrap_or(JsValue::UNDEFINED),
@@ -19088,6 +19099,36 @@ fn promise_create_resolved(runtime: &mut JsRuntime, value: JsValue) -> JsValue {
     promise
 }
 
+/// `Promise.resolve(x)` — spec §27.2.4.7: if `x.constructor === this`, return
+/// `x` unchanged; otherwise construct a new capability via `this` and resolve
+/// it with `x`.
+fn dispatch_promise_static_resolve(
+    receiver: JsValue,
+    value: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Step 1: If Type(C) is not Object, throw TypeError.
+    if !receiver.is_object() && receiver.tag() != JsTag::FunctionBytecode as i32 {
+        return Err(JsError::Type("Promise.resolve: `this` is not an object".into()));
+    }
+    // Step 2: If IsPromise(x), check if x.constructor === this.
+    if let Some(obj) = obj_ref(value)
+        && promise_state_ptr(value).is_some()
+    {
+        let ctor = obj.get_property_by_name("constructor").unwrap_or(JsValue::UNDEFINED);
+        if same_value(ctor, receiver) {
+            return Ok(value);
+        }
+    }
+    // Step 3: Create a new promise capability and resolve with x.
+    let (promise, resolve_fn, _reject_fn) =
+        new_promise_capability(receiver, state, ctx, runtime)?;
+    invoke_callable(resolve_fn, JsValue::UNDEFINED, &[value], state, ctx, runtime)?;
+    Ok(promise)
+}
+
 /// Create a promise that is already rejected with `reason`.
 fn promise_create_rejected(runtime: &mut JsRuntime, reason: JsValue) -> JsValue {
     let promise = new_pending_promise(runtime);
@@ -19240,14 +19281,10 @@ fn dispatch_promise_catch(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    // Spec §27.2.5.1: `Return ? Invoke(promise, "then", « undefined, onRejected »).`
+    // Invoke respects user-overridden `.then`.
     let on_rejected = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    dispatch_promise_then(
-        receiver,
-        &[JsValue::UNDEFINED, on_rejected],
-        state,
-        ctx,
-        runtime,
-    )
+    invoke_promise_then(receiver, JsValue::UNDEFINED, on_rejected, state, ctx, runtime)
 }
 
 fn dispatch_promise_finally(
@@ -19260,21 +19297,20 @@ fn dispatch_promise_finally(
     // Simplified finally: run handler best-effort via then with passthrough.
     // This is a pragmatic approximation of `Promise.prototype.finally`: the
     // result promise resolves/rejects with the same value as the source, and
-    // the handler is invoked when the source settles.
+    // the handler is invoked when the source settles. Goes through `Invoke`
+    // so user-overridden `.then` is respected.
     let handler = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !is_callable(handler) {
-        return dispatch_promise_then(
+        return invoke_promise_then(
             receiver,
-            &[JsValue::UNDEFINED, JsValue::UNDEFINED],
+            JsValue::UNDEFINED,
+            JsValue::UNDEFINED,
             state,
             ctx,
             runtime,
         );
     }
-    // Attach the handler to both fulfill and reject paths. We reuse `.then`
-    // with the same handler for both slots; the handler's return value is
-    // ignored by our simplified wiring (passthrough of the original value).
-    dispatch_promise_then(receiver, &[handler, handler], state, ctx, runtime)
+    invoke_promise_then(receiver, handler, handler, state, ctx, runtime)
 }
 
 fn dispatch_promise_all(
@@ -19629,7 +19665,7 @@ fn get_own_or_inherited_prop(
 }
 
 /// Invoke `p.then(onf, onr)` via property lookup + call, supporting
-/// subclasses that override `.then`.
+/// subclasses and thenables that override `.then`.
 fn invoke_promise_then(
     p: JsValue,
     onf: JsValue,
@@ -19638,16 +19674,20 @@ fn invoke_promise_then(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    // Fast path: real promises call the built-in `then`.
+    // Per spec, `Invoke` begins with `ToObject` — null/undefined throw.
+    if p.is_null_or_undefined() {
+        return Err(JsError::Type("cannot invoke `then` on null or undefined".into()));
+    }
+    // Spec calls `Invoke(p, "then", ...)` which respects user-overridden `.then`.
+    let then_fn = get_own_or_inherited_prop(p, "then", state, ctx, runtime)?;
+    if !then_fn.is_undefined() && is_callable(then_fn) {
+        return invoke_callable(then_fn, p, &[onf, onr], state, ctx, runtime);
+    }
+    // Fall back to built-in then for real promises without override.
     if promise_state_ptr(p).is_some() {
         return dispatch_promise_then(p, &[onf, onr], state, ctx, runtime);
     }
-    // Subclass / thenable path: look up `.then`.
-    let then_fn = get_own_or_inherited_prop(p, "then", state, ctx, runtime)?;
-    if !is_callable(then_fn) {
-        return Err(JsError::Type("promise is not a thenable".into()));
-    }
-    invoke_callable(then_fn, p, &[onf, onr], state, ctx, runtime)
+    Err(JsError::Type("promise is not a thenable".into()))
 }
 
 /// Gather iterable items for Promise.all/race/etc. Throws on non-iterable
