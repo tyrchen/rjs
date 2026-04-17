@@ -4962,6 +4962,7 @@ fn exec_typeof(state: &mut VmState<'_>) -> Result<(), JsError> {
                 } else if obj.has_own_property_by_name("$$resolver_kind")
                     || obj.has_own_property_by_name("$$comb_handler_coord")
                     || obj.has_own_property_by_name("$$capability_exec_ptr")
+                    || obj.has_own_property_by_name("$$then_wrap_handler")
                 {
                     // Internal callable helper objects: executor, resolvers,
                     // combinator handlers — observable to user code as
@@ -5543,6 +5544,10 @@ fn dispatch_any_callable(
         state.stack.push(r?);
         return Ok(());
     }
+    if let Some(r) = try_call_then_wrapper(func_val, &args, state, ctx, runtime) {
+        state.stack.push(r?);
+        return Ok(());
+    }
     // Promise capability executor: captures resolve/reject args.
     if let Some(r) = try_call_capability_executor(func_val, &args) {
         state.stack.push(r?);
@@ -5658,6 +5663,10 @@ fn exec_call(
         return Ok(());
     }
     if let Some(r) = try_call_combinator_handler(func_val, &args, state, ctx, runtime) {
+        state.stack.push(r?);
+        return Ok(());
+    }
+    if let Some(r) = try_call_then_wrapper(func_val, &args, state, ctx, runtime) {
         state.stack.push(r?);
         return Ok(());
     }
@@ -18979,6 +18988,10 @@ fn is_callable(val: JsValue) -> bool {
         if obj.has_own_property_by_name("$$capability_exec_ptr") {
             return true;
         }
+        // Then-wrapper objects for subclass `.then` piping.
+        if obj.has_own_property_by_name("$$then_wrap_handler") {
+            return true;
+        }
     }
     false
 }
@@ -19021,10 +19034,11 @@ fn promise_settle(runtime: &mut JsRuntime, promise: JsValue, value: JsValue, is_
 /// Resolve a promise with `value`, honoring thenables and promise chains per
 /// the ECMAScript `PromiseResolveThenableJob` / `ResolvePromise` algorithm.
 fn promise_resolve(runtime: &mut JsRuntime, promise: JsValue, value: JsValue) {
-    // Self-resolution is a TypeError per spec.
+    // Self-resolution is a TypeError per spec §27.2.1.3.2 step 6.
     if value.is_object() && value == promise {
-        let msg = methods::make_string_value("Chaining cycle detected for promise");
-        promise_settle(runtime, promise, msg, false);
+        let msg = make_string_value("Chaining cycle detected for promise");
+        let err = create_error_object(runtime, BuiltinFn::TypeError as usize, &[msg]);
+        promise_settle(runtime, promise, err, false);
         return;
     }
     // Resolving with another promise: attach passthrough reactions.
@@ -19236,6 +19250,9 @@ fn invoke_callable(
     if let Some(result) = try_call_combinator_handler(func, args, state, ctx, runtime) {
         return result;
     }
+    if let Some(result) = try_call_then_wrapper(func, args, state, ctx, runtime) {
+        return result;
+    }
     if let Some(result) = try_call_capability_executor(func, args) {
         return result;
     }
@@ -19260,18 +19277,141 @@ fn invoke_callable(
 fn dispatch_promise_then(
     receiver: JsValue,
     args: &[JsValue],
-    _state: &mut VmState<'_>,
-    _ctx: &mut JsContext,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    // Spec §27.2.5.4 Promise.prototype.then:
+    //   1. Let promise be the this value.
+    //   2. If IsPromise(promise) is false, throw a TypeError.
+    //   3. Let C be SpeciesConstructor(promise, %Promise%).
+    //   4. Let resultCapability be NewPromiseCapability(C).
+    //   5. Return PerformPromiseThen(promise, onFulfilled, onRejected, resultCapability).
+    if promise_state_ptr(receiver).is_none() {
+        return Err(JsError::Type(
+            "Promise.prototype.then called on non-Promise".into(),
+        ));
+    }
     let on_fulfilled = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let on_rejected = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    Ok(promise_then_attach(
-        runtime,
-        receiver,
-        on_fulfilled,
-        on_rejected,
-    ))
+    let species = species_constructor(receiver, BuiltinFn::Promise, state, ctx, runtime)?;
+    // Fast-path: if the species is the built-in Promise, use internal wiring.
+    if is_promise_ctor(species) {
+        return Ok(promise_then_attach(
+            runtime,
+            receiver,
+            on_fulfilled,
+            on_rejected,
+        ));
+    }
+    // Subclass path: build a capability via C and attach passthrough reactions.
+    let (result, resolve_fn, reject_fn) = new_promise_capability(species, state, ctx, runtime)?;
+    // Wrap handlers so their result settles the capability.
+    let wrapped_fulfill =
+        make_then_wrapper(runtime, resolve_fn, reject_fn, on_fulfilled, true);
+    let wrapped_reject =
+        make_then_wrapper(runtime, resolve_fn, reject_fn, on_rejected, false);
+    let _ = promise_then_attach(runtime, receiver, wrapped_fulfill, wrapped_reject);
+    Ok(result)
+}
+
+/// `SpeciesConstructor(O, defaultCtor)` — spec §7.3.22. Reads `O.constructor`;
+/// if undefined, returns `defaultCtor`. If the constructor is not an object,
+/// throws TypeError. Then reads `constructor[Symbol.species]`; if null/
+/// undefined, returns `defaultCtor`. Otherwise returns the species (must be a
+/// constructor).
+fn species_constructor(
+    obj: JsValue,
+    default_ctor: BuiltinFn,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let default_val = make_builtin_fn_value(default_ctor);
+    if !obj.is_object() {
+        return Ok(default_val);
+    }
+    let ctor = get_own_or_inherited_prop(obj, "constructor", state, ctx, runtime)?;
+    if ctor.is_undefined() {
+        return Ok(default_val);
+    }
+    if !ctor.is_object() && ctor.tag() != JsTag::FunctionBytecode as i32 {
+        return Err(JsError::Type("constructor is not an object".into()));
+    }
+    let species_key = format!("@@symbol_{SYM_SPECIES}");
+    let species = get_own_or_inherited_prop(ctor, &species_key, state, ctx, runtime)?;
+    if species.is_null_or_undefined() {
+        return Ok(default_val);
+    }
+    if !is_constructor(species) {
+        return Err(JsError::Type("species is not a constructor".into()));
+    }
+    Ok(species)
+}
+
+/// Create a one-shot wrapper for a `.then` handler that feeds its return value
+/// into the capability pair via `resolve`/`reject`.
+fn make_then_wrapper(
+    runtime: &mut JsRuntime,
+    resolve_fn: JsValue,
+    reject_fn: JsValue,
+    handler: JsValue,
+    is_fulfill: bool,
+) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    obj.set_property_by_name("$$then_wrap_resolve".to_owned(), resolve_fn);
+    obj.set_property_by_name("$$then_wrap_reject".to_owned(), reject_fn);
+    obj.set_property_by_name("$$then_wrap_handler".to_owned(), handler);
+    obj.set_property_by_name(
+        "$$then_wrap_is_fulfill".to_owned(),
+        JsValue::new_int(i32::from(is_fulfill)),
+    );
+    leak_object(runtime, obj)
+}
+
+/// If `func` is a then-wrapper object, invoke the handler (if callable) and
+/// pipe the result into the capability's resolve/reject pair.
+fn try_call_then_wrapper(
+    func: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Option<Result<JsValue, JsError>> {
+    if !func.is_object() {
+        return None;
+    }
+    let ptr = func.as_ptr()?.cast::<JsObject>();
+    let obj: &JsObject = unsafe { &*ptr };
+    let resolve_fn = obj.get_own_property_by_name("$$then_wrap_resolve")?;
+    let reject_fn = obj.get_own_property_by_name("$$then_wrap_reject")?;
+    let handler = obj.get_own_property_by_name("$$then_wrap_handler")?;
+    let is_fulfill = obj
+        .get_own_property_by_name("$$then_wrap_is_fulfill")?
+        .as_int()?
+        == 1;
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    // If no handler, passthrough fulfill / rethrow reject.
+    if !is_callable(handler) {
+        if is_fulfill {
+            let _ = invoke_callable(resolve_fn, JsValue::UNDEFINED, &[value], state, ctx, runtime);
+        } else {
+            let _ = invoke_callable(reject_fn, JsValue::UNDEFINED, &[value], state, ctx, runtime);
+        }
+        return Some(Ok(JsValue::UNDEFINED));
+    }
+    match invoke_callable(handler, JsValue::UNDEFINED, &[value], state, ctx, runtime) {
+        Ok(result) => {
+            let _ = invoke_callable(resolve_fn, JsValue::UNDEFINED, &[result], state, ctx, runtime);
+        }
+        Err(e) => {
+            let reason = js_error_to_value(runtime, &e);
+            let _ =
+                invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime);
+        }
+    }
+    Some(Ok(JsValue::UNDEFINED))
 }
 
 fn dispatch_promise_catch(
