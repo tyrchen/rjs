@@ -9671,24 +9671,55 @@ fn dispatch_array_last_index_of(
 ) -> Result<JsValue, JsError> {
     let search = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let (_total_len, elements) =
-        collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let raw_len = get_array_length_with_accessors(obj, receiver, state, ctx, runtime)?;
+    if raw_len <= 0 {
+        return Ok(JsValue::new_int(-1));
+    }
+    let len = raw_len.max(0);
     let from = if args.len() >= 2 {
         let raw = value_to_number(args[1]);
+        if raw.is_nan() {
+            return Ok(JsValue::new_int(-1));
+        }
         #[allow(clippy::cast_possible_truncation)]
         let idx = raw as i32;
         if idx < 0 {
-            (elements.len() as i32 + idx).max(-1)
+            len + idx
         } else {
-            idx.min(elements.len() as i32 - 1)
+            idx.min(len - 1)
         }
     } else {
-        elements.len() as i32 - 1
+        len - 1
     };
+    if from < 0 {
+        return Ok(JsValue::new_int(-1));
+    }
+
+    const MAX_ITERATE: i32 = 1 << 16;
+    if len > MAX_ITERATE {
+        let mut indices: Vec<i32> = obj
+            .own_property_names()
+            .iter()
+            .filter_map(|n| n.parse::<i32>().ok())
+            .filter(|&i| i >= 0 && i <= from)
+            .collect();
+        indices.sort_unstable_by(|a, b| b.cmp(a));
+        for i in indices {
+            let name = i.to_string();
+            let val =
+                get_object_property_with_accessors(obj, receiver, &name, state, ctx, runtime)?;
+            if strict_equal(val, search) {
+                return Ok(JsValue::new_int(i));
+            }
+        }
+        return Ok(JsValue::new_int(-1));
+    }
 
     for i in (0..=from).rev() {
-        if let Some(val) = elements[i as usize] {
+        let name = i.to_string();
+        if obj.has_property_by_name(&name) {
+            let val =
+                get_object_property_with_accessors(obj, receiver, &name, state, ctx, runtime)?;
             if strict_equal(val, search) {
                 return Ok(JsValue::new_int(i));
             }
