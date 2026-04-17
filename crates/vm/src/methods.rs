@@ -2334,6 +2334,14 @@ fn object_to_string(val: JsValue) -> String {
             )
             .unwrap_or_else(|| "Invalid Date".to_owned());
         }
+        // Honor Symbol.toStringTag (well-known symbol id 5) so that
+        // String(new Map()) returns "[object Map]" etc.
+        if let Some(tag_val) = obj.get_property_by_name("@@symbol_5")
+            && tag_val.is_string()
+        {
+            let tag = value_to_string(tag_val);
+            return format!("[object {tag}]");
+        }
     }
     "[object Object]".to_owned()
 }
