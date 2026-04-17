@@ -2823,6 +2823,16 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
 
 /// Resolve a property access on a built-in function (e.g., `Object.keys`).
 fn resolve_builtin_object_prop(builtin_id: usize, name: &str) -> Option<JsValue> {
+    // Symbol.toStringTag on namespace-style builtins (Math, JSON, Reflect)
+    // takes precedence so that `Reflect[Symbol.toStringTag]` resolves before
+    // we delegate to the family-specific resolver (which would otherwise
+    // return None and short-circuit the lookup).
+    if name == format!("@@symbol_{SYM_TO_STRING_TAG}") {
+        let tag = builtin_to_string_tag(builtin_id);
+        if !tag.is_empty() && tag != "Function" {
+            return Some(make_string_value(tag));
+        }
+    }
     if builtin_id == BuiltinFn::Object as usize {
         return resolve_object_static(name);
     }
