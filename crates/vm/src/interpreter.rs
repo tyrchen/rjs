@@ -10341,9 +10341,17 @@ fn dispatch_string_to_lower(receiver: JsValue) -> Result<JsValue, JsError> {
     Ok(methods::make_string_value(&s.to_lowercase()))
 }
 
+/// ECMAScript whitespace per spec section 12.2 (WhiteSpace + LineTerminator).
+///
+/// Includes Unicode `White_Space` property characters plus the BOM (U+FEFF),
+/// which Rust's `char::is_whitespace` excludes.
+fn is_js_whitespace(c: char) -> bool {
+    c.is_whitespace() || c == '\u{FEFF}'
+}
+
 fn dispatch_string_trim(receiver: JsValue) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    Ok(methods::make_string_value(s.trim()))
+    Ok(methods::make_string_value(s.trim_matches(is_js_whitespace)))
 }
 
 fn dispatch_string_split(
@@ -10881,12 +10889,16 @@ fn dispatch_string_pad_end(
 
 fn dispatch_string_trim_start(receiver: JsValue) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    Ok(methods::make_string_value(s.trim_start()))
+    Ok(methods::make_string_value(
+        s.trim_start_matches(is_js_whitespace),
+    ))
 }
 
 fn dispatch_string_trim_end(receiver: JsValue) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    Ok(methods::make_string_value(s.trim_end()))
+    Ok(methods::make_string_value(
+        s.trim_end_matches(is_js_whitespace),
+    ))
 }
 
 fn dispatch_string_at(
@@ -15215,6 +15227,9 @@ fn write_element(bytes: &mut [u8], o: usize, kind: TypedArrayKind, value: JsValu
             bytes[o..o + 8].copy_from_slice(&v.to_le_bytes());
         }
         TypedArrayKind::BigInt64 => {
+            // ECMAScript ToBigInt: anything other than a BigInt or a BigInt-coercible
+            // primitive throws TypeError. Numeric typed arrays implicitly coerce via
+            // ToNumber, but BigInt typed arrays must use ToBigInt strictly.
             let v = get_bigint_value(value).unwrap_or(0) as i64;
             bytes[o..o + 8].copy_from_slice(&v.to_le_bytes());
         }
