@@ -15727,11 +15727,7 @@ fn construct_typed_array(
         }
         // new TypedArray(typedArray) — copy from another TypedArray
         if inner.has_own_property_by_name("$$is_typed_array") {
-            #[allow(clippy::cast_sign_loss)]
-            let src_len = inner
-                .get_own_property_by_name("$$length")
-                .and_then(|v| v.as_int())
-                .unwrap_or(0) as usize;
+            let src_len = typed_array_effective_length(inner);
             let byte_length = src_len.saturating_mul(elem_size);
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             let buffer = construct_array_buffer(runtime, &[JsValue::new_int(byte_length as i32)])?;
@@ -16197,11 +16193,9 @@ fn ta_info(receiver: JsValue) -> Result<(&'static JsObject, TypedArrayKind, usiz
     #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
     let kind = TypedArrayKind::from_u8(kind_raw as u8)
         .ok_or_else(|| JsError::Type("invalid typed array kind".into()))?;
-    #[allow(clippy::cast_sign_loss)]
-    let length = obj
-        .get_own_property_by_name("$$length")
-        .and_then(|v| v.as_int())
-        .unwrap_or(0) as usize;
+    // Use the effective length so resizable-buffer views and
+    // out-of-bounds fixed views report the current length.
+    let length = typed_array_effective_length(obj);
     Ok((obj, kind, length))
 }
 
@@ -16240,11 +16234,7 @@ fn dispatch_ta_set(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsErr
     if let Some(src_obj) = obj_ref(source) {
         if src_obj.has_own_property_by_name("$$is_typed_array") {
             // Source is a typed array
-            #[allow(clippy::cast_sign_loss)]
-            let src_len = src_obj
-                .get_own_property_by_name("$$length")
-                .and_then(|v| v.as_int())
-                .unwrap_or(0) as usize;
+            let src_len = typed_array_effective_length(src_obj);
             if offset + src_len > length {
                 return Err(JsError::Range("source is too large".into()));
             }
@@ -17122,11 +17112,7 @@ fn dispatch_ta_from(
     let mut values = Vec::new();
     if let Some(src_obj) = obj_ref(source) {
         if src_obj.has_own_property_by_name("$$is_typed_array") {
-            #[allow(clippy::cast_sign_loss)]
-            let src_len = src_obj
-                .get_own_property_by_name("$$length")
-                .and_then(|v| v.as_int())
-                .unwrap_or(0) as usize;
+            let src_len = typed_array_effective_length(src_obj);
             for i in 0..src_len {
                 values.push(read_typed_array_element(src_obj, i).unwrap_or(JsValue::UNDEFINED));
             }
@@ -20414,10 +20400,8 @@ fn builtin_iter_next(runtime: &mut JsRuntime, iter: JsValue, kind: i32) -> JsVal
                 Some(o) => o,
                 None => return make_iter_result(runtime, JsValue::UNDEFINED, true),
             };
-            let len = target_obj
-                .get_own_property_by_name("$$length")
-                .and_then(|v| v.as_int())
-                .unwrap_or(0);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let len = typed_array_effective_length(target_obj) as i32;
             if index >= len {
                 return make_iter_result(runtime, JsValue::UNDEFINED, true);
             }
