@@ -15197,12 +15197,16 @@ fn dispatch_arraybuffer_detached(receiver: JsValue) -> Result<JsValue, JsError> 
 }
 
 fn dispatch_arraybuffer_resize(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    if !receiver.is_object() {
+        return Err(JsError::Type(
+            "ArrayBuffer.prototype.resize called on non-object".into(),
+        ));
+    }
     let obj_ptr = receiver
         .as_ptr()
         .ok_or_else(|| JsError::Type("ArrayBuffer.prototype.resize called on non-object".into()))?;
-    // Safety: ArrayBuffer receivers are always `JsObject` pointers owned by
-    // the runtime heap; the shared reference here is released before we take
-    // the mutable reference below.
+    // Safety: `receiver.is_object()` guarantees the pointer targets a
+    // live `JsObject` on the runtime heap.
     let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
     if !obj.has_own_property_by_name("$$is_array_buffer") {
         return Err(JsError::Type(
@@ -15256,11 +15260,16 @@ fn dispatch_arraybuffer_transfer(
     args: &[JsValue],
     to_fixed: bool,
 ) -> Result<JsValue, JsError> {
+    if !receiver.is_object() {
+        return Err(JsError::Type(
+            "ArrayBuffer.prototype.transfer called on non-object".into(),
+        ));
+    }
     let obj_ptr = receiver.as_ptr().ok_or_else(|| {
         JsError::Type("ArrayBuffer.prototype.transfer called on non-object".into())
     })?;
-    // Safety: ArrayBuffer receivers are always `JsObject` pointers owned by
-    // the runtime heap.
+    // Safety: `receiver.is_object()` guarantees the pointer targets a
+    // live `JsObject` on the runtime heap.
     let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
     if !obj.has_own_property_by_name("$$is_array_buffer") {
         return Err(JsError::Type(
