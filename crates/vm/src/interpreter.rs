@@ -9783,22 +9783,42 @@ fn dispatch_array_concat(
     args: &[JsValue],
 ) -> Result<JsValue, JsError> {
     let obj = receiver_as_object(receiver)?;
-    let mut result = collect_array_elements(obj);
-
+    // Spec §23.1.3.1: construct the result by iterating [O, ...args], and for
+    // each item, check IsConcatSpreadable. Arrays are spreadable by default;
+    // other objects may opt in via Symbol.isConcatSpreadable.
+    let mut result: Vec<JsValue> = Vec::new();
+    // First, the receiver O.
+    if is_concat_spreadable(obj) {
+        result.extend_from_slice(&collect_array_elements(obj));
+    } else {
+        result.push(receiver);
+    }
     for arg in args {
         if arg.is_object()
             && let Some(arg_ptr) = arg.as_ptr()
         {
             let arg_obj: &JsObject = unsafe { &*arg_ptr.cast::<JsObject>() };
-            if arg_obj.class_id() == rjs_core::CLASS_ARRAY {
-                let elems = collect_array_elements(arg_obj);
-                result.extend_from_slice(&elems);
+            if is_concat_spreadable(arg_obj) {
+                result.extend_from_slice(&collect_array_elements(arg_obj));
                 continue;
             }
         }
         result.push(*arg);
     }
     Ok(build_array_from_vec(runtime, &result))
+}
+
+/// Spec §23.1.3.1.1 IsConcatSpreadable: arrays are spreadable by default,
+/// and any object may opt in via `@@isConcatSpreadable`.
+fn is_concat_spreadable(obj: &JsObject) -> bool {
+    let key = format!("@@symbol_{SYM_IS_CONCAT_SPREADABLE}");
+    if let Some(v) = obj.get_property_by_name(&key) {
+        if v.is_undefined() {
+            return obj.class_id() == rjs_core::CLASS_ARRAY;
+        }
+        return is_truthy(v);
+    }
+    obj.class_id() == rjs_core::CLASS_ARRAY
 }
 
 fn dispatch_array_every(
