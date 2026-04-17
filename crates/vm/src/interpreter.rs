@@ -113,6 +113,8 @@ enum BuiltinFn {
     WeakSet = 57,
     WeakRef = 58,
     FinalizationRegistry = 59,
+    // Proxy constructor
+    Proxy = 61,
 }
 
 /// TypedArray element kinds. The numeric value is encoded as a property on the
@@ -1388,6 +1390,7 @@ fn resolve_builtin_global(name: &str) -> Option<JsValue> {
         "Map" => Some(make_builtin_fn_value(BuiltinFn::Map)),
         "Set" => Some(make_builtin_fn_value(BuiltinFn::Set)),
         "Reflect" => Some(make_builtin_fn_value(BuiltinFn::Reflect)),
+        "Proxy" => Some(make_builtin_fn_value(BuiltinFn::Proxy)),
         "WeakMap" => Some(make_builtin_fn_value(BuiltinFn::WeakMap)),
         "WeakSet" => Some(make_builtin_fn_value(BuiltinFn::WeakSet)),
         "WeakRef" => Some(make_builtin_fn_value(BuiltinFn::WeakRef)),
@@ -1473,6 +1476,7 @@ fn populate_global_this(obj: &mut JsObject) {
         ("Map", || make_builtin_fn_value(BuiltinFn::Map)),
         ("Set", || make_builtin_fn_value(BuiltinFn::Set)),
         ("Reflect", || make_builtin_fn_value(BuiltinFn::Reflect)),
+        ("Proxy", || make_builtin_fn_value(BuiltinFn::Proxy)),
         ("WeakMap", || make_builtin_fn_value(BuiltinFn::WeakMap)),
         ("WeakSet", || make_builtin_fn_value(BuiltinFn::WeakSet)),
         ("WeakRef", || make_builtin_fn_value(BuiltinFn::WeakRef)),
@@ -2905,6 +2909,9 @@ fn resolve_builtin_object_prop(builtin_id: usize, name: &str) -> Option<JsValue>
     }
     if builtin_id == BuiltinFn::Reflect as usize {
         return methods::resolve_reflect_static(name);
+    }
+    if builtin_id == BuiltinFn::Proxy as usize {
+        return methods::resolve_proxy_static(name);
     }
     if builtin_id == BuiltinFn::Number as usize {
         return resolve_number_static(name);
@@ -4817,6 +4824,13 @@ fn exec_typeof(state: &mut VmState<'_>) -> Result<(), JsError> {
                     || obj.has_own_property_by_name("$$closure_func_ptr")
                 {
                     "function"
+                } else if obj.has_own_property_by_name(PROXY_TARGET)
+                    && obj
+                        .get_own_property_by_name(PROXY_IS_FUNC)
+                        .is_some_and(is_truthy)
+                {
+                    // Proxies wrapping callable targets report as "function".
+                    "function"
                 } else {
                     "object"
                 }
@@ -6563,6 +6577,8 @@ fn dispatch_method(
         MethodId::ReflectPreventExtensions => dispatch_reflect_prevent_extensions(args),
         MethodId::ReflectSet => dispatch_reflect_set(args, state, ctx, runtime),
         MethodId::ReflectSetPrototypeOf => dispatch_reflect_set_prototype_of(args),
+        // Proxy static methods
+        MethodId::ProxyRevocable => construct_proxy_revocable(runtime, args),
         // Iterator helpers (ES2025)
         MethodId::IteratorMap => {
             dispatch_iterator_helper(receiver, args, state, ctx, runtime, IterHelperKind::Map)
@@ -14083,6 +14099,9 @@ fn call_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<
                 "%TypedArray% is not a constructor and cannot be called directly".into(),
             ))
         }
+        id if id == BuiltinFn::Proxy as usize => Err(JsError::Type(
+            "Constructor Proxy requires 'new'".into(),
+        )),
         _ => Err(JsError::Type("not a function".into())),
     }
 }
@@ -14481,6 +14500,7 @@ fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<J
             construct_finalization_registry(runtime, args)
         }
         id if id == BuiltinFn::Function as usize => new_function_constructor(runtime, args),
+        id if id == BuiltinFn::Proxy as usize => construct_proxy(runtime, args),
         id if id == BuiltinFn::RegExp as usize => construct_regexp(runtime, args),
         id if id == BuiltinFn::Date as usize => construct_date(runtime, args),
         id if id == BuiltinFn::ArrayBuffer as usize => construct_array_buffer(runtime, args),
@@ -16815,6 +16835,13 @@ fn exec_call_new(
         }
     }
 
+    // Proxy constructor invocation: dispatch via the `construct` trap.
+    if is_proxy(constructor) {
+        let result = proxy_construct(constructor, &args, constructor, state, ctx, runtime)?;
+        state.stack.push(result);
+        return Ok(());
+    }
+
     // Check for class constructor object
     if constructor.is_object()
         && let Some(ptr) = constructor.as_ptr()
@@ -16897,6 +16924,11 @@ fn exec_call_new(
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             if builtin_id == BuiltinFn::Promise as usize {
                 let result = construct_promise(&args, state, ctx, runtime)?;
+                state.stack.push(result);
+                return Ok(());
+            }
+            if builtin_id == BuiltinFn::Proxy as usize {
+                let result = construct_proxy(runtime, &args)?;
                 state.stack.push(result);
                 return Ok(());
             }
@@ -17888,6 +17920,18 @@ fn is_callable(val: JsValue) -> bool {
         if obj.has_own_property_by_name("$$bound_target") {
             return true;
         }
+        // Proxy whose target is callable is itself callable.
+        if obj.has_own_property_by_name(PROXY_TARGET)
+            && obj
+                .get_own_property_by_name(PROXY_IS_FUNC)
+                .is_some_and(is_truthy)
+        {
+            return true;
+        }
+        // `revoke` closures returned by `Proxy.revocable` are callable.
+        if obj.has_own_property_by_name(PROXY_REVOKER) {
+            return true;
+        }
     }
     false
 }
@@ -18090,6 +18134,14 @@ fn invoke_callable(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    // Revoke closure (from `Proxy.revocable`).
+    if let Some(r) = try_call_proxy_revoker(func) {
+        return r;
+    }
+    // Proxy call: dispatch through `apply` trap (or forward to target).
+    if is_proxy(func) {
+        return proxy_apply(func, this_val, args, state, ctx, runtime);
+    }
     // Bound function: unwrap and invoke with bound this + prepended args
     if func.is_object()
         && let Some(ptr) = func.as_ptr()
@@ -20540,6 +20592,13 @@ fn is_constructor_value(val: JsValue) -> bool {
         if let Some(target) = obj.get_own_property_by_name("$$bound_target") {
             return is_constructor_value(target);
         }
+        // Proxy is constructable iff its target is constructable.
+        if obj.has_own_property_by_name(PROXY_TARGET)
+            && !proxy_is_revoked(obj)
+            && let Some(target) = obj.get_own_property_by_name(PROXY_TARGET)
+        {
+            return is_constructor_value(target);
+        }
     }
     false
 }
@@ -20847,6 +20906,413 @@ fn dispatch_reflect_set_prototype_of(args: &[JsValue]) -> Result<JsValue, JsErro
     } else {
         JsValue::FALSE
     })
+}
+
+// ---------------------------------------------------------------------------
+// Proxy
+// ---------------------------------------------------------------------------
+//
+// Proxy objects are represented as plain `JsObject`s carrying the marker
+// properties `$$proxy_target`, `$$proxy_handler`, `$$proxy_is_func`, and
+// `$$proxy_revoked`. This mirrors QuickJS's `JSProxyData` struct (target,
+// handler, is_func, is_revoked) without requiring a new `ObjectData`
+// variant, and follows the existing Promise-resolver marker-property
+// pattern used elsewhere in the interpreter.
+
+/// Marker property: the proxied target object (or revoked-state holder).
+const PROXY_TARGET: &str = "$$proxy_target";
+/// Marker property: the handler object containing trap implementations.
+const PROXY_HANDLER: &str = "$$proxy_handler";
+/// Marker property: `true` iff the original target was callable.
+const PROXY_IS_FUNC: &str = "$$proxy_is_func";
+/// Marker property: `true` iff `Proxy.revocable().revoke()` has fired.
+const PROXY_REVOKED: &str = "$$proxy_revoked";
+/// Revoker marker: the proxy that will be revoked when this function is
+/// called (paired with `Proxy.revocable`).
+const PROXY_REVOKER: &str = "$$proxy_revoker";
+
+/// Is this value a Proxy object?
+fn is_proxy(val: JsValue) -> bool {
+    obj_ref(val).is_some_and(|o| o.has_own_property_by_name(PROXY_TARGET))
+}
+
+/// Has this proxy been revoked?
+fn proxy_is_revoked(obj: &JsObject) -> bool {
+    obj.get_own_property_by_name(PROXY_REVOKED)
+        .is_some_and(is_truthy)
+}
+
+/// Walk a proxy chain down to the first non-proxy value. Returns
+/// `Err(TypeError)` if a revoked proxy is encountered along the way.
+fn unwrap_proxy_target(val: JsValue) -> Result<JsValue, JsError> {
+    let mut cur = val;
+    for _ in 0..1024 {
+        if !is_proxy(cur) {
+            return Ok(cur);
+        }
+        let obj = obj_ref(cur).ok_or_else(|| JsError::Type("proxy: not an object".into()))?;
+        if proxy_is_revoked(obj) {
+            return Err(JsError::Type(
+                "Cannot perform 'operation' on a proxy that has been revoked".into(),
+            ));
+        }
+        cur = obj
+            .get_own_property_by_name(PROXY_TARGET)
+            .unwrap_or(JsValue::UNDEFINED);
+    }
+    Err(JsError::Range("proxy chain too deep".into()))
+}
+
+/// Is the target of this proxy callable?
+fn proxy_is_func(val: JsValue) -> bool {
+    obj_ref(val)
+        .and_then(|o| o.get_own_property_by_name(PROXY_IS_FUNC))
+        .is_some_and(is_truthy)
+}
+
+/// Look up `name` on the handler of a proxy, returning `(target, handler,
+/// method)`. Throws a `TypeError` if the proxy has been revoked. If the
+/// handler does not provide the trap, `method` is `JsValue::UNDEFINED`.
+///
+/// Mirrors QuickJS's `get_proxy_method`.
+fn get_proxy_method(
+    proxy: JsValue,
+    name: &str,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(JsValue, JsValue, JsValue), JsError> {
+    let obj = obj_ref(proxy).ok_or_else(|| JsError::Type("proxy: not an object".into()))?;
+    if proxy_is_revoked(obj) {
+        return Err(JsError::Type(
+            "Cannot perform 'operation' on a proxy that has been revoked".into(),
+        ));
+    }
+    let target = obj
+        .get_own_property_by_name(PROXY_TARGET)
+        .unwrap_or(JsValue::UNDEFINED);
+    let handler = obj
+        .get_own_property_by_name(PROXY_HANDLER)
+        .unwrap_or(JsValue::UNDEFINED);
+    // Look up the trap on the handler via full [[Get]] (walks prototype chain
+    // and invokes accessors). The existing helper `get_object_property_for_key`
+    // does exactly this, but we inline the lookup here via get_property_by_name
+    // + accessor check to keep recursion boundaries explicit.
+    let method = if let Some(handler_obj) = obj_ref(handler) {
+        // Accessor on handler?
+        if let Some((getter, _)) = handler_obj.get_accessor(name) {
+            if getter.is_undefined() {
+                JsValue::UNDEFINED
+            } else {
+                invoke_callable(getter, handler, &[], state, ctx, runtime)?
+            }
+        } else if let Some(v) = handler_obj.get_property_by_name(name) {
+            v
+        } else {
+            JsValue::UNDEFINED
+        }
+    } else {
+        JsValue::UNDEFINED
+    };
+    // Normalise null to undefined (spec: ? GetMethod).
+    let method = if method.is_null() {
+        JsValue::UNDEFINED
+    } else {
+        method
+    };
+    Ok((target, handler, method))
+}
+
+/// Construct a new `Proxy(target, handler)` object. Both arguments must be
+/// objects; throws `TypeError` otherwise.
+fn construct_proxy(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let handler = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !target.is_object() {
+        return Err(JsError::Type(
+            "Cannot create proxy with a non-object as target".into(),
+        ));
+    }
+    if !handler.is_object() {
+        return Err(JsError::Type(
+            "Cannot create proxy with a non-object as handler".into(),
+        ));
+    }
+    // Disallow wrapping a revoked proxy as target or handler (spec 10.5.14).
+    if let Some(to) = obj_ref(target)
+        && proxy_is_revoked(to)
+    {
+        return Err(JsError::Type(
+            "Cannot create proxy with a revoked proxy as target".into(),
+        ));
+    }
+    if let Some(ho) = obj_ref(handler)
+        && proxy_is_revoked(ho)
+    {
+        return Err(JsError::Type(
+            "Cannot create proxy with a revoked proxy as handler".into(),
+        ));
+    }
+    let is_func = is_callable(target) || is_proxy_callable(target);
+    let shape = rjs_core::Shape::new(None);
+    let mut proxy_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    proxy_obj.set_property_by_name(PROXY_TARGET.to_owned(), target);
+    proxy_obj.set_property_by_name(PROXY_HANDLER.to_owned(), handler);
+    proxy_obj.set_property_by_name(PROXY_IS_FUNC.to_owned(), JsValue::new_bool(is_func));
+    proxy_obj.set_property_by_name(PROXY_REVOKED.to_owned(), JsValue::FALSE);
+    Ok(leak_object(runtime, proxy_obj))
+}
+
+/// Is a value callable, treating proxies transitively (a proxy wrapping a
+/// callable target is itself callable).
+fn is_proxy_callable(val: JsValue) -> bool {
+    let mut cur = val;
+    // Follow the proxy chain; guarded by a depth cap so a malicious
+    // self-referential proxy cannot livelock this check.
+    for _ in 0..1024 {
+        if !is_proxy(cur) {
+            return is_callable(cur);
+        }
+        let Some(obj) = obj_ref(cur) else {
+            return false;
+        };
+        if proxy_is_revoked(obj) {
+            return false;
+        }
+        if !obj
+            .get_own_property_by_name(PROXY_IS_FUNC)
+            .is_some_and(is_truthy)
+        {
+            return false;
+        }
+        cur = obj
+            .get_own_property_by_name(PROXY_TARGET)
+            .unwrap_or(JsValue::UNDEFINED);
+    }
+    false
+}
+
+/// `Proxy.revocable(target, handler)` — returns `{ proxy, revoke }` where
+/// invoking `revoke` marks the proxy as revoked.
+fn construct_proxy_revocable(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let proxy = construct_proxy(runtime, args)?;
+
+    // The `revoke` closure is modelled as an object with a `$$proxy_revoker`
+    // pointing at the proxy it should revoke. `invoke_callable` checks for
+    // this marker before falling through to regular call paths.
+    let shape = rjs_core::Shape::new(None);
+    let mut revoke_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    revoke_obj.set_property_by_name(PROXY_REVOKER.to_owned(), proxy);
+    let revoke = leak_object(runtime, revoke_obj);
+
+    // Build the result object { proxy, revoke }.
+    let shape = rjs_core::Shape::new(None);
+    let mut result = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    result.set_property_by_name("proxy".to_owned(), proxy);
+    result.set_property_by_name("revoke".to_owned(), revoke);
+    Ok(leak_object(runtime, result))
+}
+
+/// Call site for invoking a `revoke` callable. Returns `Some(result)` when
+/// `func` is a revoke-closure; `None` otherwise.
+fn try_call_proxy_revoker(func: JsValue) -> Option<Result<JsValue, JsError>> {
+    let obj = obj_ref(func)?;
+    let proxy = obj.get_own_property_by_name(PROXY_REVOKER)?;
+    // Mark the proxy as revoked and clear target/handler so they can be GC'd.
+    if let Some(p) = obj_mut(proxy) {
+        p.set_property_by_name(PROXY_REVOKED.to_owned(), JsValue::TRUE);
+        p.set_property_by_name(PROXY_TARGET.to_owned(), JsValue::NULL);
+        p.set_property_by_name(PROXY_HANDLER.to_owned(), JsValue::NULL);
+    }
+    Some(Ok(JsValue::UNDEFINED))
+}
+
+/// Dispatch a function-call on a Proxy via the `apply` trap. If the handler
+/// does not define `apply`, the call is forwarded to the target directly.
+fn proxy_apply(
+    proxy: JsValue,
+    this_val: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let (target, handler, method) = get_proxy_method(proxy, "apply", state, ctx, runtime)?;
+    if !proxy_is_func(proxy) {
+        return Err(JsError::Type("proxy target is not a function".into()));
+    }
+    if method.is_undefined() {
+        return invoke_callable(target, this_val, args, state, ctx, runtime);
+    }
+    let arg_arr = create_array_from_values(runtime, args);
+    invoke_callable(
+        method,
+        handler,
+        &[target, this_val, arg_arr],
+        state,
+        ctx,
+        runtime,
+    )
+}
+
+/// Dispatch `new Proxy(...)` on a Proxy via the `construct` trap. If the
+/// handler does not define `construct`, the call is forwarded to the target.
+/// The result of the trap must be an object (spec invariant).
+fn proxy_construct(
+    proxy: JsValue,
+    args: &[JsValue],
+    new_target: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let (target, handler, method) = get_proxy_method(proxy, "construct", state, ctx, runtime)?;
+    if !is_constructor_value(target) {
+        return Err(JsError::Type("proxy target is not a constructor".into()));
+    }
+    if method.is_undefined() {
+        return construct_value(target, args, new_target, state, ctx, runtime);
+    }
+    let arg_arr = create_array_from_values(runtime, args);
+    let result = invoke_callable(
+        method,
+        handler,
+        &[target, arg_arr, new_target],
+        state,
+        ctx,
+        runtime,
+    )?;
+    if !result.is_object() && !is_proxy(result) {
+        return Err(JsError::Type(
+            "'construct' on proxy: trap returned non-object".into(),
+        ));
+    }
+    Ok(result)
+}
+
+/// Construct an arbitrary callable value as if by `new F(...)`. This is used
+/// by the proxy `construct` trap forwarding path; it mirrors the subset of
+/// `exec_call_new` that the proxy machinery needs (builtins, class
+/// constructors, reified closures, user functions, and nested proxies).
+fn construct_value(
+    ctor: JsValue,
+    args: &[JsValue],
+    new_target: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Nested proxy construction.
+    if is_proxy(ctor) {
+        return proxy_construct(ctor, args, new_target, state, ctx, runtime);
+    }
+    // Class constructor object.
+    if ctor.is_object()
+        && let Some(ptr) = ctor.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(func_ptr_val) = obj.get_own_property_by_name("$$class_func_ptr")
+            && let Some(raw_ptr) = func_ptr_val.as_ptr()
+        {
+            let proto_val = obj
+                .get_own_property_by_name("prototype")
+                .unwrap_or(JsValue::UNDEFINED);
+            let shape = rjs_core::Shape::new(None);
+            let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+            if proto_val.is_object()
+                && let Some(proto_ptr) = proto_val.as_ptr()
+            {
+                new_obj.set_proto(proto_ptr.cast::<JsObject>());
+            }
+            let this_val = leak_object(runtime, new_obj);
+            let func: &ParsedFunction = unsafe { &*raw_ptr.cast::<ParsedFunction>() };
+            if let Some(init_ptr_val) = obj.get_own_property_by_name("$$field_init_ptr")
+                && let Some(init_raw_ptr) = init_ptr_val.as_ptr()
+            {
+                let init_func: &ParsedFunction = unsafe { &*init_raw_ptr.cast::<ParsedFunction>() };
+                let _ =
+                    call_parsed_function_with_this(init_func, this_val, &[], state, ctx, runtime);
+            }
+            let saved_new_target = state.new_target;
+            state.new_target = new_target;
+            let result =
+                call_parsed_function_with_this(func, this_val, args, state, ctx, runtime);
+            state.new_target = saved_new_target;
+            let result = result?;
+            if result.is_object() {
+                return Ok(result);
+            }
+            return Ok(this_val);
+        }
+        // Bound function: unwrap and construct
+        if obj.has_own_property_by_name("$$bound_target") {
+            let (target, _bound_this, full_args) =
+                resolve_bound_callable(ctor, JsValue::UNDEFINED, args, runtime)?;
+            return construct_value(target, &full_args, new_target, state, ctx, runtime);
+        }
+    }
+    if ctor.tag() == JsTag::FunctionBytecode as i32 {
+        let func_idx = ctor.as_ptr().map_or(0, |p| p as usize);
+        if func_idx >= CLOSURE_PTR_THRESHOLD {
+            let func = unsafe { resolve_closure_func(func_idx) };
+            if func.is_arrow {
+                return Err(JsError::Type("not a constructor".into()));
+            }
+            let proto_val = get_or_create_func_prototype(func_idx, state, runtime);
+            let shape = rjs_core::Shape::new(None);
+            let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+            if proto_val.is_object()
+                && let Some(proto_ptr) = proto_val.as_ptr()
+            {
+                new_obj.set_proto(proto_ptr.cast::<JsObject>());
+            }
+            let this_val = leak_object(runtime, new_obj);
+            let saved_new_target = state.new_target;
+            state.new_target = new_target;
+            let result = call_reified_closure(func_idx, args, this_val, state, ctx, runtime);
+            state.new_target = saved_new_target;
+            let result = result?;
+            return Ok(if result.is_object() { result } else { this_val });
+        }
+        if func_idx >= BUILTIN_FN_MARKER {
+            let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            if builtin_id == BuiltinFn::Promise as usize {
+                return construct_promise(args, state, ctx, runtime);
+            }
+            if builtin_id == BuiltinFn::Proxy as usize {
+                return construct_proxy(runtime, args);
+            }
+            return new_builtin(runtime, builtin_id, args);
+        }
+        if func_idx >= state.functions.len() {
+            return Err(JsError::Internal(format!(
+                "function index {func_idx} out of bounds"
+            )));
+        }
+        let child_func = &state.functions[func_idx];
+        if child_func.is_arrow {
+            return Err(JsError::Type("not a constructor".into()));
+        }
+        let proto_val = get_or_create_func_prototype(func_idx, state, runtime);
+        let shape = rjs_core::Shape::new(None);
+        let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+        if proto_val.is_object()
+            && let Some(proto_ptr) = proto_val.as_ptr()
+        {
+            new_obj.set_proto(proto_ptr.cast::<JsObject>());
+        }
+        let this_val = leak_object(runtime, new_obj);
+        let saved_new_target = state.new_target;
+        state.new_target = new_target;
+        let result = call_user_function_with_this(func_idx, args, this_val, state, ctx, runtime);
+        state.new_target = saved_new_target;
+        let result = result?;
+        return Ok(if result.is_object() { result } else { this_val });
+    }
+    Err(JsError::Type("not a constructor".into()))
 }
 
 // ---------------------------------------------------------------------------

@@ -448,6 +448,8 @@ pub enum MethodId {
     JsonIsRawJSON = 902,
     /// `Iterator.prototype[Symbol.iterator]` — identity helper that returns `this`.
     IteratorIdentity = 903,
+    /// `Proxy.revocable(target, handler)` — returns `{ proxy, revoke }`.
+    ProxyRevocable = 904,
 }
 
 /// Return the JavaScript name and expected argument count for a built-in
@@ -847,6 +849,7 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::JsonRawJSON => ("rawJSON", 1),
         MethodId::JsonIsRawJSON => ("isRawJSON", 1),
         MethodId::IteratorIdentity => ("[Symbol.iterator]", 0),
+        MethodId::ProxyRevocable => ("revocable", 2),
     }
 }
 
@@ -1226,6 +1229,7 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         901 => Some(MethodId::JsonRawJSON),
         902 => Some(MethodId::JsonIsRawJSON),
         903 => Some(MethodId::IteratorIdentity),
+        904 => Some(MethodId::ProxyRevocable),
         _ => None,
     }
 }
@@ -2047,6 +2051,14 @@ pub fn resolve_json_static(name: &str) -> Option<JsValue> {
 pub fn resolve_regexp_static(name: &str) -> Option<JsValue> {
     match name {
         "escape" => Some(make_method_value(MethodId::RegExpEscape)),
+        _ => None,
+    }
+}
+
+/// Resolve a property access on the `Proxy` builtin constructor.
+pub fn resolve_proxy_static(name: &str) -> Option<JsValue> {
+    match name {
+        "revocable" => Some(make_method_value(MethodId::ProxyRevocable)),
         _ => None,
     }
 }
