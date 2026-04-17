@@ -9445,8 +9445,18 @@ fn dispatch_array_slice(
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let len = elements.len() as i32;
 
-    let start_raw = args.first().copied().map_or(0.0, value_to_number);
-    let end_raw = args.get(1).copied().map_or(f64::from(len), value_to_number);
+    let start_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let start_raw = if start_arg.is_undefined() {
+        0.0
+    } else {
+        value_to_number(start_arg)
+    };
+    let end_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let end_raw = if end_arg.is_undefined() {
+        f64::from(len)
+    } else {
+        value_to_number(end_arg)
+    };
 
     let start = normalize_array_index(start_raw, len);
     let end = normalize_array_index(end_raw, len);
@@ -9952,8 +9962,8 @@ fn dispatch_array_fill(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, J
     let obj = receiver_as_object_mut(receiver)?;
     let len = get_array_length(obj);
 
-    let start_raw = args.get(1).copied().map_or(0.0, value_to_number);
-    let end_raw = args.get(2).copied().map_or(f64::from(len), value_to_number);
+    let start_raw = opt_number(args.get(1).copied(), 0.0);
+    let end_raw = opt_number(args.get(2).copied(), f64::from(len));
 
     let start = normalize_array_index(start_raw, len);
     let end = normalize_array_index(end_raw, len);
@@ -9969,9 +9979,9 @@ fn dispatch_array_copy_within(receiver: JsValue, args: &[JsValue]) -> Result<JsV
     let len = get_array_length(obj);
     let elements = collect_array_elements(obj);
 
-    let target_raw = args.first().copied().map_or(0.0, value_to_number);
-    let start_raw = args.get(1).copied().map_or(0.0, value_to_number);
-    let end_raw = args.get(2).copied().map_or(f64::from(len), value_to_number);
+    let target_raw = opt_number(args.first().copied(), 0.0);
+    let start_raw = opt_number(args.get(1).copied(), 0.0);
+    let end_raw = opt_number(args.get(2).copied(), f64::from(len));
 
     let target = normalize_array_index(target_raw, len);
     let start = normalize_array_index(start_raw, len);
@@ -14290,6 +14300,17 @@ fn dispatch_string_from_char_code(args: &[JsValue]) -> Result<JsValue, JsError> 
 // -- Helpers --
 
 /// Normalize an array/string index (supports negative indices).
+/// Coerce an optional argument to a number, using `default_val` when the
+/// argument is missing OR explicitly `undefined`. Matches JS spec semantics
+/// where e.g. `arr.slice(3, undefined)` is equivalent to `arr.slice(3)`.
+fn opt_number(arg: Option<JsValue>, default_val: f64) -> f64 {
+    match arg {
+        None => default_val,
+        Some(v) if v.is_undefined() => default_val,
+        Some(v) => value_to_number(v),
+    }
+}
+
 fn normalize_array_index(raw: f64, len: i32) -> usize {
     if raw.is_nan() {
         return 0;
