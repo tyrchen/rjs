@@ -747,7 +747,7 @@ fn dispatch_op(
         Some(Op::ObjectSpread) => exec_object_spread(state, ctx, runtime)?,
         Some(Op::DefineGetter) => exec_define_getter(state)?,
         Some(Op::DefineSetter) => exec_define_setter(state)?,
-        Some(Op::DeleteProp) => exec_delete_prop(state)?,
+        Some(Op::DeleteProp) => exec_delete_prop(state, ctx, runtime)?,
         Some(Op::SuperGetComputed) => exec_super_get_computed(state)?,
         Some(Op::SuperSetComputed) => exec_super_set_computed(state)?,
         Some(Op::CallNewSpread) => exec_call_new_spread(state, ctx, runtime)?,
@@ -6222,8 +6222,12 @@ fn dispatch_method(
         MethodId::ObjectGetOwnPropertyNames => {
             dispatch_object_get_own_property_names(runtime, args)
         }
-        MethodId::ObjectGetPrototypeOf => dispatch_object_get_prototype_of(args, runtime),
-        MethodId::ObjectSetPrototypeOf => dispatch_object_set_prototype_of(args),
+        MethodId::ObjectGetPrototypeOf => {
+            dispatch_object_get_prototype_of(args, state, ctx, runtime)
+        }
+        MethodId::ObjectSetPrototypeOf => {
+            dispatch_object_set_prototype_of(args, state, ctx, runtime)
+        }
         MethodId::ObjectAssign => dispatch_object_assign(args, state, ctx, runtime),
         MethodId::ObjectIs => dispatch_object_is(args),
         MethodId::ObjectHasOwn => dispatch_object_has_own(args),
@@ -6231,8 +6235,10 @@ fn dispatch_method(
         MethodId::ObjectSeal => dispatch_object_seal(args),
         MethodId::ObjectIsFrozen => dispatch_object_is_frozen(args),
         MethodId::ObjectIsSealed => dispatch_object_is_sealed(args),
-        MethodId::ObjectPreventExtensions => dispatch_object_prevent_extensions(args),
-        MethodId::ObjectIsExtensible => dispatch_object_is_extensible(args),
+        MethodId::ObjectPreventExtensions => {
+            dispatch_object_prevent_extensions(args, state, ctx, runtime)
+        }
+        MethodId::ObjectIsExtensible => dispatch_object_is_extensible(args, state, ctx, runtime),
         MethodId::ObjectFromEntries => dispatch_object_from_entries(runtime, args),
         MethodId::PropertyIsEnumerable => dispatch_property_is_enumerable(receiver, args),
         MethodId::IsPrototypeOf => dispatch_is_prototype_of(receiver, args),
@@ -6646,13 +6652,21 @@ fn dispatch_method(
         MethodId::ReflectGetOwnPropertyDescriptor => {
             dispatch_reflect_get_own_property_descriptor(args, runtime)
         }
-        MethodId::ReflectGetPrototypeOf => dispatch_reflect_get_prototype_of(args),
+        MethodId::ReflectGetPrototypeOf => {
+            dispatch_reflect_get_prototype_of(args, state, ctx, runtime)
+        }
         MethodId::ReflectHas => dispatch_reflect_has(args),
-        MethodId::ReflectIsExtensible => dispatch_reflect_is_extensible(args),
+        MethodId::ReflectIsExtensible => {
+            dispatch_reflect_is_extensible(args, state, ctx, runtime)
+        }
         MethodId::ReflectOwnKeys => dispatch_reflect_own_keys(args, runtime),
-        MethodId::ReflectPreventExtensions => dispatch_reflect_prevent_extensions(args),
+        MethodId::ReflectPreventExtensions => {
+            dispatch_reflect_prevent_extensions(args, state, ctx, runtime)
+        }
         MethodId::ReflectSet => dispatch_reflect_set(args, state, ctx, runtime),
-        MethodId::ReflectSetPrototypeOf => dispatch_reflect_set_prototype_of(args),
+        MethodId::ReflectSetPrototypeOf => {
+            dispatch_reflect_set_prototype_of(args, state, ctx, runtime)
+        }
         // Proxy static methods
         MethodId::ProxyRevocable => construct_proxy_revocable(runtime, args),
         // Iterator helpers (ES2025)
@@ -13076,7 +13090,12 @@ fn dispatch_object_get_own_property_names(
     Ok(build_array_from_vec(runtime, &names))
 }
 
-fn dispatch_object_set_prototype_of(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_object_set_prototype_of(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let proto_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
 
@@ -13085,16 +13104,22 @@ fn dispatch_object_set_prototype_of(args: &[JsValue]) -> Result<JsValue, JsError
             "Object.setPrototypeOf called on non-object".into(),
         ));
     }
+    if is_proxy(obj_val) {
+        let ok = proxy_set_prototype_of(obj_val, proto_val, state, ctx, runtime)?;
+        if !ok {
+            return Err(JsError::Type(
+                "Object.setPrototypeOf: [[SetPrototypeOf]] returned false".into(),
+            ));
+        }
+        return Ok(obj_val);
+    }
     let ptr = obj_val
         .as_ptr()
         .ok_or_else(|| JsError::Type("not an object".into()))?;
     let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
 
     if proto_val.is_null() {
-        // Setting prototype to null — clear the prototype chain
-        // We represent "no prototype" by not having a proto pointer
-        // For simplicity, we leave proto as-is since we can't easily clear it
-        // in the current model. The object already tracks this.
+        obj.clear_proto();
     } else if proto_val.is_object()
         && let Some(proto_ptr) = proto_val.as_ptr()
     {
@@ -13240,9 +13265,23 @@ fn dispatch_object_is_sealed(args: &[JsValue]) -> Result<JsValue, JsError> {
     Ok(JsValue::new_bool(obj.is_sealed()))
 }
 
-fn dispatch_object_prevent_extensions(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_object_prevent_extensions(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !obj_val.is_object() {
+        return Ok(obj_val);
+    }
+    if is_proxy(obj_val) {
+        let ok = proxy_prevent_extensions(obj_val, state, ctx, runtime)?;
+        if !ok {
+            return Err(JsError::Type(
+                "Object.preventExtensions: trap returned falsish".into(),
+            ));
+        }
         return Ok(obj_val);
     }
     let ptr = obj_val
@@ -13253,7 +13292,12 @@ fn dispatch_object_prevent_extensions(args: &[JsValue]) -> Result<JsValue, JsErr
     Ok(obj_val)
 }
 
-fn dispatch_object_is_extensible(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_object_is_extensible(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     // FunctionBytecode values are objects in JS semantics — extensible
     if obj_val.tag() == JsTag::FunctionBytecode as i32 {
@@ -13261,6 +13305,11 @@ fn dispatch_object_is_extensible(args: &[JsValue]) -> Result<JsValue, JsError> {
     }
     if !obj_val.is_object() {
         return Ok(JsValue::FALSE);
+    }
+    if is_proxy(obj_val) {
+        return Ok(JsValue::new_bool(proxy_is_extensible(
+            obj_val, state, ctx, runtime,
+        )?));
     }
     let ptr = obj_val
         .as_ptr()
@@ -13355,9 +13404,14 @@ fn dispatch_is_prototype_of(receiver: JsValue, args: &[JsValue]) -> Result<JsVal
 
 fn dispatch_object_get_prototype_of(
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let obj_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if is_proxy(obj_val) {
+        return proxy_get_prototype_of(obj_val, state, ctx, runtime);
+    }
     // Functions (FunctionBytecode tag) are objects per spec — their
     // [[Prototype]] is Function.prototype.
     if obj_val.tag() == JsTag::FunctionBytecode as i32 {
@@ -17691,7 +17745,11 @@ fn exec_define_setter(state: &mut VmState<'_>) -> Result<(), JsError> {
 
 /// Delete a property from an object.
 /// Stack: ... obj key -> ... bool
-fn exec_delete_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_delete_prop(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let key = stack_pop(&mut state.stack)?;
     let obj_val = stack_pop(&mut state.stack)?;
 
@@ -17700,6 +17758,20 @@ fn exec_delete_prop(state: &mut VmState<'_>) -> Result<(), JsError> {
         let obj_ptr = obj_val
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
+        // Proxy: dispatch via `deleteProperty` trap.
+        {
+            let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+            if obj.has_own_property_by_name(PROXY_TARGET) {
+                let result = proxy_delete(obj_val, &name, state, ctx, runtime)?;
+                if !result && state.is_strict {
+                    return Err(JsError::Type(format!(
+                        "Cannot delete property '{name}' of object"
+                    )));
+                }
+                state.stack.push(JsValue::new_bool(result));
+                return Ok(());
+            }
+        }
         let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
         let result = obj.delete_property_by_name(&name);
         // In strict mode, deleting a non-configurable property throws TypeError
@@ -20822,25 +20894,25 @@ fn dispatch_reflect_get_own_property_descriptor(
     Ok(leak_object(runtime, desc))
 }
 
-fn dispatch_reflect_get_prototype_of(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_reflect_get_prototype_of(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !target.is_object() && target.tag() != JsTag::FunctionBytecode as i32 {
         return Err(JsError::Type(
             "Reflect.getPrototypeOf called on non-object".into(),
         ));
     }
+    if is_proxy(target) {
+        return proxy_get_prototype_of(target, state, ctx, runtime);
+    }
     if !target.is_object() {
         return Ok(JsValue::NULL);
     }
-    let ptr = match target.as_ptr() {
-        Some(p) => p,
-        None => return Ok(JsValue::NULL),
-    };
-    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-    Ok(match obj.get_proto() {
-        Some(proto_ptr) => JsValue::new_ptr(JsTag::Object, proto_ptr.cast::<u8>()),
-        None => JsValue::NULL,
-    })
+    Ok(get_prototype_of(target))
 }
 
 fn dispatch_reflect_has(args: &[JsValue]) -> Result<JsValue, JsError> {
@@ -20857,12 +20929,22 @@ fn dispatch_reflect_has(args: &[JsValue]) -> Result<JsValue, JsError> {
     Ok(JsValue::new_bool(obj.get_property_by_name(&name).is_some()))
 }
 
-fn dispatch_reflect_is_extensible(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_reflect_is_extensible(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !target.is_object() && target.tag() != JsTag::FunctionBytecode as i32 {
         return Err(JsError::Type(
             "Reflect.isExtensible called on non-object".into(),
         ));
+    }
+    if is_proxy(target) {
+        return Ok(JsValue::new_bool(proxy_is_extensible(
+            target, state, ctx, runtime,
+        )?));
     }
     let obj = match obj_ref(target) {
         Some(o) => o,
@@ -20891,12 +20973,22 @@ fn dispatch_reflect_own_keys(
     Ok(create_array_from_values(runtime, &keys))
 }
 
-fn dispatch_reflect_prevent_extensions(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_reflect_prevent_extensions(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !target.is_object() && target.tag() != JsTag::FunctionBytecode as i32 {
         return Err(JsError::Type(
             "Reflect.preventExtensions called on non-object".into(),
         ));
+    }
+    if is_proxy(target) {
+        return Ok(JsValue::new_bool(proxy_prevent_extensions(
+            target, state, ctx, runtime,
+        )?));
     }
     let obj = match obj_mut(target) {
         Some(o) => o,
@@ -20949,7 +21041,12 @@ fn dispatch_reflect_set(
     Ok(JsValue::TRUE)
 }
 
-fn dispatch_reflect_set_prototype_of(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_reflect_set_prototype_of(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !target.is_object() && target.tag() != JsTag::FunctionBytecode as i32 {
         return Err(JsError::Type(
@@ -20961,6 +21058,11 @@ fn dispatch_reflect_set_prototype_of(args: &[JsValue]) -> Result<JsValue, JsErro
         return Err(JsError::Type(
             "Reflect.setPrototypeOf: prototype must be an object or null".into(),
         ));
+    }
+    if is_proxy(target) {
+        return Ok(JsValue::new_bool(proxy_set_prototype_of(
+            target, proto, state, ctx, runtime,
+        )?));
     }
     let obj = match obj_mut(target) {
         Some(o) => o,
@@ -21521,6 +21623,221 @@ fn well_known_symbol_for_id(id: u32) -> Option<JsValue> {
     };
     let _ = name;
     Some(make_well_known_symbol(id, desc))
+}
+
+/// Dispatch the `deleteProperty` trap for `delete obj.prop`. Returns the
+/// boolean result (success/failure). Enforces the invariant that a
+/// non-configurable own property cannot be deleted via the trap.
+fn proxy_delete(
+    proxy: JsValue,
+    name: &str,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<bool, JsError> {
+    let (target, handler, method) =
+        get_proxy_method(proxy, "deleteProperty", state, ctx, runtime)?;
+    if method.is_undefined() {
+        return proxy_forward_delete(target, name);
+    }
+    let key_val = property_key_to_value(name);
+    let trap_result = invoke_callable(method, handler, &[target, key_val], state, ctx, runtime)?;
+    let result = is_truthy(trap_result);
+    if result
+        && let Some(target_obj) = obj_ref(target)
+        && (target_obj.has_own_property_by_name(name)
+            || target_obj.get_own_accessor(name).is_some())
+    {
+        let flags = target_obj.get_property_flags(name);
+        if !flags.contains(PropertyFlags::CONFIGURABLE) {
+            return Err(JsError::Type(
+                "'deleteProperty' on proxy: trap returned truthy for a non-configurable property"
+                    .into(),
+            ));
+        }
+        if !target_obj.is_extensible() {
+            return Err(JsError::Type(
+                "'deleteProperty' on proxy: trap returned truthy for a property on a \
+                 non-extensible target"
+                    .into(),
+            ));
+        }
+    }
+    Ok(result)
+}
+
+/// Forward `deleteProperty` to the proxy's target when no trap is defined.
+fn proxy_forward_delete(target: JsValue, name: &str) -> Result<bool, JsError> {
+    if is_proxy(target) {
+        // Should never happen in forwarding path (the proxy check is done
+        // upstream), but handle transitively for safety.
+        return Err(JsError::Type(
+            "proxy: forward_delete called on nested proxy".into(),
+        ));
+    }
+    let Some(target_mut) = obj_mut(target) else {
+        return Ok(true);
+    };
+    Ok(target_mut.delete_property_by_name(name))
+}
+
+/// Dispatch the `getPrototypeOf` trap. Enforces the invariant that a
+/// non-extensible target's prototype cannot change.
+fn proxy_get_prototype_of(
+    proxy: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let (target, handler, method) = get_proxy_method(proxy, "getPrototypeOf", state, ctx, runtime)?;
+    if method.is_undefined() {
+        return Ok(get_prototype_of(target));
+    }
+    let result = invoke_callable(method, handler, &[target], state, ctx, runtime)?;
+    if !result.is_object() && !result.is_null() {
+        return Err(JsError::Type(
+            "'getPrototypeOf' on proxy: trap returned neither object nor null".into(),
+        ));
+    }
+    // Invariant: if target is not extensible, trap result must match target's
+    // [[Prototype]].
+    if let Some(target_obj) = obj_ref(target)
+        && !target_obj.is_extensible()
+    {
+        let target_proto = get_prototype_of(target);
+        if !same_value(result, target_proto) {
+            return Err(JsError::Type(
+                "'getPrototypeOf' on proxy: proxy target is non-extensible but the trap did not \
+                 return its actual prototype"
+                    .into(),
+            ));
+        }
+    }
+    Ok(result)
+}
+
+/// Read the [[Prototype]] of an object as a `JsValue` (`null` if none).
+fn get_prototype_of(val: JsValue) -> JsValue {
+    let Some(obj) = obj_ref(val) else {
+        return JsValue::NULL;
+    };
+    match obj.get_proto() {
+        Some(proto_ptr) => JsValue::new_ptr(JsTag::Object, proto_ptr.cast::<u8>()),
+        None => JsValue::NULL,
+    }
+}
+
+/// Dispatch the `setPrototypeOf` trap. Enforces the invariant that a
+/// non-extensible target's prototype cannot be changed through the proxy.
+fn proxy_set_prototype_of(
+    proxy: JsValue,
+    proto: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<bool, JsError> {
+    let (target, handler, method) = get_proxy_method(proxy, "setPrototypeOf", state, ctx, runtime)?;
+    if method.is_undefined() {
+        return proxy_forward_set_prototype(target, proto);
+    }
+    let trap_result =
+        invoke_callable(method, handler, &[target, proto], state, ctx, runtime)?;
+    let result = is_truthy(trap_result);
+    if !result {
+        return Ok(false);
+    }
+    if let Some(target_obj) = obj_ref(target)
+        && !target_obj.is_extensible()
+    {
+        let target_proto = get_prototype_of(target);
+        if !same_value(proto, target_proto) {
+            return Err(JsError::Type(
+                "'setPrototypeOf' on proxy: trap returned truthy but proxy target is \
+                 non-extensible and requested prototype differs"
+                    .into(),
+            ));
+        }
+    }
+    Ok(true)
+}
+
+/// Forward `setPrototypeOf` to the proxy's target when no trap is defined.
+fn proxy_forward_set_prototype(target: JsValue, proto: JsValue) -> Result<bool, JsError> {
+    let Some(target_mut) = obj_mut(target) else {
+        return Ok(false);
+    };
+    if !target_mut.is_extensible() {
+        // Spec: return false if non-extensible and prototype differs;
+        // return true if prototype is already equal.
+        let cur = target_mut
+            .get_proto()
+            .map_or(JsValue::NULL, |p| JsValue::new_ptr(JsTag::Object, p.cast::<u8>()));
+        return Ok(same_value(cur, proto));
+    }
+    if proto.is_null() {
+        target_mut.clear_proto();
+        return Ok(true);
+    }
+    if let Some(p) = proto.as_ptr()
+        && proto.is_object()
+    {
+        target_mut.set_proto(p.cast::<JsObject>());
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Dispatch the `isExtensible` trap. Enforces that the trap's result
+/// matches the target's actual extensibility.
+fn proxy_is_extensible(
+    proxy: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<bool, JsError> {
+    let (target, handler, method) = get_proxy_method(proxy, "isExtensible", state, ctx, runtime)?;
+    if method.is_undefined() {
+        return Ok(obj_ref(target).is_some_and(|o| o.is_extensible()));
+    }
+    let trap_result = invoke_callable(method, handler, &[target], state, ctx, runtime)?;
+    let result = is_truthy(trap_result);
+    let target_ext = obj_ref(target).is_some_and(|o| o.is_extensible());
+    if result != target_ext {
+        return Err(JsError::Type(
+            "'isExtensible' on proxy: trap result does not reflect extensibility of target".into(),
+        ));
+    }
+    Ok(result)
+}
+
+/// Dispatch the `preventExtensions` trap. Enforces that if the trap
+/// returns truthy, the target is actually non-extensible afterwards.
+fn proxy_prevent_extensions(
+    proxy: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<bool, JsError> {
+    let (target, handler, method) =
+        get_proxy_method(proxy, "preventExtensions", state, ctx, runtime)?;
+    if method.is_undefined() {
+        if let Some(target_mut) = obj_mut(target) {
+            target_mut.prevent_extensions();
+        }
+        return Ok(true);
+    }
+    let trap_result = invoke_callable(method, handler, &[target], state, ctx, runtime)?;
+    let result = is_truthy(trap_result);
+    if result {
+        let target_ext = obj_ref(target).is_some_and(|o| o.is_extensible());
+        if target_ext {
+            return Err(JsError::Type(
+                "'preventExtensions' on proxy: trap returned truthy but target is still extensible"
+                    .into(),
+            ));
+        }
+    }
+    Ok(result)
 }
 
 /// Dispatch a function-call on a Proxy via the `apply` trap. If the handler
