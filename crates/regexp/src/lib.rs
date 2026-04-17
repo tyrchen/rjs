@@ -432,6 +432,26 @@ mod tests {
     }
 
     #[test]
+    fn test_should_distinguish_script_from_script_extensions() {
+        let flags = RegExpFlags {
+            unicode: true,
+            ..Default::default()
+        };
+        // U+060C (ARABIC COMMA) has Script=Common but appears in Arabic's
+        // Script_Extensions because it's shared between multiple scripts.
+        let scx_arabic = compile(r"\p{Script_Extensions=Arabic}", &flags).unwrap();
+        let s_arabic = compile(r"\p{Script=Arabic}", &flags).unwrap();
+        assert!(exec(&scx_arabic, "\u{060C}", 0).matched);
+        assert!(!exec(&s_arabic, "\u{060C}", 0).matched);
+
+        // U+FFFD (REPLACEMENT CHARACTER) is scx=Common only: must NOT be
+        // in scx=Adlam. Regression test for the bug where we used to add
+        // every script to Common's extension set.
+        let scx_adlam = compile(r"\p{Script_Extensions=Adlam}", &flags).unwrap();
+        assert!(!exec(&scx_adlam, "\u{FFFD}", 0).matched);
+    }
+
+    #[test]
     fn test_should_match_unicode_property_ascii() {
         let flags = RegExpFlags {
             unicode: true,
