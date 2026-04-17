@@ -6481,18 +6481,18 @@ fn dispatch_method(
         MethodId::ReflectApply => dispatch_reflect_apply(args, state, ctx, runtime),
         MethodId::ReflectConstruct => dispatch_reflect_construct(args, state, ctx, runtime),
         MethodId::ReflectDefineProperty => dispatch_reflect_define_property(args, runtime),
-        MethodId::ReflectDeleteProperty => Ok(dispatch_reflect_delete_property(args)),
-        MethodId::ReflectGet => Ok(dispatch_reflect_get(args)),
+        MethodId::ReflectDeleteProperty => dispatch_reflect_delete_property(args),
+        MethodId::ReflectGet => dispatch_reflect_get(args),
         MethodId::ReflectGetOwnPropertyDescriptor => {
-            Ok(dispatch_reflect_get_own_property_descriptor(args, runtime))
+            dispatch_reflect_get_own_property_descriptor(args, runtime)
         }
-        MethodId::ReflectGetPrototypeOf => Ok(dispatch_reflect_get_prototype_of(args)),
-        MethodId::ReflectHas => Ok(dispatch_reflect_has(args)),
-        MethodId::ReflectIsExtensible => Ok(dispatch_reflect_is_extensible(args)),
+        MethodId::ReflectGetPrototypeOf => dispatch_reflect_get_prototype_of(args),
+        MethodId::ReflectHas => dispatch_reflect_has(args),
+        MethodId::ReflectIsExtensible => dispatch_reflect_is_extensible(args),
         MethodId::ReflectOwnKeys => dispatch_reflect_own_keys(args, runtime),
-        MethodId::ReflectPreventExtensions => Ok(dispatch_reflect_prevent_extensions(args)),
-        MethodId::ReflectSet => Ok(dispatch_reflect_set(args)),
-        MethodId::ReflectSetPrototypeOf => Ok(dispatch_reflect_set_prototype_of(args)),
+        MethodId::ReflectPreventExtensions => dispatch_reflect_prevent_extensions(args),
+        MethodId::ReflectSet => dispatch_reflect_set(args),
+        MethodId::ReflectSetPrototypeOf => dispatch_reflect_set_prototype_of(args),
         // Iterator helpers (ES2025)
         MethodId::IteratorMap => {
             dispatch_iterator_helper(receiver, args, state, ctx, runtime, IterHelperKind::Map)
@@ -20429,47 +20429,62 @@ fn dispatch_reflect_define_property(
     Ok(JsValue::TRUE)
 }
 
-fn dispatch_reflect_delete_property(args: &[JsValue]) -> JsValue {
+fn dispatch_reflect_delete_property(args: &[JsValue]) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !target.is_object() && target.tag() != JsTag::FunctionBytecode as i32 {
+        return Err(JsError::Type(
+            "Reflect.deleteProperty called on non-object".into(),
+        ));
+    }
     let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = match obj_mut(target) {
         Some(o) => o,
-        None => return JsValue::FALSE,
+        None => return Ok(JsValue::FALSE),
     };
     let name = to_string(key);
-    let had = obj.get_own_property_by_name(&name).is_some();
-    if had {
-        obj.delete_property_by_name(&name);
+    if obj.get_own_property_by_name(&name).is_none() {
+        // Property does not exist; spec says return true.
+        return Ok(JsValue::TRUE);
     }
-    JsValue::new_bool(had)
+    let success = obj.delete_property_by_name(&name);
+    Ok(JsValue::new_bool(success))
 }
 
-fn dispatch_reflect_get(args: &[JsValue]) -> JsValue {
+fn dispatch_reflect_get(args: &[JsValue]) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !target.is_object() && target.tag() != JsTag::FunctionBytecode as i32 {
+        return Err(JsError::Type("Reflect.get called on non-object".into()));
+    }
     let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = match obj_ref(target) {
         Some(o) => o,
-        None => return JsValue::UNDEFINED,
+        None => return Ok(JsValue::UNDEFINED),
     };
     let name = to_string(key);
-    obj.get_property_by_name(&name)
-        .unwrap_or(JsValue::UNDEFINED)
+    Ok(obj
+        .get_property_by_name(&name)
+        .unwrap_or(JsValue::UNDEFINED))
 }
 
 fn dispatch_reflect_get_own_property_descriptor(
     args: &[JsValue],
     runtime: &mut JsRuntime,
-) -> JsValue {
+) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !target.is_object() && target.tag() != JsTag::FunctionBytecode as i32 {
+        return Err(JsError::Type(
+            "Reflect.getOwnPropertyDescriptor called on non-object".into(),
+        ));
+    }
     let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = match obj_ref(target) {
         Some(o) => o,
-        None => return JsValue::UNDEFINED,
+        None => return Ok(JsValue::UNDEFINED),
     };
     let name = to_string(key);
     let val = match obj.get_own_property_by_name(&name) {
         Some(v) => v,
-        None => return JsValue::UNDEFINED,
+        None => return Ok(JsValue::UNDEFINED),
     };
     // Build a descriptor object {value, writable, enumerable, configurable}.
     let shape = rjs_core::Shape::new(None);
@@ -20488,43 +20503,56 @@ fn dispatch_reflect_get_own_property_descriptor(
         "configurable".to_owned(),
         JsValue::new_bool(flags.contains(PropertyFlags::CONFIGURABLE)),
     );
-    leak_object(runtime, desc)
+    Ok(leak_object(runtime, desc))
 }
 
-fn dispatch_reflect_get_prototype_of(args: &[JsValue]) -> JsValue {
+fn dispatch_reflect_get_prototype_of(args: &[JsValue]) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !target.is_object() && target.tag() != JsTag::FunctionBytecode as i32 {
+        return Err(JsError::Type(
+            "Reflect.getPrototypeOf called on non-object".into(),
+        ));
+    }
     if !target.is_object() {
-        return JsValue::NULL;
+        return Ok(JsValue::NULL);
     }
     let ptr = match target.as_ptr() {
         Some(p) => p,
-        None => return JsValue::NULL,
+        None => return Ok(JsValue::NULL),
     };
     let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-    match obj.get_proto() {
+    Ok(match obj.get_proto() {
         Some(proto_ptr) => JsValue::new_ptr(JsTag::Object, proto_ptr.cast::<u8>()),
         None => JsValue::NULL,
-    }
+    })
 }
 
-fn dispatch_reflect_has(args: &[JsValue]) -> JsValue {
+fn dispatch_reflect_has(args: &[JsValue]) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !target.is_object() && target.tag() != JsTag::FunctionBytecode as i32 {
+        return Err(JsError::Type("Reflect.has called on non-object".into()));
+    }
     let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = match obj_ref(target) {
         Some(o) => o,
-        None => return JsValue::FALSE,
+        None => return Ok(JsValue::FALSE),
     };
     let name = to_string(key);
-    JsValue::new_bool(obj.get_property_by_name(&name).is_some())
+    Ok(JsValue::new_bool(obj.get_property_by_name(&name).is_some()))
 }
 
-fn dispatch_reflect_is_extensible(args: &[JsValue]) -> JsValue {
+fn dispatch_reflect_is_extensible(args: &[JsValue]) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !target.is_object() && target.tag() != JsTag::FunctionBytecode as i32 {
+        return Err(JsError::Type(
+            "Reflect.isExtensible called on non-object".into(),
+        ));
+    }
     let obj = match obj_ref(target) {
         Some(o) => o,
-        None => return JsValue::FALSE,
+        None => return Ok(JsValue::FALSE),
     };
-    JsValue::new_bool(obj.is_extensible())
+    Ok(JsValue::new_bool(obj.is_extensible()))
 }
 
 fn dispatch_reflect_own_keys(
@@ -20547,37 +20575,71 @@ fn dispatch_reflect_own_keys(
     Ok(create_array_from_values(runtime, &keys))
 }
 
-fn dispatch_reflect_prevent_extensions(args: &[JsValue]) -> JsValue {
+fn dispatch_reflect_prevent_extensions(args: &[JsValue]) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !target.is_object() && target.tag() != JsTag::FunctionBytecode as i32 {
+        return Err(JsError::Type(
+            "Reflect.preventExtensions called on non-object".into(),
+        ));
+    }
     let obj = match obj_mut(target) {
         Some(o) => o,
-        None => return JsValue::FALSE,
+        None => return Ok(JsValue::FALSE),
     };
     obj.prevent_extensions();
-    JsValue::TRUE
+    Ok(JsValue::TRUE)
 }
 
-fn dispatch_reflect_set(args: &[JsValue]) -> JsValue {
+fn dispatch_reflect_set(args: &[JsValue]) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !target.is_object() && target.tag() != JsTag::FunctionBytecode as i32 {
+        return Err(JsError::Type("Reflect.set called on non-object".into()));
+    }
     let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let value = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = match obj_mut(target) {
         Some(o) => o,
-        None => return JsValue::FALSE,
+        None => return Ok(JsValue::FALSE),
     };
     let name = to_string(key);
+    // Per spec, Reflect.set returns false when the assignment would be rejected
+    // (e.g., setting an own non-writable data property or assigning to a frozen
+    // object). Approximate this by checking the existing flag bits and the
+    // object's extensibility before falling back to the existing setter.
+    if !obj.is_extensible() && !obj.has_own_property_by_name(&name) {
+        return Ok(JsValue::FALSE);
+    }
+    if obj.has_own_property_by_name(&name) {
+        let flags = obj.get_property_flags(&name);
+        if !flags.contains(PropertyFlags::WRITABLE) && !flags.contains(PropertyFlags::GETSET) {
+            return Ok(JsValue::FALSE);
+        }
+    }
     obj.set_property_by_name(name, value);
-    JsValue::TRUE
+    Ok(JsValue::TRUE)
 }
 
-fn dispatch_reflect_set_prototype_of(args: &[JsValue]) -> JsValue {
+fn dispatch_reflect_set_prototype_of(args: &[JsValue]) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !target.is_object() && target.tag() != JsTag::FunctionBytecode as i32 {
+        return Err(JsError::Type(
+            "Reflect.setPrototypeOf called on non-object".into(),
+        ));
+    }
     let proto = args.get(1).copied().unwrap_or(JsValue::NULL);
+    if !proto.is_object() && !proto.is_null() {
+        return Err(JsError::Type(
+            "Reflect.setPrototypeOf: prototype must be an object or null".into(),
+        ));
+    }
     let obj = match obj_mut(target) {
         Some(o) => o,
-        None => return JsValue::FALSE,
+        None => return Ok(JsValue::FALSE),
     };
-    if proto.is_null() {
+    if !obj.is_extensible() {
+        return Ok(JsValue::FALSE);
+    }
+    Ok(if proto.is_null() {
         obj.clear_proto();
         JsValue::TRUE
     } else if proto.is_object() {
@@ -20589,7 +20651,7 @@ fn dispatch_reflect_set_prototype_of(args: &[JsValue]) -> JsValue {
         }
     } else {
         JsValue::FALSE
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
