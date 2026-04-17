@@ -15909,13 +15909,54 @@ fn view_byte_offset_dynamic(obj: &JsObject) -> JsValue {
         Some(b) => b,
         None => return JsValue::new_int(0),
     };
-    let total = buf.buffer_data().map_or(0, <[u8]>::len);
-    if arraybuffer_is_detached(buf) || stored_off > total {
-        JsValue::new_int(0)
-    } else {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        JsValue::new_int(stored_off as i32)
+    if arraybuffer_is_detached(buf) {
+        return JsValue::new_int(0);
     }
+    let total = buf.buffer_data().map_or(0, <[u8]>::len);
+    // A fixed-length view whose window is no longer fully contained in the
+    // (now-shrunk) buffer is considered out-of-bounds and reports 0 for
+    // byteOffset/length/byteLength per spec.
+    if view_is_out_of_bounds(obj, total, stored_off) {
+        return JsValue::new_int(0);
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    JsValue::new_int(stored_off as i32)
+}
+
+/// Check whether a fixed-length view's byte window is fully within the
+/// buffer's current byte length. Auto-tracking views are never
+/// out-of-bounds by this definition (their length clips to the buffer).
+fn view_is_out_of_bounds(obj: &JsObject, buffer_total: usize, byte_offset: usize) -> bool {
+    let auto_length = obj
+        .get_own_property_by_name("$$auto_length")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if auto_length {
+        return byte_offset > buffer_total;
+    }
+    // Compute the window size in bytes for both typed arrays and DataViews.
+    let byte_len = if obj.has_own_property_by_name("$$is_typed_array") {
+        let kind_raw = obj
+            .get_own_property_by_name("$$kind")
+            .and_then(|v| v.as_int())
+            .unwrap_or(0);
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        let Some(kind) = TypedArrayKind::from_u8(kind_raw as u8) else {
+            return false;
+        };
+        let stored_len = obj
+            .get_own_property_by_name("$$length")
+            .and_then(|v| v.as_int())
+            .unwrap_or(0) as usize;
+        stored_len * kind.element_size()
+    } else if obj.has_own_property_by_name("$$is_data_view") {
+        obj.get_own_property_by_name("byteLength")
+            .and_then(|v| v.as_int())
+            .unwrap_or(0) as usize
+    } else {
+        return false;
+    };
+    byte_offset + byte_len > buffer_total
 }
 
 /// Return the current `byteLength` of a DataView.
