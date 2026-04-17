@@ -2770,6 +2770,14 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
             make_method_value(methods::MethodId::ArrayValues),
             non_enum,
         );
+    } else if builtin_id == BuiltinFn::Iterator as usize {
+        // Iterator.prototype[Symbol.iterator] is the spec-defined identity
+        // helper that simply returns its `this` value.
+        obj.set_property_with_flags(
+            iterator_key,
+            make_method_value(methods::MethodId::IteratorIdentity),
+            non_enum,
+        );
     }
     // RegExp.prototype: add Symbol.match, Symbol.replace, Symbol.search,
     // Symbol.split, Symbol.matchAll so that `r[Symbol.match]` etc. resolve.
@@ -2866,6 +2874,10 @@ fn resolve_builtin_object_prop(builtin_id: usize, name: &str) -> Option<JsValue>
     // Map constructor properties
     if builtin_id == BuiltinFn::Map as usize && name == "groupBy" {
         return Some(make_method_value(MethodId::MapGroupBy));
+    }
+    // RegExp static methods (e.g. RegExp.escape)
+    if builtin_id == BuiltinFn::RegExp as usize {
+        return methods::resolve_regexp_static(name);
     }
     None
 }
@@ -6513,6 +6525,13 @@ fn dispatch_method(
         MethodId::IteratorFrom => dispatch_iterator_from(args, state, ctx, runtime),
         MethodId::ObjectGroupBy => dispatch_object_group_by(args, state, ctx, runtime),
         MethodId::MapGroupBy => dispatch_map_group_by(args, state, ctx, runtime),
+        // RegExp.escape (ES2025)
+        MethodId::RegExpEscape => dispatch_regexp_escape(args),
+        // JSON.rawJSON / JSON.isRawJSON (ES2025 source-text proposal)
+        MethodId::JsonRawJSON => dispatch_json_raw_json(args, runtime),
+        MethodId::JsonIsRawJSON => Ok(dispatch_json_is_raw_json(args)),
+        // Iterator.prototype[Symbol.iterator] — identity (returns `this`).
+        MethodId::IteratorIdentity => Ok(receiver),
     }
 }
 
@@ -7673,6 +7692,150 @@ fn to_number_i64(val: JsValue) -> i64 {
     })
 }
 
+/// `RegExp.escape(string)` — return a string with all syntactically significant
+/// regular-expression characters escaped so that the result, when used as a
+/// `RegExp` source, matches the original string verbatim.
+///
+/// Implementation follows the ES2025 RegExp.escape proposal:
+/// any character that has special meaning in a pattern (including the
+/// punctuation set, the leading-digit/letter rule for the first character,
+/// and most ASCII whitespace) is replaced by an escape sequence.
+fn dispatch_regexp_escape(args: &[JsValue]) -> Result<JsValue, JsError> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !val.is_string() {
+        return Err(JsError::Type(
+            "RegExp.escape requires a string argument".into(),
+        ));
+    }
+    let s = methods::js_value_to_rust_string(val);
+    let mut out = String::with_capacity(s.len() + 4);
+
+    let mut chars = s.chars();
+    let first = chars.next();
+    if let Some(c) = first {
+        // Per the proposal, the first character is escaped via \x or \u when
+        // it's an ASCII letter, digit, or underscore so that the result is
+        // safe to splice into another regex (avoids forming \d, \1, identifier
+        // continuations, etc.).
+        if c.is_ascii_alphanumeric() || c == '_' {
+            write_unicode_escape(&mut out, c);
+        } else {
+            write_escaped_regexp_char(&mut out, c);
+        }
+    }
+    for c in chars {
+        write_escaped_regexp_char(&mut out, c);
+    }
+    Ok(methods::make_string_value(&out))
+}
+
+/// Escape a single character for use in a `RegExp` source.
+fn write_escaped_regexp_char(out: &mut String, c: char) {
+    match c {
+        // ECMAScript SyntaxCharacter set — must always be backslash-escaped.
+        '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/' => {
+            out.push('\\');
+            out.push(c);
+        }
+        // Unicode-aware whitespace and control characters require numeric
+        // escapes; the proposal lists \t \n \v \f \r and other line / format
+        // controls explicitly. Stick to a stable hex/u-escape for everything
+        // ASCII-control and non-printable.
+        '\t' => out.push_str("\\t"),
+        '\n' => out.push_str("\\n"),
+        '\u{000B}' => out.push_str("\\v"),
+        '\u{000C}' => out.push_str("\\f"),
+        '\r' => out.push_str("\\r"),
+        ',' | '-' | '=' | '<' | '>' | '#' | '&' | '!' | '%' | ':' | ';' | '@' | '~' | '`' | '\''
+        | '"' => {
+            // Punctuation that can change meaning inside character classes or
+            // alternation contexts is escaped via \x escapes for safety.
+            write_unicode_escape(out, c);
+        }
+        c if (c as u32) < 0x20 || (0x7F..=0x9F).contains(&(c as u32)) => {
+            write_unicode_escape(out, c);
+        }
+        // Other ASCII printable chars and Unicode letters / digits are safe.
+        _ => out.push(c),
+    }
+}
+
+/// Write `c` as a `\xHH` (BMP) or `\u{...}` escape.
+fn write_unicode_escape(out: &mut String, c: char) {
+    let code = c as u32;
+    if code <= 0xFF {
+        let _ = write!(out, "\\x{code:02X}");
+    } else if code <= 0xFFFF {
+        let _ = write!(out, "\\u{code:04X}");
+    } else {
+        let _ = write!(out, "\\u{{{code:X}}}");
+    }
+}
+
+/// Marker property used to identify objects produced by `JSON.rawJSON`.
+const RAW_JSON_MARKER: &str = "$$rawJSON";
+
+/// `JSON.rawJSON(text)` — wrap a JSON-formatted string so that
+/// `JSON.stringify` will splice it in verbatim.
+///
+/// The wrapper is a frozen object with a single `rawJSON` property holding
+/// the validated text plus an internal marker recognised by `isRawJSON` and
+/// the stringifier.
+fn dispatch_json_raw_json(args: &[JsValue], runtime: &mut JsRuntime) -> Result<JsValue, JsError> {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if val.is_object() || val.is_undefined() {
+        return Err(JsError::Type(
+            "JSON.rawJSON: argument must be a JSON-compatible primitive".into(),
+        ));
+    }
+    let text = to_string(val);
+    if text.is_empty() {
+        return Err(JsError::Syntax("JSON.rawJSON: empty text".into()));
+    }
+    // Reject leading/trailing whitespace per the proposal.
+    let first = text.chars().next().unwrap_or(' ');
+    let last = text.chars().last().unwrap_or(' ');
+    if first.is_whitespace() || last.is_whitespace() {
+        return Err(JsError::Syntax(
+            "JSON.rawJSON: text must not have leading or trailing whitespace".into(),
+        ));
+    }
+    // Validate that the text parses as a single JSON value (any whitespace-only
+    // or trailing characters trigger SyntaxError).
+    json_parse_to_js(&text, runtime)?;
+
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = rjs_core::JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    let frozen_flags =
+        PropertyFlags::from_raw(PropertyFlags::ENUMERABLE.bits());
+    obj.set_property_with_flags(
+        "rawJSON".to_owned(),
+        methods::make_string_value(&text),
+        frozen_flags,
+    );
+    obj.set_property_with_flags(
+        RAW_JSON_MARKER.to_owned(),
+        methods::make_string_value(&text),
+        PropertyFlags::EMPTY,
+    );
+    obj.freeze();
+    Ok(leak_object(runtime, obj))
+}
+
+/// `JSON.isRawJSON(value)` — `true` iff the value was produced by
+/// `JSON.rawJSON` (i.e., bears the internal marker property).
+fn dispatch_json_is_raw_json(args: &[JsValue]) -> JsValue {
+    let val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !val.is_object() {
+        return JsValue::new_bool(false);
+    }
+    let Some(ptr) = val.as_ptr() else {
+        return JsValue::new_bool(false);
+    };
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    JsValue::new_bool(obj.get_own_property_by_name(RAW_JSON_MARKER).is_some())
+}
+
 fn dispatch_json_stringify(
     runtime: &mut JsRuntime,
     args: &[JsValue],
@@ -7770,6 +7933,18 @@ fn json_stringify_value(
     state: &mut VmState<'_>,
     ctx: &mut JsContext,
 ) -> Result<Option<String>, JsError> {
+    // JSON.rawJSON wrappers are spliced into the output verbatim.
+    if value.is_object()
+        && let Some(ptr) = value.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(raw) = obj.get_own_property_by_name(RAW_JSON_MARKER)
+            && raw.is_string()
+        {
+            return Ok(Some(methods::js_value_to_rust_string(raw)));
+        }
+    }
+
     // Check for toJSON method on objects
     let value = if value.is_object()
         && let Some(ptr) = value.as_ptr()

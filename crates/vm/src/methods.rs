@@ -436,6 +436,16 @@ pub enum MethodId {
     DataViewSetUint32 = 855,
     DataViewSetFloat32 = 856,
     DataViewSetFloat64 = 857,
+    // RegExp static methods
+    /// `RegExp.escape(string)` — escapes special regexp characters.
+    RegExpEscape = 900,
+    // JSON static methods (ES2025 source-text proposal)
+    /// `JSON.rawJSON(text)` — wrap a pre-stringified JSON snippet.
+    JsonRawJSON = 901,
+    /// `JSON.isRawJSON(value)` — check whether a value is a rawJSON wrapper.
+    JsonIsRawJSON = 902,
+    /// `Iterator.prototype[Symbol.iterator]` — identity helper that returns `this`.
+    IteratorIdentity = 903,
 }
 
 /// Return the JavaScript name and expected argument count for a built-in
@@ -828,6 +838,12 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::DataViewSetUint32 => ("setUint32", 2),
         MethodId::DataViewSetFloat32 => ("setFloat32", 2),
         MethodId::DataViewSetFloat64 => ("setFloat64", 2),
+        // RegExp static methods
+        MethodId::RegExpEscape => ("escape", 1),
+        // JSON static (ES2025)
+        MethodId::JsonRawJSON => ("rawJSON", 1),
+        MethodId::JsonIsRawJSON => ("isRawJSON", 1),
+        MethodId::IteratorIdentity => ("[Symbol.iterator]", 0),
     }
 }
 
@@ -1201,6 +1217,11 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         881 => Some(MethodId::IteratorFrom),
         882 => Some(MethodId::ObjectGroupBy),
         883 => Some(MethodId::MapGroupBy),
+        // Newer (ES2025) static helpers
+        900 => Some(MethodId::RegExpEscape),
+        901 => Some(MethodId::JsonRawJSON),
+        902 => Some(MethodId::JsonIsRawJSON),
+        903 => Some(MethodId::IteratorIdentity),
         _ => None,
     }
 }
@@ -2011,6 +2032,16 @@ pub fn resolve_json_static(name: &str) -> Option<JsValue> {
     match name {
         "parse" => Some(make_method_value(MethodId::JsonParse)),
         "stringify" => Some(make_method_value(MethodId::JsonStringify)),
+        "rawJSON" => Some(make_method_value(MethodId::JsonRawJSON)),
+        "isRawJSON" => Some(make_method_value(MethodId::JsonIsRawJSON)),
+        _ => None,
+    }
+}
+
+/// Resolve a property access on the `RegExp` builtin namespace.
+pub fn resolve_regexp_static(name: &str) -> Option<JsValue> {
+    match name {
+        "escape" => Some(make_method_value(MethodId::RegExpEscape)),
         _ => None,
     }
 }
