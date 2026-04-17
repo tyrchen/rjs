@@ -12958,7 +12958,8 @@ fn build_function_value_descriptor(
     // --- Builtin constructor / namespace ---
     if func_idx >= BUILTIN_FN_MARKER {
         let builtin_id = func_idx - BUILTIN_FN_MARKER;
-        // Symbol.species is an accessor: { get: fn, set: undefined, enumerable: false, configurable: true }.
+        // Symbol.species is an accessor: { get: fn, set: undefined, enumerable: false,
+        // configurable: true }.
         if prop_name == format!("@@symbol_{SYM_SPECIES}") && builtin_has_species(builtin_id) {
             let getter = methods::make_method_value(methods::MethodId::SpeciesGetter);
             return make_accessor_descriptor(getter, JsValue::UNDEFINED, false, true, runtime);
@@ -19187,21 +19188,31 @@ fn dispatch_promise_static_resolve(
 ) -> Result<JsValue, JsError> {
     // Step 1: If Type(C) is not Object, throw TypeError.
     if !receiver.is_object() && receiver.tag() != JsTag::FunctionBytecode as i32 {
-        return Err(JsError::Type("Promise.resolve: `this` is not an object".into()));
+        return Err(JsError::Type(
+            "Promise.resolve: `this` is not an object".into(),
+        ));
     }
     // Step 2: If IsPromise(x), check if x.constructor === this.
     if let Some(obj) = obj_ref(value)
         && promise_state_ptr(value).is_some()
     {
-        let ctor = obj.get_property_by_name("constructor").unwrap_or(JsValue::UNDEFINED);
+        let ctor = obj
+            .get_property_by_name("constructor")
+            .unwrap_or(JsValue::UNDEFINED);
         if same_value(ctor, receiver) {
             return Ok(value);
         }
     }
     // Step 3: Create a new promise capability and resolve with x.
-    let (promise, resolve_fn, _reject_fn) =
-        new_promise_capability(receiver, state, ctx, runtime)?;
-    invoke_callable(resolve_fn, JsValue::UNDEFINED, &[value], state, ctx, runtime)?;
+    let (promise, resolve_fn, _reject_fn) = new_promise_capability(receiver, state, ctx, runtime)?;
+    invoke_callable(
+        resolve_fn,
+        JsValue::UNDEFINED,
+        &[value],
+        state,
+        ctx,
+        runtime,
+    )?;
     Ok(promise)
 }
 
@@ -19369,10 +19380,8 @@ fn dispatch_promise_then(
     // Subclass path: build a capability via C and attach passthrough reactions.
     let (result, resolve_fn, reject_fn) = new_promise_capability(species, state, ctx, runtime)?;
     // Wrap handlers so their result settles the capability.
-    let wrapped_fulfill =
-        make_then_wrapper(runtime, resolve_fn, reject_fn, on_fulfilled, true);
-    let wrapped_reject =
-        make_then_wrapper(runtime, resolve_fn, reject_fn, on_rejected, false);
+    let wrapped_fulfill = make_then_wrapper(runtime, resolve_fn, reject_fn, on_fulfilled, true);
+    let wrapped_reject = make_then_wrapper(runtime, resolve_fn, reject_fn, on_rejected, false);
     let _ = promise_then_attach(runtime, receiver, wrapped_fulfill, wrapped_reject);
     Ok(result)
 }
@@ -19457,7 +19466,14 @@ fn try_call_then_wrapper(
     // If no handler, passthrough fulfill / rethrow reject.
     if !is_callable(handler) {
         if is_fulfill {
-            let _ = invoke_callable(resolve_fn, JsValue::UNDEFINED, &[value], state, ctx, runtime);
+            let _ = invoke_callable(
+                resolve_fn,
+                JsValue::UNDEFINED,
+                &[value],
+                state,
+                ctx,
+                runtime,
+            );
         } else {
             let _ = invoke_callable(reject_fn, JsValue::UNDEFINED, &[value], state, ctx, runtime);
         }
@@ -19465,12 +19481,25 @@ fn try_call_then_wrapper(
     }
     match invoke_callable(handler, JsValue::UNDEFINED, &[value], state, ctx, runtime) {
         Ok(result) => {
-            let _ = invoke_callable(resolve_fn, JsValue::UNDEFINED, &[result], state, ctx, runtime);
+            let _ = invoke_callable(
+                resolve_fn,
+                JsValue::UNDEFINED,
+                &[result],
+                state,
+                ctx,
+                runtime,
+            );
         }
         Err(e) => {
             let reason = js_error_to_value(runtime, &e);
-            let _ =
-                invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime);
+            let _ = invoke_callable(
+                reject_fn,
+                JsValue::UNDEFINED,
+                &[reason],
+                state,
+                ctx,
+                runtime,
+            );
         }
     }
     Some(Ok(JsValue::UNDEFINED))
@@ -19486,7 +19515,14 @@ fn dispatch_promise_catch(
     // Spec §27.2.5.1: `Return ? Invoke(promise, "then", « undefined, onRejected »).`
     // Invoke respects user-overridden `.then`.
     let on_rejected = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    invoke_promise_then(receiver, JsValue::UNDEFINED, on_rejected, state, ctx, runtime)
+    invoke_promise_then(
+        receiver,
+        JsValue::UNDEFINED,
+        on_rejected,
+        state,
+        ctx,
+        runtime,
+    )
 }
 
 fn dispatch_promise_finally(
@@ -19570,8 +19606,7 @@ fn dispatch_promise_any(
 /// 1. If `this` is not an object, throw TypeError.
 /// 2. Create a promise capability via `NewPromiseCapability(this)`.
 /// 3. Get `this.resolve`. If not callable, reject with a TypeError.
-/// 4. Iterate; for each item call `this.resolve(item)` and attach per-slot
-///    handlers.
+/// 4. Iterate; for each item call `this.resolve(item)` and attach per-slot handlers.
 /// 5. Iterator errors → reject the capability (not throw).
 fn promise_combinator(
     receiver: JsValue,
@@ -19596,31 +19631,54 @@ fn promise_combinator(
         Ok(_) => {
             let reason_err = JsError::Type("this.resolve is not callable".into());
             let reason = js_error_to_value(runtime, &reason_err);
-            invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime)?;
+            invoke_callable(
+                reject_fn,
+                JsValue::UNDEFINED,
+                &[reason],
+                state,
+                ctx,
+                runtime,
+            )?;
             return Ok(result);
         }
         Err(e) => {
             let reason = js_error_to_value(runtime, &e);
-            invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime)?;
+            invoke_callable(
+                reject_fn,
+                JsValue::UNDEFINED,
+                &[reason],
+                state,
+                ctx,
+                runtime,
+            )?;
             return Ok(result);
         }
     };
     // Step 3: Get iterator. `null`/`undefined` or non-iterable → reject.
     let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let iter_result = get_iterator_for_combinator(arg, state, ctx, runtime);
-    let (iter_handle, mut array_items_iter): (Option<JsValue>, Option<std::vec::IntoIter<JsValue>>) =
-        match iter_result {
-            Ok(Some(iter)) => (Some(iter), None),
-            Ok(None) => {
-                let items = obj_ref(arg).map(collect_array_elements).unwrap_or_default();
-                (None, Some(items.into_iter()))
-            }
-            Err(e) => {
-                let reason = js_error_to_value(runtime, &e);
-                invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime)?;
-                return Ok(result);
-            }
-        };
+    let (iter_handle, mut array_items_iter): (
+        Option<JsValue>,
+        Option<std::vec::IntoIter<JsValue>>,
+    ) = match iter_result {
+        Ok(Some(iter)) => (Some(iter), None),
+        Ok(None) => {
+            let items = obj_ref(arg).map(collect_array_elements).unwrap_or_default();
+            (None, Some(items.into_iter()))
+        }
+        Err(e) => {
+            let reason = js_error_to_value(runtime, &e);
+            invoke_callable(
+                reject_fn,
+                JsValue::UNDEFINED,
+                &[reason],
+                state,
+                ctx,
+                runtime,
+            )?;
+            return Ok(result);
+        }
+    };
     // Step 4: iterate, and for each item call `this.resolve(item)` and
     // `.then(onf, onr)` to register the coordinator. The coordinator is
     // allocated with a sentinel refcount of 1 that we release once iteration
@@ -19692,10 +19750,11 @@ fn promise_combinator(
             c.refcount += 1;
         }
         // `this.resolve(value)`
-        let next_promise = match invoke_callable(resolve_method, receiver, &[value], state, ctx, runtime) {
-            Ok(p) => p,
-            Err(e) => break Err((e, true)),
-        };
+        let next_promise =
+            match invoke_callable(resolve_method, receiver, &[value], state, ctx, runtime) {
+                Ok(p) => p,
+                Err(e) => break Err((e, true)),
+            };
         let onf = make_combinator_handler(runtime, coord_ptr, index, true);
         let onr = make_combinator_handler(runtime, coord_ptr, index, false);
         if let Err(e) = invoke_promise_then(next_promise, onf, onr, state, ctx, runtime) {
@@ -19725,8 +19784,7 @@ fn promise_combinator(
                             let errs = c.errors[..n].to_vec();
                             let errors_arr = create_array_from_values(runtime, &errs);
                             let msg = methods::make_string_value("All promises were rejected");
-                            let agg_err =
-                                create_aggregate_error(runtime, &[errors_arr, msg]);
+                            let agg_err = create_aggregate_error(runtime, &[errors_arr, msg]);
                             (None, Some((c.reject_fn, agg_err)), c.refcount == 0)
                         }
                         AllKind::Race => (None, None, c.refcount == 0),
@@ -19758,7 +19816,14 @@ fn promise_combinator(
         // the original reject_fn captured in the closure.
         if let Err(e) = invoke_callable(f, JsValue::UNDEFINED, &[v], state, ctx, runtime) {
             let reason = js_error_to_value(runtime, &e);
-            let _ = invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime);
+            let _ = invoke_callable(
+                reject_fn,
+                JsValue::UNDEFINED,
+                &[reason],
+                state,
+                ctx,
+                runtime,
+            );
         }
     }
     if let Some((f, v)) = reject_call {
@@ -19770,7 +19835,6 @@ fn promise_combinator(
     }
     Ok(result)
 }
-
 
 /// Get an iterator for an argument to a Promise combinator. Returns
 /// `Ok(Some(iter))` for proper iterables, `Ok(None)` for the array fast-path
@@ -19813,7 +19877,6 @@ fn call_iterator_return(
     invoke_callable(ret_method, iter, &[], state, ctx, runtime)
 }
 
-
 /// Read `obj.resolve` via normal property access semantics.
 ///
 /// For builtin constructors, user-defined properties stored via the globals
@@ -19853,7 +19916,9 @@ fn get_own_or_inherited_prop(
     if !obj.is_object() {
         return Ok(JsValue::UNDEFINED);
     }
-    let ptr = obj.as_ptr().ok_or_else(|| JsError::Type("not an object".into()))?;
+    let ptr = obj
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("not an object".into()))?;
     let obj_ref_val: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
     // Accessor first — may throw.
     if let Some(val) = obj_ref_val.get_own_property_by_name(name) {
@@ -19889,7 +19954,9 @@ fn invoke_promise_then(
 ) -> Result<JsValue, JsError> {
     // Per spec, `Invoke` begins with `ToObject` — null/undefined throw.
     if p.is_null_or_undefined() {
-        return Err(JsError::Type("cannot invoke `then` on null or undefined".into()));
+        return Err(JsError::Type(
+            "cannot invoke `then` on null or undefined".into(),
+        ));
     }
     // Spec calls `Invoke(p, "then", ...)` which respects user-overridden `.then`.
     let then_fn = get_own_or_inherited_prop(p, "then", state, ctx, runtime)?;
@@ -19972,8 +20039,7 @@ fn make_combinator_handler(
     );
     // Per spec, Promise.all Resolve Element functions have length 1 and the
     // standard { writable: false, enumerable: false, configurable: true }.
-    let non_enum =
-        PropertyFlags::from_raw(PropertyFlags::CONFIGURABLE.bits());
+    let non_enum = PropertyFlags::from_raw(PropertyFlags::CONFIGURABLE.bits());
     obj.set_property_with_flags("length".to_owned(), JsValue::new_int(1), non_enum);
     obj.set_property_with_flags("name".to_owned(), make_string_value(""), non_enum);
     leak_object(runtime, obj)
@@ -20007,7 +20073,15 @@ fn try_call_combinator_handler(
     let coord_ptr = addr as *mut CombinatorCoordinator;
     let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let is_fulfill_input = kind_flag == 1;
-    let result = combinator_coord_update(coord_ptr, index, is_fulfill_input, value, state, ctx, runtime);
+    let result = combinator_coord_update(
+        coord_ptr,
+        index,
+        is_fulfill_input,
+        value,
+        state,
+        ctx,
+        runtime,
+    );
     Some(result)
 }
 
