@@ -19586,39 +19586,57 @@ fn promise_combinator(
     let coord = Box::new(CombinatorCoordinator::new(1, resolve_fn, reject_fn, kind));
     let coord_ptr = Box::into_raw(coord);
     let mut index: usize = 0;
-    let iteration_result = loop {
+    // `iteration_result` is Ok(n) on done, Err((e, close_iter)) otherwise.
+    // close_iter is true only when the error prevents us from marking the
+    // iterator as done (e.g. before we've accessed `value`). Spec steps:
+    //   - `IteratorStep` abrupt → done=true, no close needed.
+    //   - `done` getter throws → abrupt; iterator is NOT yet done → close.
+    //   - `value` getter throws → done=true per step f, no close.
+    //   - `this.resolve(item)` throws → iterator still alive → close.
+    //   - `.then()` throws → iterator still alive → close.
+    let iteration_result: Result<usize, (JsError, bool)> = loop {
         // Obtain next item from either source.
-        let value_opt: Option<Result<JsValue, JsError>> = if let Some(iter) = iter_handle {
-            match iterator_next(iter, state, ctx, runtime) {
-                Ok(step) => {
-                    if !step.is_object() {
-                        Some(Err(JsError::Type("iterator result is not an object".into())))
-                    } else {
-                        match get_own_or_inherited_prop(step, "done", state, ctx, runtime) {
-                            Ok(done) => {
-                                if is_truthy(done) {
-                                    None
-                                } else {
-                                    match get_own_or_inherited_prop(step, "value", state, ctx, runtime) {
-                                        Ok(v) => Some(Ok(v)),
-                                        Err(e) => Some(Err(e)),
+        let (value_opt, close_iter): (Option<Result<JsValue, JsError>>, bool) =
+            if let Some(iter) = iter_handle {
+                match iterator_next(iter, state, ctx, runtime) {
+                    // IteratorStep abrupt → no close (already done).
+                    Err(e) => (Some(Err(e)), false),
+                    Ok(step) => {
+                        if !step.is_object() {
+                            (
+                                Some(Err(JsError::Type(
+                                    "iterator result is not an object".into(),
+                                ))),
+                                false,
+                            )
+                        } else {
+                            match get_own_or_inherited_prop(step, "done", state, ctx, runtime) {
+                                Err(e) => (Some(Err(e)), true),
+                                Ok(done) => {
+                                    if is_truthy(done) {
+                                        (None, false)
+                                    } else {
+                                        match get_own_or_inherited_prop(
+                                            step, "value", state, ctx, runtime,
+                                        ) {
+                                            // `value` getter abrupt → done=true → no close.
+                                            Ok(v) => (Some(Ok(v)), false),
+                                            Err(e) => (Some(Err(e)), false),
+                                        }
                                     }
                                 }
                             }
-                            Err(e) => Some(Err(e)),
                         }
                     }
                 }
-                Err(e) => Some(Err(e)),
-            }
-        } else if let Some(items) = array_items_iter.as_mut() {
-            items.next().map(Ok)
-        } else {
-            None
-        };
+            } else if let Some(items) = array_items_iter.as_mut() {
+                (items.next().map(Ok), false)
+            } else {
+                (None, false)
+            };
         let value = match value_opt {
             None => break Ok(index),
-            Some(Err(e)) => break Err((e, true)),
+            Some(Err(e)) => break Err((e, close_iter)),
             Some(Ok(v)) => v,
         };
         // Grow coordinator for this slot (synchronously before any .then call).
@@ -19690,10 +19708,18 @@ fn promise_combinator(
         }
     };
     if let Some((f, v)) = resolve_call {
-        invoke_callable(f, JsValue::UNDEFINED, &[v], state, ctx, runtime)?;
+        // If the resolve itself throws (e.g. capability executor had a
+        // poisoned resolve), reject with the thrown reason per
+        // IfAbruptRejectPromise semantics. Obtain reject_fn from the
+        // coordinator if we haven't freed it yet; otherwise re-access via
+        // the original reject_fn captured in the closure.
+        if let Err(e) = invoke_callable(f, JsValue::UNDEFINED, &[v], state, ctx, runtime) {
+            let reason = js_error_to_value(runtime, &e);
+            let _ = invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime);
+        }
     }
     if let Some((f, v)) = reject_call {
-        invoke_callable(f, JsValue::UNDEFINED, &[v], state, ctx, runtime)?;
+        let _ = invoke_callable(f, JsValue::UNDEFINED, &[v], state, ctx, runtime);
     }
     if free {
         // SAFETY: refcount == 0 and no handlers can reference coord any more.
