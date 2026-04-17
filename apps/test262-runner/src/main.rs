@@ -286,8 +286,6 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "tail-call-optimization",
     "SharedArrayBuffer",
     "top-level-await",
-    "resizable-arraybuffer",
-    "arraybuffer-transfer",
     "decorators",
     "explicit-resource-management",
     "Temporal",

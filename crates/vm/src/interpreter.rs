@@ -14993,7 +14993,11 @@ fn construct_data_view(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsVa
             "DataView: argument is not an ArrayBuffer".into(),
         ));
     }
+    if arraybuffer_is_detached(buffer_obj) {
+        return Err(JsError::Type("ArrayBuffer is detached".into()));
+    }
     let byte_length_total = buffer_obj.buffer_data().map_or(0, <[u8]>::len);
+    let is_resizable = arraybuffer_is_resizable(buffer_obj);
     let byte_offset = args
         .get(1)
         .copied()
@@ -15007,7 +15011,9 @@ fn construct_data_view(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsVa
     if byte_offset > byte_length_total {
         return Err(JsError::Range("DataView byte offset out of range".into()));
     }
-    let byte_length = match args.get(2).copied() {
+    let length_arg = args.get(2).copied();
+    let has_length = matches!(length_arg, Some(v) if !v.is_undefined());
+    let byte_length = match length_arg {
         Some(v) if !v.is_undefined() => {
             let n = to_number(v);
             if n < 0.0 {
@@ -15022,6 +15028,7 @@ fn construct_data_view(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsVa
         }
         _ => byte_length_total - byte_offset,
     };
+    let auto_length = is_resizable && !has_length;
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
     obj.set_property_by_name("$$is_data_view".to_owned(), JsValue::new_bool(true));
@@ -15036,6 +15043,9 @@ fn construct_data_view(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsVa
         "byteLength".to_owned(),
         JsValue::new_int(byte_length as i32),
     );
+    if auto_length {
+        obj.set_property_by_name("$$auto_length".to_owned(), JsValue::TRUE);
+    }
     Ok(leak_object(runtime, obj))
 }
 
@@ -15050,6 +15060,9 @@ fn dispatch_arraybuffer_slice(
         return Err(JsError::Type(
             "ArrayBuffer.prototype.slice called on incompatible receiver".into(),
         ));
+    }
+    if arraybuffer_is_detached(obj) {
+        return Err(JsError::Type("ArrayBuffer is detached".into()));
     }
     let data = obj
         .buffer_data()
@@ -15092,6 +15105,10 @@ fn dispatch_arraybuffer_slice(
     new_buf.set_property_by_name("$$is_array_buffer".to_owned(), JsValue::TRUE);
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     new_buf.set_property_by_name("byteLength".to_owned(), JsValue::new_int(new_len as i32));
+    new_buf.set_property_by_name("detached".to_owned(), JsValue::FALSE);
+    new_buf.set_property_by_name("resizable".to_owned(), JsValue::FALSE);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    new_buf.set_property_by_name("maxByteLength".to_owned(), JsValue::new_int(new_len as i32));
     new_buf.set_buffer(new_data);
     Ok(leak_object(runtime, new_buf))
 }
@@ -15363,15 +15380,18 @@ fn dataview_get_buffer_and_offset(
         .get_own_property_by_name("byteOffset")
         .and_then(|v| v.as_int())
         .unwrap_or(0) as usize;
-    let view_length = dv
-        .get_own_property_by_name("byteLength")
-        .and_then(|v| v.as_int())
-        .unwrap_or(0) as usize;
+    // Compute current view length dynamically so resizable-backed DataViews
+    // observe the buffer's current length at each access.
+    #[allow(clippy::cast_sign_loss)]
+    let view_length = dataview_byte_length_dynamic(dv).as_int().unwrap_or(0) as usize;
     let buffer_val = dv
         .get_own_property_by_name("buffer")
         .ok_or_else(|| JsError::Type("DataView has no buffer".into()))?;
     let buffer_obj = obj_ref(buffer_val)
         .ok_or_else(|| JsError::Type("DataView buffer is not an object".into()))?;
+    if arraybuffer_is_detached(buffer_obj) {
+        return Err(JsError::Type("ArrayBuffer is detached".into()));
+    }
     let data = buffer_obj
         .buffer_data()
         .ok_or_else(|| JsError::Type("DataView buffer has been detached".into()))?;
@@ -15423,15 +15443,16 @@ fn dataview_get_buffer_and_offset_mut(
         .get_own_property_by_name("byteOffset")
         .and_then(|v| v.as_int())
         .unwrap_or(0) as usize;
-    let view_length = dv
-        .get_own_property_by_name("byteLength")
-        .and_then(|v| v.as_int())
-        .unwrap_or(0) as usize;
+    #[allow(clippy::cast_sign_loss)]
+    let view_length = dataview_byte_length_dynamic(dv).as_int().unwrap_or(0) as usize;
     let buffer_val = dv
         .get_own_property_by_name("buffer")
         .ok_or_else(|| JsError::Type("DataView has no buffer".into()))?;
     let buffer_obj = obj_mut(buffer_val)
         .ok_or_else(|| JsError::Type("DataView buffer is not an object".into()))?;
+    if arraybuffer_is_detached(buffer_obj) {
+        return Err(JsError::Type("ArrayBuffer is detached".into()));
+    }
     let data = buffer_obj
         .buffer_data_mut()
         .ok_or_else(|| JsError::Type("DataView buffer has been detached".into()))?;
@@ -15815,40 +15836,102 @@ fn make_typed_array_view_ext(
 }
 
 /// Compute the `length`, `byteLength`, or `byteOffset` of a typed-array
-/// view dynamically, so that auto-tracking views on resizable ArrayBuffers
-/// always observe the buffer's current state. Returns `None` if `obj` is
-/// not a typed-array view (fall back to normal property lookup).
+/// view or DataView dynamically, so that auto-tracking views on resizable
+/// ArrayBuffers always observe the buffer's current state. Returns `None`
+/// if `obj` is not a view (fall back to normal property lookup).
 fn typed_array_dynamic_prop(obj: &JsObject, name: &str) -> Option<JsValue> {
-    if !obj.has_own_property_by_name("$$is_typed_array") {
-        return None;
+    if obj.has_own_property_by_name("$$is_typed_array") {
+        let kind_raw = obj.get_own_property_by_name("$$kind")?.as_int()?;
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        let kind = TypedArrayKind::from_u8(kind_raw as u8)?;
+        let elem_size = kind.element_size();
+        let effective = typed_array_effective_length(obj);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        return match name {
+            "length" => Some(JsValue::new_int(effective as i32)),
+            "byteLength" => Some(JsValue::new_int((effective * elem_size) as i32)),
+            "byteOffset" => Some(view_byte_offset_dynamic(obj)),
+            _ => None,
+        };
     }
-    let kind_raw = obj.get_own_property_by_name("$$kind")?.as_int()?;
-    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    let kind = TypedArrayKind::from_u8(kind_raw as u8)?;
-    let elem_size = kind.element_size();
-    let effective = typed_array_effective_length(obj);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    match name {
-        "length" => Some(JsValue::new_int(effective as i32)),
-        "byteLength" => Some(JsValue::new_int((effective * elem_size) as i32)),
-        "byteOffset" => {
-            // If the view became out-of-bounds (length == 0 while the
-            // buffer still has bytes before our offset), byteOffset also
-            // reads as 0 per spec.
-            let stored_off = obj
-                .get_own_property_by_name("$$byte_offset")
-                .and_then(|v| v.as_int())
-                .unwrap_or(0) as usize;
-            let buffer_val = obj.get_own_property_by_name("$$buffer")?;
-            let buf = obj_ref(buffer_val)?;
-            let total = buf.buffer_data().map_or(0, <[u8]>::len);
-            if arraybuffer_is_detached(buf) || stored_off > total {
-                Some(JsValue::new_int(0))
-            } else {
-                Some(JsValue::new_int(stored_off as i32))
-            }
+    if obj.has_own_property_by_name("$$is_data_view") {
+        return match name {
+            "byteLength" => Some(dataview_byte_length_dynamic(obj)),
+            "byteOffset" => Some(view_byte_offset_dynamic(obj)),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Return the current `byteOffset` of a view, clamped to 0 if the view
+/// became out-of-bounds or its backing buffer was detached.
+fn view_byte_offset_dynamic(obj: &JsObject) -> JsValue {
+    let stored_off = obj
+        .get_own_property_by_name("$$byte_offset")
+        .or_else(|| obj.get_own_property_by_name("byteOffset"))
+        .and_then(|v| v.as_int())
+        .unwrap_or(0) as usize;
+    let buffer_val = match obj
+        .get_own_property_by_name("$$buffer")
+        .or_else(|| obj.get_own_property_by_name("buffer"))
+    {
+        Some(v) => v,
+        None => return JsValue::new_int(0),
+    };
+    let buf = match obj_ref(buffer_val) {
+        Some(b) => b,
+        None => return JsValue::new_int(0),
+    };
+    let total = buf.buffer_data().map_or(0, <[u8]>::len);
+    if arraybuffer_is_detached(buf) || stored_off > total {
+        JsValue::new_int(0)
+    } else {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        JsValue::new_int(stored_off as i32)
+    }
+}
+
+/// Return the current `byteLength` of a DataView.
+fn dataview_byte_length_dynamic(obj: &JsObject) -> JsValue {
+    let stored_off = obj
+        .get_own_property_by_name("byteOffset")
+        .and_then(|v| v.as_int())
+        .unwrap_or(0) as usize;
+    let buffer_val = match obj.get_own_property_by_name("buffer") {
+        Some(v) => v,
+        None => return JsValue::new_int(0),
+    };
+    let buf = match obj_ref(buffer_val) {
+        Some(b) => b,
+        None => return JsValue::new_int(0),
+    };
+    if arraybuffer_is_detached(buf) {
+        return JsValue::new_int(0);
+    }
+    let total = buf.buffer_data().map_or(0, <[u8]>::len);
+    let auto_length = obj
+        .get_own_property_by_name("$$auto_length")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if auto_length {
+        if stored_off > total {
+            return JsValue::new_int(0);
         }
-        _ => None,
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        return JsValue::new_int((total - stored_off) as i32);
+    }
+    // Fixed-length DataView: if the backing buffer shrank so our window is
+    // no longer fully contained, we're considered out-of-bounds.
+    let stored_len = obj
+        .get_own_property_by_name("byteLength")
+        .and_then(|v| v.as_int())
+        .unwrap_or(0) as usize;
+    if stored_off + stored_len > total {
+        JsValue::new_int(0)
+    } else {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        JsValue::new_int(stored_len as i32)
     }
 }
 
