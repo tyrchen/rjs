@@ -2489,6 +2489,27 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
     populate_prototype_methods(&mut obj, builtin_id);
     let val = leak_object(runtime, obj);
     runtime.builtin_prototype_cache.insert(builtin_id, val);
+    // Set the [[Prototype]] of this prototype to Object.prototype, except
+    // for Object.prototype itself (whose [[Prototype]] is null) and Error
+    // subtypes (which inherit from Error.prototype, handled separately).
+    if builtin_id != BuiltinFn::Object as usize && !is_error_builtin(builtin_id) {
+        // Get-or-create Object.prototype to link the chain.
+        let obj_proto_opt =
+            if let Some(p) = runtime.builtin_prototype_cache.get(&(BuiltinFn::Object as usize)) {
+                Some(*p)
+            } else {
+                make_builtin_prototype_proxy(BuiltinFn::Object as usize, runtime)
+            };
+        if let Some(obj_proto) = obj_proto_opt
+            && let Some(obj_ptr) = obj_proto.as_ptr()
+            && let Some(self_ptr) = val.as_ptr()
+        {
+            let self_obj = unsafe { &mut *self_ptr.cast::<JsObject>() };
+            if self_obj.get_proto().is_none() {
+                self_obj.set_proto(obj_ptr.cast::<JsObject>());
+            }
+        }
+    }
     Some(val)
 }
 
