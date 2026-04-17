@@ -686,7 +686,7 @@ fn dispatch_op(
             state.pending_abrupt_jump = Some(abs_target);
             state.pending_throw.take();
         }
-        Some(Op::ForInKeys) => exec_for_in_keys(state, runtime)?,
+        Some(Op::ForInKeys) => exec_for_in_keys(state, ctx, runtime)?,
         Some(Op::MakeClosure) => exec_make_closure(state)?,
         Some(Op::ImportMeta) => {
             state.stack.push(JsValue::UNDEFINED);
@@ -5089,7 +5089,11 @@ fn exec_jump_if_nullish(state: &mut VmState<'_>, jump_if_nullish: bool) -> Resul
 
 /// Collect all enumerable string keys from the object and its prototype chain
 /// for `for-in` enumeration. Pushes an array of key strings onto the stack.
-fn exec_for_in_keys(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result<(), JsError> {
+fn exec_for_in_keys(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let obj_val = stack_pop(&mut state.stack)?;
     if obj_val.is_null_or_undefined() {
         // for-in on null/undefined is a no-op, but the caller already
@@ -5100,6 +5104,28 @@ fn exec_for_in_keys(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result<
     if !obj_val.is_object() {
         // Primitives: no enumerable properties
         state.stack.push(build_array_from_vec(runtime, &[]));
+        return Ok(());
+    }
+    // Proxy: use ownKeys trap and filter by enumerable descriptors per spec.
+    if is_proxy(obj_val) {
+        let keys = proxy_own_keys(obj_val, state, ctx, runtime)?;
+        let mut out: Vec<JsValue> = Vec::with_capacity(keys.len());
+        for k in keys {
+            if k.starts_with("@@symbol_") {
+                continue;
+            }
+            let desc = proxy_get_own_property_descriptor(obj_val, &k, state, ctx, runtime)?;
+            if desc.is_undefined() {
+                continue;
+            }
+            let enumerable = obj_ref(desc)
+                .and_then(|d| d.get_property_by_name("enumerable"))
+                .is_some_and(is_truthy);
+            if enumerable {
+                out.push(methods::make_string_value(&k));
+            }
+        }
+        state.stack.push(build_array_from_vec(runtime, &out));
         return Ok(());
     }
     let ptr = match obj_val.as_ptr() {
@@ -21238,26 +21264,6 @@ fn proxy_is_revoked(obj: &JsObject) -> bool {
         .is_some_and(is_truthy)
 }
 
-/// Walk a proxy chain down to the first non-proxy value. Returns
-/// `Err(TypeError)` if a revoked proxy is encountered along the way.
-fn unwrap_proxy_target(val: JsValue) -> Result<JsValue, JsError> {
-    let mut cur = val;
-    for _ in 0..1024 {
-        if !is_proxy(cur) {
-            return Ok(cur);
-        }
-        let obj = obj_ref(cur).ok_or_else(|| JsError::Type("proxy: not an object".into()))?;
-        if proxy_is_revoked(obj) {
-            return Err(JsError::Type(
-                "Cannot perform 'operation' on a proxy that has been revoked".into(),
-            ));
-        }
-        cur = obj
-            .get_own_property_by_name(PROXY_TARGET)
-            .unwrap_or(JsValue::UNDEFINED);
-    }
-    Err(JsError::Range("proxy chain too deep".into()))
-}
 
 /// Is the target of this proxy callable?
 fn proxy_is_func(val: JsValue) -> bool {

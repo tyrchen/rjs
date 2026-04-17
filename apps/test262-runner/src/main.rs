@@ -281,7 +281,6 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "regexp-unicode-property-escapes",
     "regexp-v-flag",
     "tail-call-optimization",
-    "Proxy",
     "SharedArrayBuffer",
     "top-level-await",
     "resizable-arraybuffer",
