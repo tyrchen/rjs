@@ -18941,6 +18941,13 @@ fn is_callable(val: JsValue) -> bool {
         if obj.has_own_property_by_name("$$bound_target") {
             return true;
         }
+        // Class constructor objects are callable (via `new`) and, per
+        // ECMAScript, also detectable as functions via `typeof`.
+        if obj.has_own_property_by_name("$$class_ctor")
+            || obj.has_own_property_by_name("$$class_func_ptr")
+        {
+            return true;
+        }
         // Proxy whose target is callable is itself callable.
         if obj.has_own_property_by_name(PROXY_TARGET)
             && obj
@@ -19343,35 +19350,144 @@ fn promise_combinator(
     }
     // Step 1: NewPromiseCapability(C). Propagates constructor errors.
     let (result, resolve_fn, reject_fn) = new_promise_capability(receiver, state, ctx, runtime)?;
-    // From here on, errors during resolve-lookup, iteration, or per-item
-    // `resolve` calls should REJECT the capability rather than throw — unless
-    // the reject itself fails.
-    let items_or_err = collect_combinator_items(receiver, args, state, ctx, runtime);
-    let items = match items_or_err {
-        Ok(items) => items,
+    // Step 2: Get `C.resolve` — must be callable. From here, errors reject
+    // the capability rather than throw.
+    let resolve_method_result = get_own_or_inherited_prop(receiver, "resolve", state, ctx, runtime);
+    let resolve_method = match resolve_method_result {
+        Ok(v) if is_callable(v) => v,
+        Ok(_) => {
+            let reason_err = JsError::Type("this.resolve is not callable".into());
+            let reason = js_error_to_value(runtime, &reason_err);
+            invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime)?;
+            return Ok(result);
+        }
         Err(e) => {
             let reason = js_error_to_value(runtime, &e);
             invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime)?;
             return Ok(result);
         }
     };
-    let resolve_method = get_own_or_inherited_prop(receiver, "resolve", state, ctx, runtime);
-    let resolve_method = match resolve_method {
-        Ok(v) => v,
+    // Step 3: Get iterator. `null`/`undefined` or non-iterable → reject.
+    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let iter_result = get_iterator_for_combinator(arg, state, ctx, runtime);
+    let iter = match iter_result {
+        Ok(Some(iter)) => iter,
+        Ok(None) => {
+            // Array fast-path: arg is an array — iterate elements directly.
+            let items = obj_ref(arg).map(collect_array_elements).unwrap_or_default();
+            return finish_combinator(
+                result, resolve_fn, reject_fn, receiver, resolve_method, items, kind, state, ctx, runtime,
+            );
+        }
         Err(e) => {
             let reason = js_error_to_value(runtime, &e);
             invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime)?;
             return Ok(result);
         }
     };
-    if !is_callable(resolve_method) {
-        let reason_err = JsError::Type("this.resolve is not callable".into());
-        let reason = js_error_to_value(runtime, &reason_err);
+    // Step 4: Iterate lazily. We buffer items into a vec, but stop early and
+    // close the iterator on the first failure. The coordinator is lazy-sized.
+    let mut items: Vec<JsValue> = Vec::new();
+    let mut iteration_error: Option<JsError> = None;
+    loop {
+        let step = match iterator_next(iter, state, ctx, runtime) {
+            Ok(s) => s,
+            Err(e) => {
+                iteration_error = Some(e);
+                break;
+            }
+        };
+        if !step.is_object() {
+            iteration_error = Some(JsError::Type("iterator result is not an object".into()));
+            break;
+        }
+        let done = match get_own_or_inherited_prop(step, "done", state, ctx, runtime) {
+            Ok(v) => v,
+            Err(e) => {
+                iteration_error = Some(e);
+                break;
+            }
+        };
+        if is_truthy(done) {
+            break;
+        }
+        let value = match get_own_or_inherited_prop(step, "value", state, ctx, runtime) {
+            Ok(v) => v,
+            Err(e) => {
+                iteration_error = Some(e);
+                break;
+            }
+        };
+        // Call resolve_method eagerly to allow early termination on throw.
+        // We push to `items` first so the invariant "items.len() = index" holds,
+        // then replace with the resolved promise on success.
+        items.push(JsValue::UNDEFINED);
+        let idx = items.len() - 1;
+        match invoke_callable(resolve_method, receiver, &[value], state, ctx, runtime) {
+            Ok(p) => items[idx] = p,
+            Err(e) => {
+                iteration_error = Some(e);
+                // Close the iterator on error.
+                let _ = call_iterator_return(iter, state, ctx, runtime);
+                break;
+            }
+        }
+    }
+    if let Some(e) = iteration_error {
+        let reason = js_error_to_value(runtime, &e);
         invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime)?;
         return Ok(result);
     }
-    // Special empty-iterable cases. For Race, result stays pending forever.
-    if items.is_empty() {
+    // Attach handlers now that iteration is done.
+    finish_combinator_with_promises(
+        result, resolve_fn, reject_fn, items, kind, state, ctx, runtime,
+    )
+}
+
+/// Dispatch the empty-iterable case of Promise.all/race/allSettled/any.
+#[allow(clippy::too_many_arguments)]
+fn finish_combinator(
+    result: JsValue,
+    resolve_fn: JsValue,
+    reject_fn: JsValue,
+    receiver: JsValue,
+    resolve_method: JsValue,
+    items: Vec<JsValue>,
+    kind: AllKind,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Eagerly call this.resolve(item) for each. On error, reject.
+    let mut resolved: Vec<JsValue> = Vec::with_capacity(items.len());
+    for item in &items {
+        match invoke_callable(resolve_method, receiver, &[*item], state, ctx, runtime) {
+            Ok(p) => resolved.push(p),
+            Err(e) => {
+                let reason = js_error_to_value(runtime, &e);
+                invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime)?;
+                return Ok(result);
+            }
+        }
+    }
+    finish_combinator_with_promises(
+        result, resolve_fn, reject_fn, resolved, kind, state, ctx, runtime,
+    )
+}
+
+/// Attach per-slot coordinator handlers to each item promise.
+#[allow(clippy::too_many_arguments)]
+fn finish_combinator_with_promises(
+    result: JsValue,
+    resolve_fn: JsValue,
+    reject_fn: JsValue,
+    promises: Vec<JsValue>,
+    kind: AllKind,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    if promises.is_empty() {
         match kind {
             AllKind::All | AllKind::AllSettled => {
                 let arr = create_array_from_values(runtime, &[]);
@@ -19387,61 +19503,65 @@ fn promise_combinator(
         }
         return Ok(result);
     }
-    // Build coordinator keyed by the capability's resolve/reject functions.
     let coord = Box::new(CombinatorCoordinator::new(
-        items.len(),
+        promises.len(),
         resolve_fn,
         reject_fn,
         kind,
     ));
     let coord_ptr = Box::into_raw(coord);
-    for (i, item) in items.iter().enumerate() {
-        // Call this.resolve(item) — per spec.
-        let next_promise = match invoke_callable(
-            resolve_method,
-            receiver,
-            &[*item],
-            state,
-            ctx,
-            runtime,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                // Iteration failure mid-flight: reject and mark coord settled
-                // so outstanding handlers won't fire resolve/reject again.
-                let reason = js_error_to_value(runtime, &e);
-                combinator_mark_settled(coord_ptr);
-                let _ = invoke_callable(
-                    reject_fn,
-                    JsValue::UNDEFINED,
-                    &[reason],
-                    state,
-                    ctx,
-                    runtime,
-                );
-                return Ok(result);
-            }
-        };
+    for (i, p) in promises.iter().enumerate() {
         let onf = make_combinator_handler(runtime, coord_ptr, i, true);
         let onr = make_combinator_handler(runtime, coord_ptr, i, false);
-        // Call next_promise.then(onf, onr)
-        if let Err(e) =
-            invoke_promise_then(next_promise, onf, onr, state, ctx, runtime)
-        {
+        if let Err(e) = invoke_promise_then(*p, onf, onr, state, ctx, runtime) {
             let reason = js_error_to_value(runtime, &e);
             combinator_mark_settled(coord_ptr);
-            let _ = invoke_callable(
-                reject_fn,
-                JsValue::UNDEFINED,
-                &[reason],
-                state,
-                ctx,
-                runtime,
-            );
+            let _ = invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime);
             return Ok(result);
         }
     }
     Ok(result)
+}
+
+/// Get an iterator for an argument to a Promise combinator. Returns
+/// `Ok(Some(iter))` for proper iterables, `Ok(None)` for the array fast-path
+/// (already enumerated), or `Err` for non-iterables.
+fn get_iterator_for_combinator(
+    arg: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<Option<JsValue>, JsError> {
+    if arg.is_null_or_undefined() {
+        return Err(JsError::Type("Cannot iterate null or undefined".into()));
+    }
+    // Array fast-path: skip the iterator protocol when items are a plain array.
+    if arg.is_object()
+        && let Some(obj) = obj_ref(arg)
+        && obj.has_own_property_by_name("$$array_data")
+    {
+        return Ok(None);
+    }
+    let iter = get_iterator(arg, state, ctx, runtime)?;
+    Ok(Some(iter))
+}
+
+/// Invoke `iter.return()` if present. Errors are swallowed per spec step 7
+/// of `IteratorClose` (we're already handling an abrupt completion).
+fn call_iterator_return(
+    iter: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    if !iter.is_object() {
+        return Ok(JsValue::UNDEFINED);
+    }
+    let ret_method = get_own_or_inherited_prop(iter, "return", state, ctx, runtime)?;
+    if ret_method.is_undefined() || !is_callable(ret_method) {
+        return Ok(JsValue::UNDEFINED);
+    }
+    invoke_callable(ret_method, iter, &[], state, ctx, runtime)
 }
 
 /// Mark the coordinator as settled so outstanding handlers skip dispatch.
@@ -19454,6 +19574,10 @@ fn combinator_mark_settled(coord_ptr: *mut CombinatorCoordinator) {
 }
 
 /// Read `obj.resolve` via normal property access semantics.
+///
+/// For builtin constructors, user-defined properties stored via the globals
+/// side-channel (`$$func_prop:{idx}:{name}`) take priority over the
+/// builtin's default resolution so `Promise.resolve = fn` is observable.
 fn get_own_or_inherited_prop(
     obj: JsValue,
     name: &str,
@@ -19461,15 +19585,21 @@ fn get_own_or_inherited_prop(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    // For builtin ctor values, use the builtin resolver.
     if obj.tag() == JsTag::FunctionBytecode as i32 {
         let idx = obj.as_ptr().map_or(0, |p| p as usize);
+        // User-defined override on a builtin / user function.
+        let key = format!("$$func_prop:{idx}:{name}");
+        let globals = unsafe { &*state.globals };
+        if let Some(v) = globals.get(&key) {
+            return Ok(*v);
+        }
         if idx >= BUILTIN_FN_MARKER {
             let builtin_id = idx - BUILTIN_FN_MARKER;
             if let Some(v) = resolve_builtin_object_prop(builtin_id, name) {
                 return Ok(v);
             }
         }
+        return Ok(JsValue::UNDEFINED);
     }
     if !obj.is_object() {
         return Ok(JsValue::UNDEFINED);
@@ -19522,50 +19652,6 @@ fn invoke_promise_then(
 
 /// Gather iterable items for Promise.all/race/etc. Throws on non-iterable
 /// inputs (caller converts thrown error into reject).
-fn collect_combinator_items(
-    _receiver: JsValue,
-    args: &[JsValue],
-    state: &mut VmState<'_>,
-    ctx: &mut JsContext,
-    runtime: &mut JsRuntime,
-) -> Result<Vec<JsValue>, JsError> {
-    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    // Null/undefined: iterator protocol fails → TypeError (which we convert to reject).
-    if arg.is_null_or_undefined() {
-        return Err(JsError::Type(
-            "Cannot iterate null or undefined".into(),
-        ));
-    }
-    // For arrays, use the fast path.
-    if arg.is_object()
-        && let Some(obj) = obj_ref(arg)
-        && obj.has_own_property_by_name("$$array_data")
-    {
-        return Ok(collect_array_elements(obj));
-    }
-    // General iterator protocol.
-    let iter = get_iterator(arg, state, ctx, runtime)?;
-    let mut items = Vec::new();
-    loop {
-        let step = iterator_next(iter, state, ctx, runtime)?;
-        let done = step
-            .is_object()
-            .then(|| obj_ref(step).and_then(|o| o.get_property_by_name("done")))
-            .flatten()
-            .unwrap_or(JsValue::FALSE);
-        if is_truthy(done) {
-            break;
-        }
-        let value = step
-            .is_object()
-            .then(|| obj_ref(step).and_then(|o| o.get_property_by_name("value")))
-            .flatten()
-            .unwrap_or(JsValue::UNDEFINED);
-        items.push(value);
-    }
-    Ok(items)
-}
-
 /// Shared state for `Promise.all`/`.allSettled`/`.any`/`.race` on subclasses,
 /// keyed by resolve/reject callables (capability pair).
 ///
@@ -24520,6 +24606,11 @@ fn call_constructor_with_this(
             // references either a `ParsedFunction` or a `ClosureState`.
             let func = unsafe { resolve_closure_func(func_idx) };
             return call_parsed_function_with_this(func, this_val, args, state, ctx, runtime);
+        }
+        // Builtin constructor: delegate to construct_value so that
+        // `class Sub extends Promise { ... super(executor) ... }` works.
+        if func_idx >= BUILTIN_FN_MARKER {
+            return construct_value(ctor, args, ctor, state, ctx, runtime);
         }
         if func_idx < state.functions.len() {
             let func = &state.functions[func_idx];
