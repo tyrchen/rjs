@@ -47,6 +47,13 @@ pub enum RegExpOp {
     /// Negative lookahead: `[op] [i32 body_len]` followed by body bytecode.
     /// Matches if body fails at current position without consuming input.
     NegLookahead = 17,
+    /// Positive lookbehind: `[op] [i32 body_len]` followed by body bytecode.
+    /// Matches if body matches some text ending at the current position
+    /// without consuming input.
+    Lookbehind = 18,
+    /// Negative lookbehind: `[op] [i32 body_len]` followed by body bytecode.
+    /// Matches if no string ending at the current position can satisfy body.
+    NegLookbehind = 19,
 }
 
 /// Errors that can occur during regex compilation.
@@ -693,9 +700,15 @@ impl<'a> Compiler<'a> {
                     // Named group (?<name>...) or lookbehind (?<=...) / (?<!...)
                     self.advance();
                     match self.peek() {
-                        Some(b'=') | Some(b'!') => {
-                            // Lookbehind - not yet supported
-                            return Err(RegExpError::UnterminatedPattern);
+                        Some(b'=') => {
+                            self.advance();
+                            self.compile_lookbehind(false)?;
+                            return Ok(());
+                        }
+                        Some(b'!') => {
+                            self.advance();
+                            self.compile_lookbehind(true)?;
+                            return Ok(());
                         }
                         _ => {
                             // Named capturing group (?<name>...)
@@ -769,6 +782,38 @@ impl<'a> Compiler<'a> {
             self.emit_op(RegExpOp::SaveEnd);
             self.emit_u16(group_index);
         }
+
+        self.expect(b')').map_err(|_| RegExpError::UnmatchedParen)?;
+        Ok(())
+    }
+
+    /// Compile a `(?<=...)` (positive) or `(?<!...)` (negative) lookbehind
+    /// group after the prefix has been consumed by the caller.
+    ///
+    /// The body is emitted using the same forward bytecode as a normal group
+    /// followed by a `Match` end marker; the executor handles the reverse
+    /// matching semantics by trying every start position from 0..current and
+    /// keeping only matches that end exactly at the current position.
+    fn compile_lookbehind(&mut self, negated: bool) -> Result<(), RegExpError> {
+        let op = if negated {
+            RegExpOp::NegLookbehind
+        } else {
+            RegExpOp::Lookbehind
+        };
+        self.emit_op(op);
+        let len_offset = self.current_offset();
+        self.emit_i32(0); // placeholder for body length
+
+        let body_start = self.current_offset();
+        self.compile_disjunction()?;
+        self.emit_op(RegExpOp::Match);
+        let body_len = self.current_offset() - body_start;
+
+        let bytes = (body_len as i32).to_le_bytes();
+        self.bytecode[len_offset] = bytes[0];
+        self.bytecode[len_offset + 1] = bytes[1];
+        self.bytecode[len_offset + 2] = bytes[2];
+        self.bytecode[len_offset + 3] = bytes[3];
 
         self.expect(b')').map_err(|_| RegExpError::UnmatchedParen)?;
         Ok(())

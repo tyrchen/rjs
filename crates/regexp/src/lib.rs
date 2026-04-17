@@ -355,6 +355,30 @@ mod tests {
     }
 
     #[test]
+    fn test_should_match_positive_lookbehind() {
+        let flags = RegExpFlags::default();
+        let re = compile("(?<=foo)bar", &flags).unwrap();
+        let r = exec(&re, "foobar", 0);
+        assert!(r.matched);
+        assert_eq!(r.captures[0], Some((3, 6)));
+
+        let r = exec(&re, "xxbar", 0);
+        assert!(!r.matched);
+    }
+
+    #[test]
+    fn test_should_match_negative_lookbehind() {
+        let flags = RegExpFlags::default();
+        let re = compile("(?<!foo)bar", &flags).unwrap();
+        let r = exec(&re, "xxbar", 0);
+        assert!(r.matched);
+        assert_eq!(r.captures[0], Some((2, 5)));
+
+        let r = exec(&re, "foobar", 0);
+        assert!(!r.matched);
+    }
+
+    #[test]
     fn test_should_protect_against_catastrophic_backtracking() {
         let flags = RegExpFlags::default();
         // Pattern that could cause catastrophic backtracking

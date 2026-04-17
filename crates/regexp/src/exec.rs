@@ -95,6 +95,10 @@ struct Vm<'a> {
     captures: Vec<Option<(usize, usize)>>,
     end_pos: usize,
     steps: u64,
+    /// When set, the `Match` opcode only succeeds if the current position
+    /// equals this byte offset. Used by lookbehind to find a body match
+    /// that ends exactly at the lookbehind anchor.
+    match_end_target: Option<usize>,
 }
 
 impl<'a> Vm<'a> {
@@ -105,6 +109,7 @@ impl<'a> Vm<'a> {
             captures: vec![None; num_captures],
             end_pos: 0,
             steps: 0,
+            match_end_target: None,
         }
     }
 
@@ -127,6 +132,16 @@ impl<'a> Vm<'a> {
             let op = self.bytecode[pc];
             match op {
                 x if x == RegExpOp::Match as u8 => {
+                    if let Some(target) = self.match_end_target
+                        && pos != target
+                    {
+                        // Lookbehind body did not consume up to anchor — backtrack
+                        // to try alternative paths inside the body.
+                        if !self.backtrack(&mut stack, &mut pc, &mut pos) {
+                            return false;
+                        }
+                        continue;
+                    }
                     self.end_pos = pos;
                     return true;
                 }
@@ -303,6 +318,53 @@ impl<'a> Vm<'a> {
                             self.captures = sub_vm.captures;
                         }
                         pc = after_lookahead;
+                    } else if !self.backtrack(&mut stack, &mut pc, &mut pos) {
+                        return false;
+                    }
+                }
+                x if x == RegExpOp::Lookbehind as u8 || x == RegExpOp::NegLookbehind as u8 => {
+                    let negated = x == RegExpOp::NegLookbehind as u8;
+                    let body_len = self.read_i32(pc + 1) as usize;
+                    let body_start = pc + 5;
+                    let after_lookbehind = body_start + body_len;
+
+                    // Lookbehind is implemented by running the body forward at
+                    // every possible start position 0..=pos and accepting only
+                    // matches that end exactly at `pos`. This is O(N * body)
+                    // but spec-correct and avoids needing a reverse executor.
+                    let body_bytecode = &self.bytecode[body_start..body_start + body_len];
+                    let mut found_captures: Option<Vec<Option<(usize, usize)>>> = None;
+                    let input_bytes = self.input.as_bytes();
+                    let mut start = 0usize;
+                    'lb: loop {
+                        let mut sub_vm = Vm::new(body_bytecode, self.input, self.captures.len());
+                        sub_vm.captures = self.captures.clone();
+                        sub_vm.steps = self.steps;
+                        sub_vm.match_end_target = Some(pos);
+                        let matched = sub_vm.run(start);
+                        self.steps = sub_vm.steps;
+                        if matched && sub_vm.end_pos == pos {
+                            found_captures = Some(sub_vm.captures);
+                            break 'lb;
+                        }
+                        if start >= pos {
+                            break;
+                        }
+                        if start < input_bytes.len() {
+                            start += char_len_at(input_bytes, start);
+                        } else {
+                            break;
+                        }
+                    }
+
+                    let found = found_captures.is_some();
+                    if found != negated {
+                        if let Some(c) = found_captures
+                            && !negated
+                        {
+                            self.captures = c;
+                        }
+                        pc = after_lookbehind;
                     } else if !self.backtrack(&mut stack, &mut pc, &mut pos) {
                         return false;
                     }
