@@ -2521,6 +2521,27 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
     // `Map.prototype.get` resolves to the correct built-in method.
     // All builtin prototype methods are non-enumerable per spec.
     populate_prototype_methods(&mut obj, builtin_id);
+    // Install `get`-only accessors on ArrayBuffer.prototype so that e.g.
+    // `ArrayBuffer.prototype.byteLength` (accessed without a receiver)
+    // throws a TypeError per spec. Instance property lookups still find
+    // the own `byteLength` / `resizable` / `maxByteLength` / `detached`
+    // data properties first, so correctness on real ArrayBuffers is
+    // unaffected.
+    if builtin_id == BuiltinFn::ArrayBuffer as usize {
+        let accessor_flags = rjs_core::PropertyFlags::from_raw(
+            rjs_core::PropertyFlags::CONFIGURABLE.bits()
+                | rjs_core::PropertyFlags::GETSET.bits(),
+        );
+        for (name, method_id) in [
+            ("byteLength", methods::MethodId::ArrayBufferByteLength),
+            ("resizable", methods::MethodId::ArrayBufferResizable),
+            ("maxByteLength", methods::MethodId::ArrayBufferMaxByteLength),
+            ("detached", methods::MethodId::ArrayBufferDetached),
+        ] {
+            obj.define_getter(name.to_owned(), make_method_value(method_id));
+            obj.set_property_flags(name.to_owned(), accessor_flags);
+        }
+    }
     let val = leak_object(runtime, obj);
     runtime.builtin_prototype_cache.insert(builtin_id, val);
     // Set the [[Prototype]] of this prototype to Object.prototype, except
