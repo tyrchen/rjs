@@ -2779,6 +2779,43 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
             non_enum,
         );
     }
+    // Symbol.toStringTag values for prototypes of built-in types whose
+    // instances should report a custom tag from Object.prototype.toString.
+    // Per spec, the descriptor is { value, writable: false, enumerable: false,
+    // configurable: true }, so we use CONFIGURABLE only.
+    let proto_tag_attr = rjs_core::PropertyFlags::from_raw(
+        rjs_core::PropertyFlags::CONFIGURABLE.bits(),
+    );
+    let proto_tag = if builtin_id == BuiltinFn::Map as usize {
+        Some("Map")
+    } else if builtin_id == BuiltinFn::Set as usize {
+        Some("Set")
+    } else if builtin_id == BuiltinFn::WeakMap as usize {
+        Some("WeakMap")
+    } else if builtin_id == BuiltinFn::WeakSet as usize {
+        Some("WeakSet")
+    } else if builtin_id == BuiltinFn::Promise as usize {
+        Some("Promise")
+    } else if builtin_id == BuiltinFn::ArrayBuffer as usize {
+        Some("ArrayBuffer")
+    } else if builtin_id == BuiltinFn::DataView as usize {
+        Some("DataView")
+    } else if builtin_id == BuiltinFn::WeakRef as usize {
+        Some("WeakRef")
+    } else if builtin_id == BuiltinFn::FinalizationRegistry as usize {
+        Some("FinalizationRegistry")
+    } else if builtin_id == BuiltinFn::Iterator as usize {
+        Some("Iterator")
+    } else {
+        None
+    };
+    if let Some(tag) = proto_tag {
+        obj.set_property_with_flags(
+            format!("@@symbol_{SYM_TO_STRING_TAG}"),
+            make_string_value(tag),
+            proto_tag_attr,
+        );
+    }
     // RegExp.prototype: add Symbol.match, Symbol.replace, Symbol.search,
     // Symbol.split, Symbol.matchAll so that `r[Symbol.match]` etc. resolve.
     if builtin_id == BuiltinFn::RegExp as usize {
