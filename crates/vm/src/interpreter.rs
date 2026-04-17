@@ -18749,6 +18749,13 @@ fn make_iterator_object(runtime: &mut JsRuntime, kind: i32, target: JsValue) -> 
     obj.set_property_by_name("$$iter_kind".to_owned(), JsValue::new_int(kind));
     obj.set_property_by_name("$$iter_target".to_owned(), target);
     obj.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(0));
+    // Iterator objects are themselves iterable: `[Symbol.iterator]() { return this }`.
+    // Without this, `Array.from(map.keys())` and similar do not recognise the
+    // collection iterator as an iterable source.
+    obj.set_property_by_name(
+        format!("@@symbol_{SYM_ITERATOR}"),
+        make_method_value(methods::MethodId::IteratorIdentity),
+    );
     leak_object(runtime, obj)
 }
 
