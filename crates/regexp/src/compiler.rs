@@ -507,6 +507,11 @@ impl<'a> Compiler<'a> {
                     self.emit_char_match('k');
                 }
             }
+            b'p' | b'P' if self.flags.unicode => {
+                let negated = c == b'P';
+                let ranges = self.parse_unicode_property_escape(negated)?;
+                self.emit_property_class_ranges(&ranges)?;
+            }
             b'\\' | b'/' | b'.' | b'*' | b'+' | b'?' | b'^' | b'$' | b'{' | b'}' | b'(' | b')'
             | b'[' | b']' | b'|' => {
                 self.emit_char_match(c as char);
@@ -546,53 +551,75 @@ impl<'a> Compiler<'a> {
                 self.advance();
                 return self.emit_char_class_ranges(&ranges, negated);
             }
-            let (start, end) = self.parse_class_atom_range()?;
-            ranges.push((start, end));
+            self.parse_class_atom_range_into(&mut ranges)?;
         }
 
         Err(RegExpError::UnterminatedCharClass)
     }
 
-    /// Parse a single class atom or range (`a-z`).
-    fn parse_class_atom_range(&mut self) -> Result<(u32, u32), RegExpError> {
-        let start = self.parse_class_atom()?;
-
-        if self.peek() == Some(b'-') {
-            if self.pattern.get(self.pos + 1) == Some(&b']') {
-                return Ok((start, start));
+    /// Parse a class atom or range and append its code point ranges to
+    /// `out`. Unlike a single-codepoint atom, a Unicode property escape
+    /// produces many ranges in one step.
+    fn parse_class_atom_range_into(
+        &mut self,
+        out: &mut Vec<(u32, u32)>,
+    ) -> Result<(), RegExpError> {
+        match self.parse_class_atom()? {
+            ClassAtom::Char(start) => {
+                if self.peek() == Some(b'-') {
+                    if self.pattern.get(self.pos + 1) == Some(&b']') {
+                        out.push((start, start));
+                        return Ok(());
+                    }
+                    self.advance(); // consume '-'
+                    match self.parse_class_atom()? {
+                        ClassAtom::Char(end) => out.push((start, end)),
+                        ClassAtom::Ranges(_) => {
+                            // Property escape on right side of range is a
+                            // SyntaxError per ECMAScript.
+                            return Err(RegExpError::InvalidQuantifier);
+                        }
+                    }
+                } else {
+                    out.push((start, start));
+                }
             }
-            self.advance(); // consume '-'
-            let end = self.parse_class_atom()?;
-            Ok((start, end))
-        } else {
-            Ok((start, start))
+            ClassAtom::Ranges(rs) => {
+                // Property escape on left side of a range is a SyntaxError
+                // per ECMAScript; otherwise the ranges are just added.
+                if self.peek() == Some(b'-') && self.pattern.get(self.pos + 1) != Some(&b']') {
+                    return Err(RegExpError::InvalidQuantifier);
+                }
+                out.extend(rs);
+            }
         }
+        Ok(())
     }
 
-    /// Parse a single class atom (character or escape).
-    fn parse_class_atom(&mut self) -> Result<u32, RegExpError> {
+    /// Parse a single class atom (character, escape, or property escape).
+    fn parse_class_atom(&mut self) -> Result<ClassAtom, RegExpError> {
         match self.peek() {
             None => Err(RegExpError::UnterminatedCharClass),
             Some(b'\\') => {
                 self.advance();
                 let c = self.advance().ok_or(RegExpError::UnterminatedPattern)?;
                 match c {
-                    b'd' => Ok(DIGIT_PLACEHOLDER),
-                    b'D' => Ok(NEG_DIGIT_PLACEHOLDER),
-                    b'w' => Ok(WORD_PLACEHOLDER),
-                    b'W' => Ok(NEG_WORD_PLACEHOLDER),
-                    b's' => Ok(SPACE_PLACEHOLDER),
-                    b'S' => Ok(NEG_SPACE_PLACEHOLDER),
-                    b'n' => Ok(u32::from(b'\n')),
-                    b'r' => Ok(u32::from(b'\r')),
-                    b't' => Ok(u32::from(b'\t')),
-                    b'f' => Ok(0x0C),
-                    b'v' => Ok(0x0B),
-                    b'0' => Ok(0),
+                    b'd' => Ok(ClassAtom::Char(DIGIT_PLACEHOLDER)),
+                    b'D' => Ok(ClassAtom::Char(NEG_DIGIT_PLACEHOLDER)),
+                    b'w' => Ok(ClassAtom::Char(WORD_PLACEHOLDER)),
+                    b'W' => Ok(ClassAtom::Char(NEG_WORD_PLACEHOLDER)),
+                    b's' => Ok(ClassAtom::Char(SPACE_PLACEHOLDER)),
+                    b'S' => Ok(ClassAtom::Char(NEG_SPACE_PLACEHOLDER)),
+                    b'n' => Ok(ClassAtom::Char(u32::from(b'\n'))),
+                    b'r' => Ok(ClassAtom::Char(u32::from(b'\r'))),
+                    b't' => Ok(ClassAtom::Char(u32::from(b'\t'))),
+                    b'f' => Ok(ClassAtom::Char(0x0C)),
+                    b'v' => Ok(ClassAtom::Char(0x0B)),
+                    b'0' => Ok(ClassAtom::Char(0)),
                     b'x' => {
                         let h1 = self.advance().ok_or(RegExpError::UnterminatedPattern)?;
                         let h2 = self.advance().ok_or(RegExpError::UnterminatedPattern)?;
-                        Ok(hex_val(h1) * 16 + hex_val(h2))
+                        Ok(ClassAtom::Char(hex_val(h1) * 16 + hex_val(h2)))
                     }
                     b'u' => {
                         if self.peek() == Some(b'{') {
@@ -606,36 +633,43 @@ impl<'a> Compiler<'a> {
                                 val = val * 16 + hex_val(h);
                                 self.advance();
                             }
-                            Ok(val)
+                            Ok(ClassAtom::Char(val))
                         } else {
                             let h1 = self.advance().ok_or(RegExpError::UnterminatedPattern)?;
                             let h2 = self.advance().ok_or(RegExpError::UnterminatedPattern)?;
                             let h3 = self.advance().ok_or(RegExpError::UnterminatedPattern)?;
                             let h4 = self.advance().ok_or(RegExpError::UnterminatedPattern)?;
-                            Ok(hex_val(h1) * 4096
-                                + hex_val(h2) * 256
-                                + hex_val(h3) * 16
-                                + hex_val(h4))
+                            Ok(ClassAtom::Char(
+                                hex_val(h1) * 4096
+                                    + hex_val(h2) * 256
+                                    + hex_val(h3) * 16
+                                    + hex_val(h4),
+                            ))
                         }
                     }
+                    b'p' | b'P' if self.flags.unicode => {
+                        let negated = c == b'P';
+                        let ranges = self.parse_unicode_property_escape(negated)?;
+                        Ok(ClassAtom::Ranges(ranges))
+                    }
                     b'\\' | b'/' | b']' | b'[' | b'^' | b'-' | b'.' | b'*' | b'+' | b'?' | b'{'
-                    | b'}' | b'(' | b')' | b'|' => Ok(u32::from(c)),
+                    | b'}' | b'(' | b')' | b'|' => Ok(ClassAtom::Char(u32::from(c))),
                     _ => {
                         // Identity escape in character class (non-unicode mode).
                         if self.flags.unicode {
                             return Err(RegExpError::InvalidEscape(c as char));
                         }
-                        Ok(u32::from(c))
+                        Ok(ClassAtom::Char(u32::from(c)))
                     }
                 }
             }
             Some(b'-') => {
                 self.advance();
-                Ok(u32::from(b'-'))
+                Ok(ClassAtom::Char(u32::from(b'-')))
             }
             _ => {
                 let ch = self.advance_char();
-                Ok(ch as u32)
+                Ok(ClassAtom::Char(ch as u32))
             }
         }
     }
@@ -1016,6 +1050,79 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    /// Parse `\p{Name}` or `\p{Name=Value}` after the leading `\p`/`\P` has
+    /// already been consumed. Returns the resolved code point ranges
+    /// (inverted if `negated`).
+    fn parse_unicode_property_escape(
+        &mut self,
+        negated: bool,
+    ) -> Result<Vec<(u32, u32)>, RegExpError> {
+        if self.peek() != Some(b'{') {
+            return Err(RegExpError::InvalidEscape('p'));
+        }
+        self.advance(); // consume '{'
+
+        let name_start = self.pos;
+        while let Some(b) = self.peek() {
+            if is_property_name_char(b) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        let name_end = self.pos;
+        let name = core::str::from_utf8(&self.pattern[name_start..name_end])
+            .map_err(|_| RegExpError::InvalidEscape('p'))?;
+
+        let value = if self.peek() == Some(b'=') {
+            self.advance();
+            let v_start = self.pos;
+            while let Some(b) = self.peek() {
+                if is_property_name_char(b) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            let v_end = self.pos;
+            Some(
+                core::str::from_utf8(&self.pattern[v_start..v_end])
+                    .map_err(|_| RegExpError::InvalidEscape('p'))?,
+            )
+        } else {
+            None
+        };
+
+        if self.peek() != Some(b'}') {
+            return Err(RegExpError::InvalidEscape('p'));
+        }
+        self.advance(); // consume '}'
+
+        let prop = rjs_unicode::resolve_property(name, value)
+            .ok_or(RegExpError::InvalidEscape('p'))?;
+        let mut ranges = rjs_unicode::property_ranges(&prop);
+        if negated {
+            invert_ranges(&mut ranges);
+        }
+        Ok(ranges)
+    }
+
+    /// Emit a character class directly from a list of ranges (used by
+    /// outside-class `\p{...}` / `\P{...}` escapes).
+    fn emit_property_class_ranges(
+        &mut self,
+        ranges: &[(u32, u32)],
+    ) -> Result<(), RegExpError> {
+        self.emit_op(RegExpOp::CharClass);
+        let count = u16::try_from(ranges.len()).map_err(|_| RegExpError::PatternTooLarge)?;
+        self.emit_u16(count);
+        for &(s, e) in ranges {
+            self.emit_u32(s);
+            self.emit_u32(e);
+        }
+        Ok(())
+    }
+
     /// Emit a built-in character class (`\d`, `\w`, `\s` and their negations).
     fn emit_builtin_class(&mut self, class: BuiltinClass, negated: bool) {
         let ranges = builtin_class_ranges(class);
@@ -1041,6 +1148,14 @@ enum BuiltinClass {
     Space,
 }
 
+/// A parsed class atom: either a single codepoint or an expanded range set
+/// from a property escape (`\p{...}` / `\P{...}`).
+#[derive(Debug, Clone)]
+enum ClassAtom {
+    Char(u32),
+    Ranges(Vec<(u32, u32)>),
+}
+
 /// Convert a hex digit byte to its numeric value.
 fn hex_val(b: u8) -> u32 {
     match b {
@@ -1049,6 +1164,43 @@ fn hex_val(b: u8) -> u32 {
         b'A'..=b'F' => u32::from(b - b'A') + 10,
         _ => 0,
     }
+}
+
+/// Check if a byte is a valid character in a Unicode property name or value.
+///
+/// Mirrors QuickJS's `is_unicode_char`: `[A-Za-z0-9_]`.
+fn is_property_name_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Invert a sorted list of inclusive code point ranges over
+/// `[0..=0x10_FFFF]`, in place.
+fn invert_ranges(ranges: &mut Vec<(u32, u32)>) {
+    ranges.sort_by_key(|r| r.0);
+    // Merge overlapping or adjacent ranges first so the inversion is
+    // correct.
+    let mut i = 0;
+    while i + 1 < ranges.len() {
+        if ranges[i].1.saturating_add(1) >= ranges[i + 1].0 {
+            ranges[i].1 = ranges[i].1.max(ranges[i + 1].1);
+            ranges.remove(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut out = Vec::with_capacity(ranges.len() + 1);
+    let mut cursor = 0u32;
+    for &(s, e) in ranges.iter() {
+        if cursor < s {
+            out.push((cursor, s - 1));
+        }
+        cursor = e.saturating_add(1);
+    }
+    if cursor <= 0x10_FFFF {
+        out.push((cursor, 0x10_FFFF));
+    }
+    *ranges = out;
 }
 
 /// Get ranges for a built-in character class.

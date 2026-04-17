@@ -379,6 +379,98 @@ mod tests {
     }
 
     #[test]
+    fn test_should_match_unicode_property_letter() {
+        let flags = RegExpFlags {
+            unicode: true,
+            ..Default::default()
+        };
+        let re = compile(r"\p{L}", &flags).unwrap();
+        assert!(exec(&re, "A", 0).matched);
+        assert!(exec(&re, "a", 0).matched);
+        assert!(exec(&re, "é", 0).matched);
+        assert!(exec(&re, "中", 0).matched);
+        assert!(!exec(&re, "1", 0).matched);
+        assert!(!exec(&re, " ", 0).matched);
+    }
+
+    #[test]
+    fn test_should_match_unicode_property_negated() {
+        let flags = RegExpFlags {
+            unicode: true,
+            ..Default::default()
+        };
+        let re = compile(r"\P{L}", &flags).unwrap();
+        assert!(!exec(&re, "A", 0).matched);
+        assert!(exec(&re, "1", 0).matched);
+        assert!(exec(&re, " ", 0).matched);
+    }
+
+    #[test]
+    fn test_should_match_unicode_property_general_category_long() {
+        let flags = RegExpFlags {
+            unicode: true,
+            ..Default::default()
+        };
+        let re = compile(r"\p{General_Category=Letter}", &flags).unwrap();
+        assert!(exec(&re, "A", 0).matched);
+        assert!(!exec(&re, "0", 0).matched);
+    }
+
+    #[test]
+    fn test_should_match_unicode_property_script() {
+        let flags = RegExpFlags {
+            unicode: true,
+            ..Default::default()
+        };
+        let re = compile(r"\p{Script=Latin}", &flags).unwrap();
+        assert!(exec(&re, "A", 0).matched);
+        assert!(!exec(&re, "中", 0).matched);
+
+        let re = compile(r"\p{Script=Han}", &flags).unwrap();
+        assert!(exec(&re, "中", 0).matched);
+        assert!(!exec(&re, "A", 0).matched);
+    }
+
+    #[test]
+    fn test_should_match_unicode_property_ascii() {
+        let flags = RegExpFlags {
+            unicode: true,
+            ..Default::default()
+        };
+        let re = compile(r"^\p{ASCII}+$", &flags).unwrap();
+        assert!(exec(&re, "hello", 0).matched);
+        assert!(!exec(&re, "héllo", 0).matched);
+    }
+
+    #[test]
+    fn test_should_match_unicode_property_in_char_class() {
+        let flags = RegExpFlags {
+            unicode: true,
+            ..Default::default()
+        };
+        let re = compile(r"[\p{L}\p{N}]+", &flags).unwrap();
+        let r = exec(&re, "abc123", 0);
+        assert!(r.matched);
+        assert_eq!(r.captures[0], Some((0, 6)));
+    }
+
+    #[test]
+    fn test_should_reject_invalid_property_name() {
+        let flags = RegExpFlags {
+            unicode: true,
+            ..Default::default()
+        };
+        assert!(compile(r"\p{NotARealProperty}", &flags).is_err());
+    }
+
+    #[test]
+    fn test_should_treat_p_as_literal_without_unicode_flag() {
+        let flags = RegExpFlags::default();
+        let re = compile(r"\p", &flags).unwrap();
+        assert!(exec(&re, "p", 0).matched);
+    }
+
+    #[test]
     fn test_should_protect_against_catastrophic_backtracking() {
         let flags = RegExpFlags::default();
         // Pattern that could cause catastrophic backtracking

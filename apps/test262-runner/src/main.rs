@@ -278,7 +278,6 @@ fn parse_args() -> CliOptions {
 const UNSUPPORTED_FEATURES: &[&str] = &[
     "dynamic-import",
     "import.meta",
-    "regexp-unicode-property-escapes",
     "regexp-v-flag",
     "tail-call-optimization",
     "SharedArrayBuffer",
