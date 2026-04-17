@@ -447,18 +447,20 @@ pub fn script_extensions_ranges(target: Script) -> Vec<(u32, u32)> {
 /// available, falling back to derived sets for properties like `Any` and
 /// `Assigned` that aren't exposed directly.
 pub fn binary_property_ranges(prop: BinaryProperty) -> Vec<(u32, u32)> {
-    use icu_properties::CodePointSetData;
-    use icu_properties::props::{
-        Alphabetic, AsciiHexDigit, BidiControl, BidiMirrored, Cased, CaseIgnorable,
-        ChangesWhenCasefolded, ChangesWhenCasemapped, ChangesWhenLowercased,
-        ChangesWhenNfkcCasefolded, ChangesWhenTitlecased, ChangesWhenUppercased, Dash,
-        DefaultIgnorableCodePoint, Deprecated, Diacritic, Emoji, EmojiComponent, EmojiModifier,
-        EmojiModifierBase, EmojiPresentation, ExtendedPictographic, Extender, GraphemeBase,
-        GraphemeExtend, HexDigit, IdContinue, IdStart, IdsBinaryOperator, IdsTrinaryOperator,
-        Ideographic, JoinControl, LogicalOrderException, Lowercase, Math, NoncharacterCodePoint,
-        PatternSyntax, PatternWhiteSpace, QuotationMark, Radical, RegionalIndicator,
-        SentenceTerminal, SoftDotted, TerminalPunctuation, UnifiedIdeograph, Uppercase,
-        VariationSelector, WhiteSpace, XidContinue, XidStart,
+    use icu_properties::{
+        CodePointSetData,
+        props::{
+            Alphabetic, AsciiHexDigit, BidiControl, BidiMirrored, CaseIgnorable, Cased,
+            ChangesWhenCasefolded, ChangesWhenCasemapped, ChangesWhenLowercased,
+            ChangesWhenNfkcCasefolded, ChangesWhenTitlecased, ChangesWhenUppercased, Dash,
+            DefaultIgnorableCodePoint, Deprecated, Diacritic, Emoji, EmojiComponent, EmojiModifier,
+            EmojiModifierBase, EmojiPresentation, ExtendedPictographic, Extender, GraphemeBase,
+            GraphemeExtend, HexDigit, IdContinue, IdStart, Ideographic, IdsBinaryOperator,
+            IdsTrinaryOperator, JoinControl, LogicalOrderException, Lowercase, Math,
+            NoncharacterCodePoint, PatternSyntax, PatternWhiteSpace, QuotationMark, Radical,
+            RegionalIndicator, SentenceTerminal, SoftDotted, TerminalPunctuation, UnifiedIdeograph,
+            Uppercase, VariationSelector, WhiteSpace, XidContinue, XidStart,
+        },
     };
 
     fn collect<P: icu_properties::props::BinaryProperty>() -> Vec<(u32, u32)> {

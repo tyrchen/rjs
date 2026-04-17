@@ -8,10 +8,10 @@ use crate::{CompiledRegExp, MatchResult, compiler::RegExpOp};
 /// Maximum number of execution steps before aborting (ReDoS protection).
 ///
 /// Property-escape test262 tests exercise regexes against strings containing
-/// every Unicode code point (~2 million), so the cap has to scale roughly
-/// with input size. For truly catastrophic backtracking the match still
-/// bails out quickly because each backtrack entry costs multiple steps.
-const MAX_STEPS: u64 = 50_000_000;
+/// every Unicode code point (~2 million), which needs a few million steps
+/// per match. For truly catastrophic backtracking we bail out because each
+/// backtrack entry costs multiple steps.
+const MAX_STEPS: u64 = 10_000_000;
 
 /// Execute a compiled regex against an input string.
 ///
