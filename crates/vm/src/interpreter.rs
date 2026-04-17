@@ -6209,7 +6209,7 @@ fn dispatch_method(
         MethodId::SetIsDisjointFrom => dispatch_set_is_disjoint_from(receiver, args),
         // WeakMap instance methods
         MethodId::WeakMapGet => dispatch_weakmap_get(receiver, args),
-        MethodId::WeakMapSet => dispatch_weakmap_set(receiver, args),
+        MethodId::WeakMapSet => dispatch_weakmap_set(receiver, args, runtime),
         MethodId::WeakMapHas => dispatch_weakmap_has(receiver, args),
         MethodId::WeakMapDelete => dispatch_weakmap_delete(receiver, args),
         MethodId::MapGetOrInsert => dispatch_map_get_or_insert(receiver, args),
@@ -6221,7 +6221,7 @@ fn dispatch_method(
             dispatch_weakmap_get_or_insert_computed(receiver, args, state, ctx, runtime)
         }
         // WeakSet instance methods
-        MethodId::WeakSetAdd => dispatch_weakset_add(receiver, args),
+        MethodId::WeakSetAdd => dispatch_weakset_add(receiver, args, runtime),
         MethodId::WeakSetHas => dispatch_weakset_has(receiver, args),
         MethodId::WeakSetDelete => dispatch_weakset_delete(receiver, args),
         // WeakRef instance method
@@ -20619,7 +20619,7 @@ fn construct_weak_map(
         let value = entry_obj
             .get_own_property_by_name("1")
             .unwrap_or(JsValue::UNDEFINED);
-        if !key.is_object() {
+        if !is_valid_weak_key(key, runtime) {
             return Err(JsError::Type(
                 "Invalid value used as weak map key".to_owned(),
             ));
@@ -20657,7 +20657,7 @@ fn construct_weak_set(
         let value = result_obj
             .get_own_property_by_name("value")
             .unwrap_or(JsValue::UNDEFINED);
-        if !value.is_object() {
+        if !is_valid_weak_key(value, runtime) {
             return Err(JsError::Type("Invalid value used in weak set".to_owned()));
         }
         weakset_add_entry(ws, value);
@@ -20667,8 +20667,10 @@ fn construct_weak_set(
 
 fn construct_weak_ref(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !target.is_object() {
-        return Err(JsError::Type("WeakRef target must be an object".to_owned()));
+    if !is_valid_weak_key(target, runtime) {
+        return Err(JsError::Type(
+            "WeakRef target must be an object or non-registered symbol".to_owned(),
+        ));
     }
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
@@ -20797,10 +20799,14 @@ fn dispatch_weakmap_get(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, 
     Ok(JsValue::UNDEFINED)
 }
 
-fn dispatch_weakmap_set(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_weakmap_set(
+    receiver: JsValue,
+    args: &[JsValue],
+    runtime: &JsRuntime,
+) -> Result<JsValue, JsError> {
     let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let value = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    if !key.is_object() {
+    if !is_valid_weak_key(key, runtime) {
         return Err(JsError::Type(
             "Invalid value used as weak map key".to_owned(),
         ));
@@ -20808,6 +20814,29 @@ fn dispatch_weakmap_set(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, 
     require_weakmap_entries(receiver)?;
     weakmap_set_entry(receiver, key, value);
     Ok(receiver)
+}
+
+/// Check whether `key` is a permissible WeakMap/WeakSet key per the
+/// `symbols-as-weakmap-keys` proposal.
+///
+/// Objects are always allowed; symbols are allowed unless they were
+/// registered via `Symbol.for` (registered symbols are interned and never
+/// collected, so per the proposal they remain disallowed).
+fn is_valid_weak_key(key: JsValue, runtime: &JsRuntime) -> bool {
+    if key.is_object() {
+        return true;
+    }
+    if key.tag() == JsTag::Symbol as i32 {
+        // Symbols created by `Symbol.for(...)` are stored in the global
+        // registry; their pointer identity matches an entry there.
+        for &registered in runtime.global_symbol_registry.values() {
+            if registered.as_ptr() == key.as_ptr() {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
 }
 
 fn dispatch_weakmap_has(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
@@ -20840,9 +20869,13 @@ fn dispatch_weakmap_delete(receiver: JsValue, args: &[JsValue]) -> Result<JsValu
     Ok(JsValue::TRUE)
 }
 
-fn dispatch_weakset_add(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_weakset_add(
+    receiver: JsValue,
+    args: &[JsValue],
+    runtime: &JsRuntime,
+) -> Result<JsValue, JsError> {
     let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !value.is_object() {
+    if !is_valid_weak_key(value, runtime) {
         return Err(JsError::Type("Invalid value used in weak set".to_owned()));
     }
     require_weakset_entries(receiver)?;
