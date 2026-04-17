@@ -16,7 +16,11 @@ use rjs_parser::Parser;
 use rjs_vm::Interpreter;
 
 /// Maximum time to allow a single test to execute before declaring timeout.
-const TEST_TIMEOUT: Duration = Duration::from_secs(2);
+///
+/// Property-escape tests in particular build ~2 million-character strings
+/// before exercising the regex multiple times, so the cap needs to allow
+/// several seconds of legitimate work while still catching infinite loops.
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Minimal Test262 harness defining `Test262Error`, `assert`, and helpers.
 ///
