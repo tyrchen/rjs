@@ -2529,8 +2529,7 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
     // unaffected.
     if builtin_id == BuiltinFn::ArrayBuffer as usize {
         let accessor_flags = rjs_core::PropertyFlags::from_raw(
-            rjs_core::PropertyFlags::CONFIGURABLE.bits()
-                | rjs_core::PropertyFlags::GETSET.bits(),
+            rjs_core::PropertyFlags::CONFIGURABLE.bits() | rjs_core::PropertyFlags::GETSET.bits(),
         );
         for (name, method_id) in [
             ("byteLength", methods::MethodId::ArrayBufferByteLength),
@@ -2804,6 +2803,16 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
         &[
             ("toString", MethodId::BooleanToString),
             ("valueOf", MethodId::ValueOf),
+        ]
+    } else if builtin_id == BuiltinFn::ArrayBuffer as usize {
+        &[
+            ("slice", MethodId::ArrayBufferSlice),
+            ("resize", MethodId::ArrayBufferResize),
+            ("transfer", MethodId::ArrayBufferTransfer),
+            (
+                "transferToFixedLength",
+                MethodId::ArrayBufferTransferToFixedLength,
+            ),
         ]
     } else {
         &[]
@@ -15161,7 +15170,8 @@ fn arraybuffer_is_detached(obj: &JsObject) -> bool {
 
 /// Check if an ArrayBuffer is resizable (has `$$buffer_max_length` set).
 fn arraybuffer_is_resizable(obj: &JsObject) -> bool {
-    obj.get_own_property_by_name("$$buffer_max_length").is_some()
+    obj.get_own_property_by_name("$$buffer_max_length")
+        .is_some()
 }
 
 /// Return the maximum byte length of a resizable ArrayBuffer (or current
@@ -15369,17 +15379,11 @@ fn dispatch_arraybuffer_transfer(
         );
         new_obj.set_property_by_name("resizable".to_owned(), JsValue::TRUE);
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        new_obj.set_property_by_name(
-            "maxByteLength".to_owned(),
-            JsValue::new_int(max as i32),
-        );
+        new_obj.set_property_by_name("maxByteLength".to_owned(), JsValue::new_int(max as i32));
     } else {
         new_obj.set_property_by_name("resizable".to_owned(), JsValue::FALSE);
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        new_obj.set_property_by_name(
-            "maxByteLength".to_owned(),
-            JsValue::new_int(new_len as i32),
-        );
+        new_obj.set_property_by_name("maxByteLength".to_owned(), JsValue::new_int(new_len as i32));
     }
     Ok(leak_object(runtime, new_obj))
 }
