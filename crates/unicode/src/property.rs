@@ -17,8 +17,8 @@
 //! first try resolving it as a `General_Category` and fall back to a binary
 //! property, which matches the QuickJS algorithm.
 
+use icu_properties::props::Script;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
-use unicode_script::{Script, UnicodeScript};
 
 /// A parsed Unicode property specifier.
 #[derive(Debug, Clone)]
@@ -298,7 +298,7 @@ fn parse_general_category(s: &str) -> Option<GeneralCategoryMask> {
 
 /// Parse a Script name or 4-letter short code into a [`Script`] value.
 fn parse_script_name(s: &str) -> Option<Script> {
-    Script::from_full_name(s).or_else(|| Script::from_short_name(s))
+    icu_properties::PropertyParser::<Script>::new().get_strict(s)
 }
 
 /// Parse a binary property name or alias.
@@ -425,12 +425,20 @@ pub fn general_category_ranges(mask: GeneralCategoryMask) -> Vec<(u32, u32)> {
 
 /// Compute code point ranges for the `Script` property value.
 pub fn script_ranges(target: Script) -> Vec<(u32, u32)> {
-    ranges_from_predicate(|c| c.script() == target)
+    use icu_properties::CodePointMapData;
+    CodePointMapData::<Script>::new()
+        .iter_ranges_for_value(target)
+        .map(|r| (*r.start(), *r.end()))
+        .collect()
 }
 
 /// Compute code point ranges for the `Script_Extensions` property value.
 pub fn script_extensions_ranges(target: Script) -> Vec<(u32, u32)> {
-    ranges_from_predicate(|c| c.script_extension().contains_script(target))
+    use icu_properties::script::ScriptWithExtensions;
+    ScriptWithExtensions::new()
+        .get_script_extensions_ranges(target)
+        .map(|r| (*r.start(), *r.end()))
+        .collect()
 }
 
 /// Compute code point ranges for a [`BinaryProperty`].

@@ -13,7 +13,6 @@ homepage.workspace = true
 
 [dependencies]
 unicode-ident = "1.0"
-unicode-script = "0.5"
 unicode-properties = "0.1"
 icu_properties = "2.2"
 
