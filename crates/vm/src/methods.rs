@@ -462,6 +462,9 @@ pub enum MethodId {
     IteratorIdentity = 903,
     /// `Proxy.revocable(target, handler)` — returns `{ proxy, revoke }`.
     ProxyRevocable = 904,
+    /// `get [Symbol.species]()` — returns `this`. Used as the getter on
+    /// `Promise[Symbol.species]`, `Array[Symbol.species]`, etc.
+    SpeciesGetter = 905,
 }
 
 /// Return the JavaScript name and expected argument count for a built-in
@@ -868,6 +871,7 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::JsonIsRawJSON => ("isRawJSON", 1),
         MethodId::IteratorIdentity => ("[Symbol.iterator]", 0),
         MethodId::ProxyRevocable => ("revocable", 2),
+        MethodId::SpeciesGetter => ("get [Symbol.species]", 0),
     }
 }
 
@@ -1254,6 +1258,7 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         902 => Some(MethodId::JsonIsRawJSON),
         903 => Some(MethodId::IteratorIdentity),
         904 => Some(MethodId::ProxyRevocable),
+        905 => Some(MethodId::SpeciesGetter),
         _ => None,
     }
 }

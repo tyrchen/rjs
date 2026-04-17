@@ -2956,6 +2956,11 @@ fn resolve_builtin_object_prop(builtin_id: usize, name: &str) -> Option<JsValue>
             return Some(make_string_value(tag));
         }
     }
+    // Symbol.species — `get` returns `this`. When accessed as a data value,
+    // `this` is the builtin itself, so return the builtin constructor.
+    if name == format!("@@symbol_{SYM_SPECIES}") && builtin_has_species(builtin_id) {
+        return Some(make_builtin_fn_value_usize(builtin_id));
+    }
     if builtin_id == BuiltinFn::Object as usize {
         return resolve_object_static(name);
     }
@@ -4565,6 +4570,25 @@ fn builtin_proto_marker(builtin_id: usize) -> Option<&'static str> {
 
 /// Return the `@@toStringTag` for a built-in constructor or namespace object.
 /// Returns an empty string if no special tag is defined.
+/// Returns whether a builtin constructor exposes a `Symbol.species` accessor
+/// property whose getter returns `this`. Per spec, these are Array,
+/// ArrayBuffer, Map, Promise, RegExp, Set, SharedArrayBuffer, and all
+/// TypedArrays (inherited from %TypedArray%).
+fn builtin_has_species(builtin_id: usize) -> bool {
+    if builtin_id == BuiltinFn::Array as usize
+        || builtin_id == BuiltinFn::Promise as usize
+        || builtin_id == BuiltinFn::Map as usize
+        || builtin_id == BuiltinFn::Set as usize
+        || builtin_id == BuiltinFn::RegExp as usize
+        || builtin_id == BuiltinFn::ArrayBuffer as usize
+        || builtin_id == BuiltinFn::TypedArray as usize
+    {
+        return true;
+    }
+    // Concrete TypedArray constructors also get species (inherited from %TypedArray%).
+    TypedArrayKind::from_builtin(builtin_id).is_some()
+}
+
 fn builtin_to_string_tag(builtin_id: usize) -> &'static str {
     if builtin_id == BuiltinFn::Math as usize {
         "Math"
@@ -5507,7 +5531,12 @@ fn dispatch_any_callable(
         state.stack.push(r?);
         return Ok(());
     }
-    if let Some(r) = try_call_all_handler(func_val, &args, runtime) {
+    if let Some(r) = try_call_combinator_handler(func_val, &args, state, ctx, runtime) {
+        state.stack.push(r?);
+        return Ok(());
+    }
+    // Promise capability executor: captures resolve/reject args.
+    if let Some(r) = try_call_capability_executor(func_val, &args) {
         state.stack.push(r?);
         return Ok(());
     }
@@ -5620,7 +5649,12 @@ fn exec_call(
         state.stack.push(r?);
         return Ok(());
     }
-    if let Some(r) = try_call_all_handler(func_val, &args, runtime) {
+    if let Some(r) = try_call_combinator_handler(func_val, &args, state, ctx, runtime) {
+        state.stack.push(r?);
+        return Ok(());
+    }
+    // Promise capability executor: captures resolve/reject args.
+    if let Some(r) = try_call_capability_executor(func_val, &args) {
         state.stack.push(r?);
         return Ok(());
     }
@@ -6385,10 +6419,12 @@ fn dispatch_method(
             runtime,
             args.first().copied().unwrap_or(JsValue::UNDEFINED),
         )),
-        MethodId::PromiseAll => dispatch_promise_all(args, state, ctx, runtime),
-        MethodId::PromiseRace => dispatch_promise_race(args, state, ctx, runtime),
-        MethodId::PromiseAllSettled => dispatch_promise_all_settled(args, state, ctx, runtime),
-        MethodId::PromiseAny => dispatch_promise_any(args, state, ctx, runtime),
+        MethodId::PromiseAll => dispatch_promise_all(receiver, args, state, ctx, runtime),
+        MethodId::PromiseRace => dispatch_promise_race(receiver, args, state, ctx, runtime),
+        MethodId::PromiseAllSettled => {
+            dispatch_promise_all_settled(receiver, args, state, ctx, runtime)
+        }
+        MethodId::PromiseAny => dispatch_promise_any(receiver, args, state, ctx, runtime),
         MethodId::PromiseTry => dispatch_promise_try(args, state, ctx, runtime),
         MethodId::PromiseWithResolvers => dispatch_promise_with_resolvers(runtime),
         MethodId::PromiseThen => dispatch_promise_then(receiver, args, state, ctx, runtime),
@@ -6805,6 +6841,8 @@ fn dispatch_method(
         MethodId::JsonIsRawJSON => Ok(dispatch_json_is_raw_json(args)),
         // Iterator.prototype[Symbol.iterator] — identity (returns `this`).
         MethodId::IteratorIdentity => Ok(receiver),
+        // `get [Symbol.species]()` — returns `this`.
+        MethodId::SpeciesGetter => Ok(receiver),
     }
 }
 
@@ -12868,6 +12906,17 @@ fn build_function_value_descriptor(
     // --- Builtin constructor / namespace ---
     if func_idx >= BUILTIN_FN_MARKER {
         let builtin_id = func_idx - BUILTIN_FN_MARKER;
+        // Symbol.species is an accessor: { get: fn, set: undefined, enumerable: false, configurable: true }.
+        if prop_name == format!("@@symbol_{SYM_SPECIES}") && builtin_has_species(builtin_id) {
+            let getter = methods::make_method_value(methods::MethodId::SpeciesGetter);
+            return make_accessor_descriptor(getter, JsValue::UNDEFINED, false, true, runtime);
+        }
+        // `prototype` on constructors is non-writable, non-enumerable, non-configurable.
+        if prop_name == "prototype"
+            && let Some(proto) = make_builtin_prototype_proxy(builtin_id, runtime)
+        {
+            return make_data_descriptor(proto, false, false, false, runtime);
+        }
         return match prop_name {
             "length" => make_data_descriptor(
                 builtin_constructor_length(builtin_id),
@@ -12905,6 +12954,24 @@ fn build_function_value_descriptor(
     }
 
     JsValue::UNDEFINED
+}
+
+/// Build an accessor property descriptor object
+/// `{get, set, enumerable, configurable}`.
+fn make_accessor_descriptor(
+    get: JsValue,
+    set: JsValue,
+    enumerable: bool,
+    configurable: bool,
+    runtime: &mut JsRuntime,
+) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut desc = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    desc.set_property_by_name("get".to_owned(), get);
+    desc.set_property_by_name("set".to_owned(), set);
+    desc.set_property_by_name("enumerable".to_owned(), JsValue::new_bool(enumerable));
+    desc.set_property_by_name("configurable".to_owned(), JsValue::new_bool(configurable));
+    leak_object(runtime, desc)
 }
 
 /// Build a data property descriptor object
@@ -18736,6 +18803,124 @@ fn try_call_resolver(
     Some(Ok(JsValue::UNDEFINED))
 }
 
+/// Returns whether `val` is the built-in `Promise` constructor value.
+fn is_promise_ctor(val: JsValue) -> bool {
+    if val.tag() != JsTag::FunctionBytecode as i32 {
+        return false;
+    }
+    let idx = val.as_ptr().map_or(0, |p| p as usize);
+    if idx < BUILTIN_FN_MARKER {
+        return false;
+    }
+    idx - BUILTIN_FN_MARKER == BuiltinFn::Promise as usize
+}
+
+/// `NewPromiseCapability(C)` — spec §27.2.1.5. If `C` is the built-in Promise
+/// constructor, short-circuit; otherwise construct `C` with a capturing
+/// executor to extract its resolve/reject pair.
+///
+/// Returns `(promise, resolve, reject)` on success.
+fn new_promise_capability(
+    ctor: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(JsValue, JsValue, JsValue), JsError> {
+    if !is_constructor(ctor) {
+        return Err(JsError::Type("value is not a constructor".into()));
+    }
+    if is_promise_ctor(ctor) {
+        let promise = new_pending_promise(runtime);
+        let resolve_fn = make_resolver(runtime, promise, RESOLVER_KIND_RESOLVE);
+        let reject_fn = make_resolver(runtime, promise, RESOLVER_KIND_REJECT);
+        return Ok((promise, resolve_fn, reject_fn));
+    }
+    // Allocate a capturing box. The executor writes resolve/reject into it.
+    let capture: Box<(JsValue, JsValue)> = Box::new((JsValue::UNDEFINED, JsValue::UNDEFINED));
+    let capture_ptr = Box::into_raw(capture);
+    // Build the executor function — a plain object tagged with
+    // `$$capability_exec_ptr` so that try_call_capability_executor handles it.
+    let shape = rjs_core::Shape::new(None);
+    let mut executor_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    executor_obj.set_property_by_name(
+        "$$capability_exec_ptr".to_owned(),
+        JsValue::new_float64(capture_ptr as usize as f64),
+    );
+    let executor = leak_object(runtime, executor_obj);
+    // Construct C with [executor]. This may throw or run synchronously.
+    let result = construct_value(ctor, &[executor], ctor, state, ctx, runtime);
+    // Extract resolve/reject from capture box regardless of result.
+    // SAFETY: capture was created and leaked above; we own it.
+    let (resolve, reject) = unsafe {
+        let captured = *capture_ptr;
+        drop(Box::from_raw(capture_ptr));
+        captured
+    };
+    let promise = result?;
+    if !is_callable(resolve) || !is_callable(reject) {
+        return Err(JsError::Type(
+            "promise capability: resolve or reject is not callable".into(),
+        ));
+    }
+    Ok((promise, resolve, reject))
+}
+
+/// If `func` is a capability-executor object, set the captured pair and return.
+fn try_call_capability_executor(
+    func: JsValue,
+    args: &[JsValue],
+) -> Option<Result<JsValue, JsError>> {
+    if !func.is_object() {
+        return None;
+    }
+    let ptr = func.as_ptr()?.cast::<JsObject>();
+    // SAFETY: ptr from a live object.
+    let obj: &JsObject = unsafe { &*ptr };
+    let cap_val = obj.get_own_property_by_name("$$capability_exec_ptr")?;
+    let addr = cap_val.as_float64()? as usize;
+    if addr == 0 {
+        return Some(Ok(JsValue::UNDEFINED));
+    }
+    let capture_ptr = addr as *mut (JsValue, JsValue);
+    // SAFETY: the capture box is kept alive by new_promise_capability until we
+    // read it back; the executor is only invoked during construction.
+    unsafe {
+        let cap = &mut *capture_ptr;
+        // Spec: if resolve or reject already set, throw TypeError.
+        if !cap.0.is_undefined() || !cap.1.is_undefined() {
+            return Some(Err(JsError::Type(
+                "promise capability: executor called more than once".into(),
+            )));
+        }
+        cap.0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+        cap.1 = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    }
+    Some(Ok(JsValue::UNDEFINED))
+}
+
+/// Returns whether `val` is a constructable value (builtin ctor, class,
+/// user function, or proxy of a constructor). Conservative — returns `true`
+/// for anything that looks callable enough to construct.
+fn is_constructor(val: JsValue) -> bool {
+    if !is_callable(val) {
+        return false;
+    }
+    // Arrow functions aren't constructors.
+    if val.tag() == JsTag::FunctionBytecode as i32 {
+        let idx = val.as_ptr().map_or(0, |p| p as usize);
+        if idx >= CLOSURE_PTR_THRESHOLD {
+            // SAFETY: ptr from a reified closure.
+            let func = unsafe { resolve_closure_func(idx) };
+            return !func.is_arrow;
+        }
+        return true;
+    }
+    // Class constructor objects and bound functions are callable; assume
+    // constructable.
+    val.is_object()
+}
+
 /// Is the given value callable by [`invoke_callable`]?
 fn is_callable(val: JsValue) -> bool {
     if extract_method_id(val).is_some() {
@@ -18766,6 +18951,14 @@ fn is_callable(val: JsValue) -> bool {
         }
         // `revoke` closures returned by `Proxy.revocable` are callable.
         if obj.has_own_property_by_name(PROXY_REVOKER) {
+            return true;
+        }
+        // Combinator handler objects for Promise.all/race/etc. are callable.
+        if obj.has_own_property_by_name("$$comb_handler_coord") {
+            return true;
+        }
+        // Promise capability executor objects are callable.
+        if obj.has_own_property_by_name("$$capability_exec_ptr") {
             return true;
         }
     }
@@ -18992,7 +19185,10 @@ fn invoke_callable(
     if let Some(result) = try_call_resolver(func, args, runtime) {
         return result;
     }
-    if let Some(result) = try_call_all_handler(func, args, runtime) {
+    if let Some(result) = try_call_combinator_handler(func, args, state, ctx, runtime) {
+        return result;
+    }
+    if let Some(result) = try_call_capability_executor(func, args) {
         return result;
     }
     if let Some(method_id) = extract_method_id(func) {
@@ -19074,44 +19270,14 @@ fn dispatch_promise_finally(
     dispatch_promise_then(receiver, &[handler, handler], state, ctx, runtime)
 }
 
-fn collect_iterable_values(arg: JsValue) -> Vec<JsValue> {
-    if !arg.is_object() {
-        return Vec::new();
-    }
-    if let Some(ptr) = arg.as_ptr() {
-        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-        return collect_array_elements(obj);
-    }
-    Vec::new()
-}
-
 fn dispatch_promise_all(
+    receiver: JsValue,
     args: &[JsValue],
-    _state: &mut VmState<'_>,
-    _ctx: &mut JsContext,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let items = collect_iterable_values(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let result = new_pending_promise(runtime);
-    if items.is_empty() {
-        let arr = create_array_from_values(runtime, &[]);
-        promise_resolve(runtime, result, arr);
-        return Ok(result);
-    }
-    // Shared state: fulfilled values indexed by original position, plus a
-    // remaining counter. We stash this on a helper object that the reaction
-    // handlers can find; since our reaction handlers can only be user
-    // callables or method-ids, we take a different approach: enqueue a
-    // `PromiseAllCoordinator` via a dedicated method-id. For simplicity, we
-    // eagerly resolve items that are not promises and, for promise items,
-    // attach passthrough reactions to a fresh promise that feeds values
-    // into an array in sorted order via a counter object.
-    //
-    // For now, implement a simpler semantics: wrap each item via
-    // `promise_resolve`, then for pending promises attach reactions that
-    // record their value into a shared vec. When count hits zero, settle.
-    all_helper(runtime, &items, result, AllKind::All);
-    Ok(result)
+    promise_combinator(receiver, args, AllKind::All, state, ctx, runtime)
 }
 
 /// Helper: kind of aggregate promise combinator being run.
@@ -19123,71 +19289,328 @@ enum AllKind {
     Race,
 }
 
-/// Core of `Promise.all` / `.allSettled` / `.any` / `.race`. Allocates a
-/// shared coordinator object on the GC heap keyed by raw pointer identity,
-/// and attaches reactions that update it.
-fn all_helper(runtime: &mut JsRuntime, items: &[JsValue], result: JsValue, kind: AllKind) {
-    // For test262 coverage this implementation covers the common case where
-    // items are already settled values (numbers, objects, already-resolved
-    // promises). It delegates to the pending-chain path via
-    // `promise_then_attach` with pre-resolved promises so that ordering and
-    // reaction wiring go through the same job queue as everything else.
-    let n = items.len();
-    if matches!(kind, AllKind::Race) && n == 0 {
-        // Race over empty stays pending forever.
-        return;
+fn dispatch_promise_race(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    promise_combinator(receiver, args, AllKind::Race, state, ctx, runtime)
+}
+
+fn dispatch_promise_all_settled(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    promise_combinator(receiver, args, AllKind::AllSettled, state, ctx, runtime)
+}
+
+fn dispatch_promise_any(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    promise_combinator(receiver, args, AllKind::Any, state, ctx, runtime)
+}
+
+/// Core dispatch for `Promise.all` / `.allSettled` / `.any` / `.race`.
+///
+/// Per spec:
+/// 1. If `this` is not an object, throw TypeError.
+/// 2. Create a promise capability via `NewPromiseCapability(this)`.
+/// 3. Get `this.resolve`. If not callable, reject with a TypeError.
+/// 4. Iterate; for each item call `this.resolve(item)` and attach per-slot
+///    handlers.
+/// 5. Iterator errors → reject the capability (not throw).
+fn promise_combinator(
+    receiver: JsValue,
+    args: &[JsValue],
+    kind: AllKind,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    if !receiver.is_object() && receiver.tag() != JsTag::FunctionBytecode as i32 {
+        return Err(JsError::Type(
+            "Promise combinator requires an object `this`".into(),
+        ));
     }
-    // Build a coordinator object stored in a Box and tracked via a raw ptr.
-    // We keep it alive by stuffing it into the result promise's
-    // `$$promise_all_coord` simple-prop so that the GC keeps it reachable.
-    let coord = Box::new(AllCoordinator::new(n, result, kind));
+    // Step 1: NewPromiseCapability(C). Propagates constructor errors.
+    let (result, resolve_fn, reject_fn) = new_promise_capability(receiver, state, ctx, runtime)?;
+    // From here on, errors during resolve-lookup, iteration, or per-item
+    // `resolve` calls should REJECT the capability rather than throw — unless
+    // the reject itself fails.
+    let items_or_err = collect_combinator_items(receiver, args, state, ctx, runtime);
+    let items = match items_or_err {
+        Ok(items) => items,
+        Err(e) => {
+            let reason = js_error_to_value(runtime, &e);
+            invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime)?;
+            return Ok(result);
+        }
+    };
+    let resolve_method = get_own_or_inherited_prop(receiver, "resolve", state, ctx, runtime);
+    let resolve_method = match resolve_method {
+        Ok(v) => v,
+        Err(e) => {
+            let reason = js_error_to_value(runtime, &e);
+            invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime)?;
+            return Ok(result);
+        }
+    };
+    if !is_callable(resolve_method) {
+        let reason_err = JsError::Type("this.resolve is not callable".into());
+        let reason = js_error_to_value(runtime, &reason_err);
+        invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime)?;
+        return Ok(result);
+    }
+    // Special empty-iterable cases. For Race, result stays pending forever.
+    if items.is_empty() {
+        match kind {
+            AllKind::All | AllKind::AllSettled => {
+                let arr = create_array_from_values(runtime, &[]);
+                invoke_callable(resolve_fn, JsValue::UNDEFINED, &[arr], state, ctx, runtime)?;
+            }
+            AllKind::Any => {
+                let errors_arr = create_empty_array(runtime);
+                let msg = methods::make_string_value("All promises were rejected");
+                let agg_err = create_aggregate_error(runtime, &[errors_arr, msg]);
+                invoke_callable(reject_fn, JsValue::UNDEFINED, &[agg_err], state, ctx, runtime)?;
+            }
+            AllKind::Race => {}
+        }
+        return Ok(result);
+    }
+    // Build coordinator keyed by the capability's resolve/reject functions.
+    let coord = Box::new(CombinatorCoordinator::new(
+        items.len(),
+        resolve_fn,
+        reject_fn,
+        kind,
+    ));
     let coord_ptr = Box::into_raw(coord);
     for (i, item) in items.iter().enumerate() {
-        // Wrap the item in a promise (pass-through if already one).
-        let p = if promise_state_ptr(*item).is_some() {
-            *item
-        } else {
-            promise_create_resolved(runtime, *item)
+        // Call this.resolve(item) — per spec.
+        let next_promise = match invoke_callable(
+            resolve_method,
+            receiver,
+            &[*item],
+            state,
+            ctx,
+            runtime,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                // Iteration failure mid-flight: reject and mark coord settled
+                // so outstanding handlers won't fire resolve/reject again.
+                let reason = js_error_to_value(runtime, &e);
+                combinator_mark_settled(coord_ptr);
+                let _ = invoke_callable(
+                    reject_fn,
+                    JsValue::UNDEFINED,
+                    &[reason],
+                    state,
+                    ctx,
+                    runtime,
+                );
+                return Ok(result);
+            }
         };
-        // Create per-slot handlers as resolver-like objects pointing at the
-        // coordinator.
-        let onf = make_all_handler(runtime, coord_ptr, i, true);
-        let onr = make_all_handler(runtime, coord_ptr, i, false);
-        let _ = promise_then_attach(runtime, p, onf, onr);
+        let onf = make_combinator_handler(runtime, coord_ptr, i, true);
+        let onr = make_combinator_handler(runtime, coord_ptr, i, false);
+        // Call next_promise.then(onf, onr)
+        if let Err(e) =
+            invoke_promise_then(next_promise, onf, onr, state, ctx, runtime)
+        {
+            let reason = js_error_to_value(runtime, &e);
+            combinator_mark_settled(coord_ptr);
+            let _ = invoke_callable(
+                reject_fn,
+                JsValue::UNDEFINED,
+                &[reason],
+                state,
+                ctx,
+                runtime,
+            );
+            return Ok(result);
+        }
+    }
+    Ok(result)
+}
+
+/// Mark the coordinator as settled so outstanding handlers skip dispatch.
+fn combinator_mark_settled(coord_ptr: *mut CombinatorCoordinator) {
+    // SAFETY: coord_ptr is valid for the lifetime of any outstanding handler.
+    unsafe {
+        let c = &mut *coord_ptr;
+        c.settled = true;
     }
 }
 
-/// Shared state across `Promise.all`/`allSettled`/`any`/`race` handlers.
-struct AllCoordinator {
+/// Read `obj.resolve` via normal property access semantics.
+fn get_own_or_inherited_prop(
+    obj: JsValue,
+    name: &str,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // For builtin ctor values, use the builtin resolver.
+    if obj.tag() == JsTag::FunctionBytecode as i32 {
+        let idx = obj.as_ptr().map_or(0, |p| p as usize);
+        if idx >= BUILTIN_FN_MARKER {
+            let builtin_id = idx - BUILTIN_FN_MARKER;
+            if let Some(v) = resolve_builtin_object_prop(builtin_id, name) {
+                return Ok(v);
+            }
+        }
+    }
+    if !obj.is_object() {
+        return Ok(JsValue::UNDEFINED);
+    }
+    let ptr = obj.as_ptr().ok_or_else(|| JsError::Type("not an object".into()))?;
+    let obj_ref_val: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    // Accessor first — may throw.
+    if let Some(val) = obj_ref_val.get_own_property_by_name(name) {
+        return Ok(val);
+    }
+    if let Some((getter, _)) = obj_ref_val.get_own_accessor(name) {
+        if getter.is_undefined() {
+            return Ok(JsValue::UNDEFINED);
+        }
+        return invoke_callable(getter, obj, &[], state, ctx, runtime);
+    }
+    if let Some((getter, _)) = obj_ref_val.get_accessor(name) {
+        if getter.is_undefined() {
+            return Ok(JsValue::UNDEFINED);
+        }
+        return invoke_callable(getter, obj, &[], state, ctx, runtime);
+    }
+    if let Some(val) = obj_ref_val.get_property_by_name(name) {
+        return Ok(val);
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+/// Invoke `p.then(onf, onr)` via property lookup + call, supporting
+/// subclasses that override `.then`.
+fn invoke_promise_then(
+    p: JsValue,
+    onf: JsValue,
+    onr: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Fast path: real promises call the built-in `then`.
+    if promise_state_ptr(p).is_some() {
+        return dispatch_promise_then(p, &[onf, onr], state, ctx, runtime);
+    }
+    // Subclass / thenable path: look up `.then`.
+    let then_fn = get_own_or_inherited_prop(p, "then", state, ctx, runtime)?;
+    if !is_callable(then_fn) {
+        return Err(JsError::Type("promise is not a thenable".into()));
+    }
+    invoke_callable(then_fn, p, &[onf, onr], state, ctx, runtime)
+}
+
+/// Gather iterable items for Promise.all/race/etc. Throws on non-iterable
+/// inputs (caller converts thrown error into reject).
+fn collect_combinator_items(
+    _receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<Vec<JsValue>, JsError> {
+    let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    // Null/undefined: iterator protocol fails → TypeError (which we convert to reject).
+    if arg.is_null_or_undefined() {
+        return Err(JsError::Type(
+            "Cannot iterate null or undefined".into(),
+        ));
+    }
+    // For arrays, use the fast path.
+    if arg.is_object()
+        && let Some(obj) = obj_ref(arg)
+        && obj.has_own_property_by_name("$$array_data")
+    {
+        return Ok(collect_array_elements(obj));
+    }
+    // General iterator protocol.
+    let iter = get_iterator(arg, state, ctx, runtime)?;
+    let mut items = Vec::new();
+    loop {
+        let step = iterator_next(iter, state, ctx, runtime)?;
+        let done = step
+            .is_object()
+            .then(|| obj_ref(step).and_then(|o| o.get_property_by_name("done")))
+            .flatten()
+            .unwrap_or(JsValue::FALSE);
+        if is_truthy(done) {
+            break;
+        }
+        let value = step
+            .is_object()
+            .then(|| obj_ref(step).and_then(|o| o.get_property_by_name("value")))
+            .flatten()
+            .unwrap_or(JsValue::UNDEFINED);
+        items.push(value);
+    }
+    Ok(items)
+}
+
+/// Shared state for `Promise.all`/`.allSettled`/`.any`/`.race` on subclasses,
+/// keyed by resolve/reject callables (capability pair).
+///
+/// Each per-slot handler holds a pair-ref to this coordinator. The `refcount`
+/// is the total number of outstanding per-slot handler-pairs. When it reaches
+/// zero, the box is freed. `settled` is a separate flag that prevents
+/// multiple resolve/reject dispatches to the same capability.
+struct CombinatorCoordinator {
+    refcount: usize,
     remaining: usize,
     values: Vec<JsValue>,
     errors: Vec<JsValue>,
     seen: Vec<bool>,
-    result: JsValue,
+    resolve_fn: JsValue,
+    reject_fn: JsValue,
     kind: AllKind,
     settled: bool,
 }
 
-impl AllCoordinator {
-    fn new(n: usize, result: JsValue, kind: AllKind) -> Self {
+impl CombinatorCoordinator {
+    fn new(n: usize, resolve_fn: JsValue, reject_fn: JsValue, kind: AllKind) -> Self {
         Self {
+            // Each slot has a fulfill + reject handler, but since exactly one
+            // fires per slot, we track refcount as the number of slots.
+            refcount: n,
             remaining: n,
             values: vec![JsValue::UNDEFINED; n],
             errors: vec![JsValue::UNDEFINED; n],
             seen: vec![false; n],
-            result,
+            resolve_fn,
+            reject_fn,
             kind,
             settled: false,
         }
     }
 }
 
-/// Create a per-slot handler for the `all_helper` coordinator. Encoded as a
-/// JsObject with `$$all_handler_coord`, `$$all_handler_index`,
-/// `$$all_handler_kind` (1 = fulfill, 0 = reject).
-fn make_all_handler(
+/// Create a per-slot reaction that updates a [`CombinatorCoordinator`].
+///
+/// Encoded as a plain JS object carrying the raw coordinator pointer, slot
+/// index, and direction (fulfill vs reject). [`try_call_combinator_handler`]
+/// recognises the tag and dispatches appropriately.
+fn make_combinator_handler(
     runtime: &mut JsRuntime,
-    coord: *mut AllCoordinator,
+    coord: *mut CombinatorCoordinator,
     index: usize,
     is_fulfill: bool,
 ) -> JsValue {
@@ -19195,76 +19618,97 @@ fn make_all_handler(
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     obj.set_property_by_name(
-        "$$all_handler_coord".to_owned(),
+        "$$comb_handler_coord".to_owned(),
         JsValue::new_float64(coord as usize as f64),
     );
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     obj.set_property_by_name(
-        "$$all_handler_index".to_owned(),
+        "$$comb_handler_index".to_owned(),
         JsValue::new_int(index as i32),
     );
     obj.set_property_by_name(
-        "$$all_handler_kind".to_owned(),
+        "$$comb_handler_kind".to_owned(),
         JsValue::new_int(i32::from(is_fulfill)),
     );
     leak_object(runtime, obj)
 }
 
-/// Try to interpret `func` as an all-handler object and run the coordinator
-/// update. Returns `Some(Ok(undefined))` if handled.
-fn try_call_all_handler(
+/// Try to dispatch `func` as a combinator handler. Returns `Some(Ok(...))` if
+/// `func` is a handler object created by [`make_combinator_handler`].
+fn try_call_combinator_handler(
     func: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Option<Result<JsValue, JsError>> {
     if !func.is_object() {
         return None;
     }
     let ptr = func.as_ptr()?.cast::<JsObject>();
-    // SAFETY: ptr from a live object value.
     let obj: &JsObject = unsafe { &*ptr };
-    let coord_val = obj.get_own_property_by_name("$$all_handler_coord")?;
+    let coord_val = obj.get_own_property_by_name("$$comb_handler_coord")?;
     let index = obj
-        .get_own_property_by_name("$$all_handler_index")?
+        .get_own_property_by_name("$$comb_handler_index")?
         .as_int()? as usize;
     let kind_flag = obj
-        .get_own_property_by_name("$$all_handler_kind")?
+        .get_own_property_by_name("$$comb_handler_kind")?
         .as_int()?;
-    let coord_addr = coord_val.as_float64()? as usize;
-    if coord_addr == 0 {
+    let addr = coord_val.as_float64()? as usize;
+    if addr == 0 {
         return Some(Ok(JsValue::UNDEFINED));
     }
-    let coord_ptr = coord_addr as *mut AllCoordinator;
+    let coord_ptr = addr as *mut CombinatorCoordinator;
     let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let is_fulfill_input = kind_flag == 1;
-    // SAFETY: the coordinator box is kept alive until we free it on settle.
-    unsafe {
-        let coord: &mut AllCoordinator = &mut *coord_ptr;
-        if coord.settled {
-            return Some(Ok(JsValue::UNDEFINED));
-        }
-        if coord.seen[index] {
-            return Some(Ok(JsValue::UNDEFINED));
+    let result = combinator_coord_update(coord_ptr, index, is_fulfill_input, value, state, ctx, runtime);
+    Some(result)
+}
+
+/// Update the combinator coordinator for a single slot settlement, and
+/// dispatch resolve/reject via the capability callables when complete.
+fn combinator_coord_update(
+    coord_ptr: *mut CombinatorCoordinator,
+    index: usize,
+    is_fulfill_input: bool,
+    value: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // SAFETY: coord_ptr is kept alive until refcount reaches zero.
+    let (resolve_call, reject_call) = unsafe {
+        let coord: &mut CombinatorCoordinator = &mut *coord_ptr;
+        // Defensive: handlers may be called spuriously after the underlying
+        // promise settles — the first call per slot wins.
+        if index >= coord.seen.len() || coord.seen[index] {
+            return Ok(JsValue::UNDEFINED);
         }
         coord.seen[index] = true;
-        match coord.kind {
+        coord.refcount = coord.refcount.saturating_sub(1);
+        if coord.settled {
+            // Still need to drop the box when the last pending handler fires.
+            if coord.refcount == 0 {
+                drop(Box::from_raw(coord_ptr));
+            }
+            return Ok(JsValue::UNDEFINED);
+        }
+        let dispatch = match coord.kind {
             AllKind::All => {
                 if is_fulfill_input {
                     coord.values[index] = value;
                     coord.remaining -= 1;
                     if coord.remaining == 0 {
                         let vals = coord.values.clone();
-                        let target = coord.result;
                         coord.settled = true;
                         let arr = create_array_from_values(runtime, &vals);
-                        promise_resolve(runtime, target, arr);
-                        drop(Box::from_raw(coord_ptr));
+                        (Some((coord.resolve_fn, arr)), None)
+                    } else {
+                        (None, None)
                     }
                 } else {
-                    let target = coord.result;
                     coord.settled = true;
-                    promise_reject(runtime, target, value);
-                    drop(Box::from_raw(coord_ptr));
+                    (None, Some((coord.reject_fn, value)))
                 }
             }
             AllKind::AllSettled => {
@@ -19284,100 +19728,61 @@ fn try_call_all_handler(
                     entry.set_property_by_name("reason".to_owned(), value);
                 }
                 let entry_val = leak_object(runtime, entry);
-                let coord: &mut AllCoordinator = &mut *coord_ptr;
                 coord.values[index] = entry_val;
                 coord.remaining -= 1;
                 if coord.remaining == 0 {
                     let vals = coord.values.clone();
-                    let target = coord.result;
                     coord.settled = true;
                     let arr = create_array_from_values(runtime, &vals);
-                    promise_resolve(runtime, target, arr);
-                    drop(Box::from_raw(coord_ptr));
+                    (Some((coord.resolve_fn, arr)), None)
+                } else {
+                    (None, None)
                 }
             }
             AllKind::Any => {
                 if is_fulfill_input {
-                    let target = coord.result;
                     coord.settled = true;
-                    promise_resolve(runtime, target, value);
-                    drop(Box::from_raw(coord_ptr));
+                    (Some((coord.resolve_fn, value)), None)
                 } else {
                     coord.errors[index] = value;
                     coord.remaining -= 1;
                     if coord.remaining == 0 {
                         let errs = coord.errors.clone();
-                        let target = coord.result;
                         coord.settled = true;
                         let errors_arr = create_array_from_values(runtime, &errs);
                         let msg = methods::make_string_value("All promises were rejected");
                         let agg_err = create_aggregate_error(runtime, &[errors_arr, msg]);
-                        promise_reject(runtime, target, agg_err);
-                        drop(Box::from_raw(coord_ptr));
+                        (None, Some((coord.reject_fn, agg_err)))
+                    } else {
+                        (None, None)
                     }
                 }
             }
             AllKind::Race => {
-                let target = coord.result;
                 coord.settled = true;
                 if is_fulfill_input {
-                    promise_resolve(runtime, target, value);
+                    (Some((coord.resolve_fn, value)), None)
                 } else {
-                    promise_reject(runtime, target, value);
+                    (None, Some((coord.reject_fn, value)))
                 }
-                drop(Box::from_raw(coord_ptr));
             }
+        };
+        // If this was the last slot, free now. Otherwise keep alive.
+        if coord.refcount == 0 {
+            let d = dispatch;
+            drop(Box::from_raw(coord_ptr));
+            d
+        } else {
+            dispatch
         }
+    };
+    if let Some((f, v)) = resolve_call {
+        let _ = invoke_callable(f, JsValue::UNDEFINED, &[v], state, ctx, runtime);
     }
-    Some(Ok(JsValue::UNDEFINED))
-}
-
-fn dispatch_promise_race(
-    args: &[JsValue],
-    _state: &mut VmState<'_>,
-    _ctx: &mut JsContext,
-    runtime: &mut JsRuntime,
-) -> Result<JsValue, JsError> {
-    let items = collect_iterable_values(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let result = new_pending_promise(runtime);
-    all_helper(runtime, &items, result, AllKind::Race);
-    Ok(result)
-}
-
-fn dispatch_promise_all_settled(
-    args: &[JsValue],
-    _state: &mut VmState<'_>,
-    _ctx: &mut JsContext,
-    runtime: &mut JsRuntime,
-) -> Result<JsValue, JsError> {
-    let items = collect_iterable_values(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let result = new_pending_promise(runtime);
-    if items.is_empty() {
-        let arr = create_array_from_values(runtime, &[]);
-        promise_resolve(runtime, result, arr);
-        return Ok(result);
+    if let Some((f, v)) = reject_call {
+        let _ = invoke_callable(f, JsValue::UNDEFINED, &[v], state, ctx, runtime);
     }
-    all_helper(runtime, &items, result, AllKind::AllSettled);
-    Ok(result)
-}
-
-fn dispatch_promise_any(
-    args: &[JsValue],
-    _state: &mut VmState<'_>,
-    _ctx: &mut JsContext,
-    runtime: &mut JsRuntime,
-) -> Result<JsValue, JsError> {
-    let items = collect_iterable_values(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-    let result = new_pending_promise(runtime);
-    if items.is_empty() {
-        let errors_arr = create_empty_array(runtime);
-        let msg = methods::make_string_value("All promises were rejected");
-        let agg_err = create_aggregate_error(runtime, &[errors_arr, msg]);
-        promise_reject(runtime, result, agg_err);
-        return Ok(result);
-    }
-    all_helper(runtime, &items, result, AllKind::Any);
-    Ok(result)
+    Ok(JsValue::UNDEFINED)
 }
 
 /// `Promise.try(callbackfn, ...args)` — ES2025
