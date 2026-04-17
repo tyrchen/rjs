@@ -105,6 +105,8 @@ pub enum MethodId {
     ArrayIsArray = 60,
     ArrayFrom = 61,
     ArrayOf = 62,
+    /// `Array.fromAsync(asyncIterable)` (ES2024).
+    ArrayFromAsync = 63,
     // Math static methods
     MathAbs = 70,
     MathFloor = 71,
@@ -498,6 +500,7 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::ArrayIsArray => ("isArray", 1),
         MethodId::ArrayFrom => ("from", 1),
         MethodId::ArrayOf => ("of", 0),
+        MethodId::ArrayFromAsync => ("fromAsync", 1),
         // String instance methods
         MethodId::StringCharAt => ("charAt", 1),
         MethodId::StringCharCodeAt => ("charCodeAt", 1),
@@ -946,6 +949,7 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         60 => Some(MethodId::ArrayIsArray),
         61 => Some(MethodId::ArrayFrom),
         62 => Some(MethodId::ArrayOf),
+        63 => Some(MethodId::ArrayFromAsync),
         70 => Some(MethodId::MathAbs),
         71 => Some(MethodId::MathFloor),
         72 => Some(MethodId::MathCeil),
@@ -1888,6 +1892,7 @@ pub fn resolve_array_static(name: &str) -> Option<JsValue> {
         "isArray" => Some(make_method_value(MethodId::ArrayIsArray)),
         "from" => Some(make_method_value(MethodId::ArrayFrom)),
         "of" => Some(make_method_value(MethodId::ArrayOf)),
+        "fromAsync" => Some(make_method_value(MethodId::ArrayFromAsync)),
         _ => None,
     }
 }
