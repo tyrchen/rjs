@@ -19791,6 +19791,14 @@ fn get_own_or_inherited_prop(
         if let Some(v) = globals.get(&key) {
             return Ok(*v);
         }
+        // User-defined accessor (getter) on a builtin / user function.
+        let getter_key = format!("$$func_prop:{idx}:$$get_{name}");
+        if let Some(getter) = globals.get(&getter_key).copied() {
+            if is_callable(getter) {
+                return invoke_callable(getter, obj, &[], state, ctx, runtime);
+            }
+            return Ok(JsValue::UNDEFINED);
+        }
         if idx >= BUILTIN_FN_MARKER {
             let builtin_id = idx - BUILTIN_FN_MARKER;
             if let Some(v) = resolve_builtin_object_prop(builtin_id, name) {
