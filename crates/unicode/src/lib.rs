@@ -6,6 +6,14 @@
 
 #![warn(missing_docs, missing_debug_implementations)]
 
+mod property;
+
+pub use property::{
+    BinaryProperty, GeneralCategoryMask, UnicodeProperty, binary_property_ranges,
+    general_category_ranges, property_ranges, resolve_property, script_extensions_ranges,
+    script_ranges,
+};
+
 /// Unicode general category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeneralCategory {
