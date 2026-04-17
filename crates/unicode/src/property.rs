@@ -8,8 +8,8 @@
 //!
 //! Supported property categories:
 //!
-//! * `General_Category` (alias `gc`) — individual categories and the
-//!   hierarchical groups `L`, `M`, `N`, `P`, `S`, `Z`, `C`, `LC`.
+//! * `General_Category` (alias `gc`) — individual categories and the hierarchical groups `L`, `M`,
+//!   `N`, `P`, `S`, `Z`, `C`, `LC`.
 //! * `Script` (alias `sc`) and `Script_Extensions` (alias `scx`).
 //! * Binary properties such as `Alphabetic`, `ASCII`, `Emoji`, …
 //!
@@ -490,19 +490,19 @@ pub fn binary_property_ranges(prop: BinaryProperty) -> Vec<(u32, u32)> {
         BinaryProperty::SoftDotted => soft_dotted_ranges(),
         BinaryProperty::TerminalPunctuation => terminal_punctuation_ranges(),
         BinaryProperty::VariationSelector => variation_selector_ranges(),
-        BinaryProperty::ChangesWhenLowercased => {
-            ranges_from_predicate(|c| c.to_lowercase().next() != Some(c) || c.to_lowercase().count() > 1)
-        }
-        BinaryProperty::ChangesWhenUppercased => {
-            ranges_from_predicate(|c| c.to_uppercase().next() != Some(c) || c.to_uppercase().count() > 1)
-        }
+        BinaryProperty::ChangesWhenLowercased => ranges_from_predicate(|c| {
+            c.to_lowercase().next() != Some(c) || c.to_lowercase().count() > 1
+        }),
+        BinaryProperty::ChangesWhenUppercased => ranges_from_predicate(|c| {
+            c.to_uppercase().next() != Some(c) || c.to_uppercase().count() > 1
+        }),
         BinaryProperty::ChangesWhenTitlecased => ranges_from_predicate(|c| {
             let mut it = c.to_uppercase();
             it.next() != Some(c) || it.next().is_some()
         }),
-        BinaryProperty::ChangesWhenCasefolded => {
-            ranges_from_predicate(|c| c.to_lowercase().next() != Some(c) || c.to_lowercase().count() > 1)
-        }
+        BinaryProperty::ChangesWhenCasefolded => ranges_from_predicate(|c| {
+            c.to_lowercase().next() != Some(c) || c.to_lowercase().count() > 1
+        }),
         BinaryProperty::ChangesWhenCasemapped => ranges_from_predicate(|c| {
             c.to_lowercase().next() != Some(c)
                 || c.to_uppercase().next() != Some(c)
@@ -511,7 +511,9 @@ pub fn binary_property_ranges(prop: BinaryProperty) -> Vec<(u32, u32)> {
         }),
         BinaryProperty::ChangesWhenNfkcCasefolded => {
             // Approximation: same as ChangesWhenCasefolded for most characters.
-            ranges_from_predicate(|c| c.to_lowercase().next() != Some(c) || c.to_lowercase().count() > 1)
+            ranges_from_predicate(|c| {
+                c.to_lowercase().next() != Some(c) || c.to_lowercase().count() > 1
+            })
         }
     }
 }
@@ -583,11 +585,7 @@ fn is_case_ignorable(c: char) -> bool {
     use GeneralCategory as G;
     matches!(
         c.general_category(),
-        G::NonspacingMark
-            | G::EnclosingMark
-            | G::Format
-            | G::ModifierLetter
-            | G::ModifierSymbol
+        G::NonspacingMark | G::EnclosingMark | G::Format | G::ModifierLetter | G::ModifierSymbol
     )
 }
 
@@ -636,10 +634,8 @@ fn is_grapheme_base(c: char) -> bool {
 
 fn is_grapheme_extend(c: char) -> bool {
     use GeneralCategory as G;
-    matches!(
-        c.general_category(),
-        G::NonspacingMark | G::EnclosingMark
-    ) || matches!(c, '\u{200C}' | '\u{200D}')
+    matches!(c.general_category(), G::NonspacingMark | G::EnclosingMark)
+        || matches!(c, '\u{200C}' | '\u{200D}')
 }
 
 fn is_math(c: char) -> bool {

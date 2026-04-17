@@ -70,6 +70,38 @@ impl JsString {
         Self::new_with_hash(JsStringKind::Latin1(Vec::new()), hash_bytes(&[]))
     }
 
+    /// Construct a `JsString` from a sequence of UTF-16 code units.
+    ///
+    /// The input may contain lone surrogates, which are preserved. If every
+    /// code unit fits in Latin1 (`<= 0xFF`), the resulting string is stored
+    /// compactly; otherwise UTF-16 storage is used.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use rjs_core::JsString;
+    ///
+    /// let s = JsString::from_code_units(&[0x41, 0xD83D, 0xDE00]);
+    /// assert_eq!(s.len(), 3);
+    /// ```
+    pub fn from_code_units(units: &[u16]) -> Self {
+        let mut needs_utf16 = false;
+        for &u in units {
+            if u > 0xFF {
+                needs_utf16 = true;
+                break;
+            }
+        }
+        if needs_utf16 {
+            let hash = hash_u16_slice(units);
+            Self::new_with_hash(JsStringKind::Utf16(units.to_vec()), hash)
+        } else {
+            let data: Vec<u8> = units.iter().map(|&u| u as u8).collect();
+            let hash = hash_bytes(&data);
+            Self::new_with_hash(JsStringKind::Latin1(data), hash)
+        }
+    }
+
     /// Return the number of code units (not bytes) in this string.
     ///
     /// This matches JavaScript's `String.prototype.length`.

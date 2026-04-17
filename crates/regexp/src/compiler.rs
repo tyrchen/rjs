@@ -1098,8 +1098,8 @@ impl<'a> Compiler<'a> {
         }
         self.advance(); // consume '}'
 
-        let prop = rjs_unicode::resolve_property(name, value)
-            .ok_or(RegExpError::InvalidEscape('p'))?;
+        let prop =
+            rjs_unicode::resolve_property(name, value).ok_or(RegExpError::InvalidEscape('p'))?;
         let mut ranges = rjs_unicode::property_ranges(&prop);
         if negated {
             invert_ranges(&mut ranges);
@@ -1109,10 +1109,7 @@ impl<'a> Compiler<'a> {
 
     /// Emit a character class directly from a list of ranges (used by
     /// outside-class `\p{...}` / `\P{...}` escapes).
-    fn emit_property_class_ranges(
-        &mut self,
-        ranges: &[(u32, u32)],
-    ) -> Result<(), RegExpError> {
+    fn emit_property_class_ranges(&mut self, ranges: &[(u32, u32)]) -> Result<(), RegExpError> {
         self.emit_op(RegExpOp::CharClass);
         let count = u16::try_from(ranges.len()).map_err(|_| RegExpError::PatternTooLarge)?;
         self.emit_u16(count);

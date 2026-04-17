@@ -11660,21 +11660,29 @@ fn dispatch_string_locale_compare(receiver: JsValue, args: &[JsValue]) -> Result
 }
 
 fn dispatch_string_from_code_point(args: &[JsValue]) -> Result<JsValue, JsError> {
-    let mut result = String::with_capacity(args.len());
+    // ECMAScript defines `String.fromCodePoint` in terms of
+    // `UTF16EncodeCodePoint`, so lone surrogates are preserved verbatim as
+    // a single code unit and supplementary planes are split into surrogate
+    // pairs. We build the result as a `Vec<u16>` and let `JsString` pick
+    // Latin1 or UTF-16 storage based on the contents.
+    let mut units: Vec<u16> = Vec::with_capacity(args.len());
     for arg in args {
         let code = value_to_number(*arg);
         if code < 0.0 || code > 0x10FFFF as f64 || code.fract() != 0.0 {
             return Err(JsError::Range(format!("Invalid code point {code}")));
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let code_u32 = code as u32;
-        if let Some(ch) = char::from_u32(code_u32) {
-            result.push(ch);
+        let cp = code as u32;
+        if cp <= 0xFFFF {
+            units.push(cp as u16);
         } else {
-            return Err(JsError::Range(format!("Invalid code point {code}")));
+            // Supplementary plane: emit a UTF-16 surrogate pair.
+            let v = cp - 0x10000;
+            units.push(0xD800 | ((v >> 10) as u16));
+            units.push(0xDC00 | ((v as u16) & 0x03FF));
         }
     }
-    Ok(methods::make_string_value(&result))
+    Ok(methods::make_string_value_from_code_units(&units))
 }
 
 fn dispatch_string_raw(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {

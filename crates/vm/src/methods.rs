@@ -2400,6 +2400,14 @@ pub fn make_string_value(s: &str) -> JsValue {
     JsValue::new_ptr(JsTag::String, ptr)
 }
 
+/// Allocate a heap `JsString` from a sequence of UTF-16 code units (lone
+/// surrogates allowed).
+pub fn make_string_value_from_code_units(units: &[u16]) -> JsValue {
+    let js_str = Box::new(JsString::from_code_units(units));
+    let ptr = Box::into_raw(js_str).cast::<u8>();
+    JsValue::new_ptr(JsTag::String, ptr)
+}
+
 /// Convert a JsValue to f64 for method argument coercion.
 pub fn value_to_number(val: JsValue) -> f64 {
     match val.tag() {
