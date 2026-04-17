@@ -13416,6 +13416,16 @@ fn same_value(a: JsValue, b: JsValue) -> bool {
     if a.is_object() && b.is_object() {
         return a.as_ptr() == b.as_ptr();
     }
+    // Function-tagged values (builtin constructors, bound methods, user
+    // functions): compare the backing pointer. This lets `same_value(Promise, Promise)`
+    // return true.
+    if a.tag() == JsTag::FunctionBytecode as i32 && b.tag() == JsTag::FunctionBytecode as i32 {
+        return a.as_ptr() == b.as_ptr();
+    }
+    // Symbols — pointer identity.
+    if a.tag() == JsTag::Symbol as i32 && b.tag() == JsTag::Symbol as i32 {
+        return a.as_ptr() == b.as_ptr();
+    }
     false
 }
 
@@ -18791,6 +18801,11 @@ fn make_resolver(runtime: &mut JsRuntime, promise: JsValue, kind: i32) -> JsValu
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
     obj.set_property_by_name("$$resolver_kind".to_owned(), JsValue::new_int(kind));
     obj.set_property_by_name("$$resolver_target".to_owned(), promise);
+    // Per spec (§27.2.1.3.1/.3.2), resolve/reject functions have length 1
+    // and a canonical empty `name`.
+    let non_enum = PropertyFlags::from_raw(PropertyFlags::CONFIGURABLE.bits());
+    obj.set_property_with_flags("length".to_owned(), JsValue::new_int(1), non_enum);
+    obj.set_property_with_flags("name".to_owned(), make_string_value(""), non_enum);
     leak_object(runtime, obj)
 }
 
@@ -18867,6 +18882,10 @@ fn new_promise_capability(
         "$$capability_exec_ptr".to_owned(),
         JsValue::new_float64(capture_ptr as usize as f64),
     );
+    // GetCapabilitiesExecutor functions have length 2 per spec §27.2.1.5.1.
+    let non_enum = PropertyFlags::from_raw(PropertyFlags::CONFIGURABLE.bits());
+    executor_obj.set_property_with_flags("length".to_owned(), JsValue::new_int(2), non_enum);
+    executor_obj.set_property_with_flags("name".to_owned(), make_string_value(""), non_enum);
     let executor = leak_object(runtime, executor_obj);
     // Construct C with [executor]. This may throw or run synchronously.
     let result = construct_value(ctor, &[executor], ctor, state, ctx, runtime);
@@ -19546,158 +19565,143 @@ fn promise_combinator(
     // Step 3: Get iterator. `null`/`undefined` or non-iterable → reject.
     let arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let iter_result = get_iterator_for_combinator(arg, state, ctx, runtime);
-    let iter = match iter_result {
-        Ok(Some(iter)) => iter,
-        Ok(None) => {
-            // Array fast-path: arg is an array — iterate elements directly.
-            let items = obj_ref(arg).map(collect_array_elements).unwrap_or_default();
-            return finish_combinator(
-                result, resolve_fn, reject_fn, receiver, resolve_method, items, kind, state, ctx, runtime,
-            );
-        }
-        Err(e) => {
-            let reason = js_error_to_value(runtime, &e);
-            invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime)?;
-            return Ok(result);
-        }
-    };
-    // Step 4: Iterate lazily. We buffer items into a vec, but stop early and
-    // close the iterator on the first failure. The coordinator is lazy-sized.
-    let mut items: Vec<JsValue> = Vec::new();
-    let mut iteration_error: Option<JsError> = None;
-    loop {
-        let step = match iterator_next(iter, state, ctx, runtime) {
-            Ok(s) => s,
-            Err(e) => {
-                iteration_error = Some(e);
-                break;
+    let (iter_handle, mut array_items_iter): (Option<JsValue>, Option<std::vec::IntoIter<JsValue>>) =
+        match iter_result {
+            Ok(Some(iter)) => (Some(iter), None),
+            Ok(None) => {
+                let items = obj_ref(arg).map(collect_array_elements).unwrap_or_default();
+                (None, Some(items.into_iter()))
             }
-        };
-        if !step.is_object() {
-            iteration_error = Some(JsError::Type("iterator result is not an object".into()));
-            break;
-        }
-        let done = match get_own_or_inherited_prop(step, "done", state, ctx, runtime) {
-            Ok(v) => v,
-            Err(e) => {
-                iteration_error = Some(e);
-                break;
-            }
-        };
-        if is_truthy(done) {
-            break;
-        }
-        let value = match get_own_or_inherited_prop(step, "value", state, ctx, runtime) {
-            Ok(v) => v,
-            Err(e) => {
-                iteration_error = Some(e);
-                break;
-            }
-        };
-        // Call resolve_method eagerly to allow early termination on throw.
-        // We push to `items` first so the invariant "items.len() = index" holds,
-        // then replace with the resolved promise on success.
-        items.push(JsValue::UNDEFINED);
-        let idx = items.len() - 1;
-        match invoke_callable(resolve_method, receiver, &[value], state, ctx, runtime) {
-            Ok(p) => items[idx] = p,
-            Err(e) => {
-                iteration_error = Some(e);
-                // Close the iterator on error.
-                let _ = call_iterator_return(iter, state, ctx, runtime);
-                break;
-            }
-        }
-    }
-    if let Some(e) = iteration_error {
-        let reason = js_error_to_value(runtime, &e);
-        invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime)?;
-        return Ok(result);
-    }
-    // Attach handlers now that iteration is done.
-    finish_combinator_with_promises(
-        result, resolve_fn, reject_fn, items, kind, state, ctx, runtime,
-    )
-}
-
-/// Dispatch the empty-iterable case of Promise.all/race/allSettled/any.
-#[allow(clippy::too_many_arguments)]
-fn finish_combinator(
-    result: JsValue,
-    resolve_fn: JsValue,
-    reject_fn: JsValue,
-    receiver: JsValue,
-    resolve_method: JsValue,
-    items: Vec<JsValue>,
-    kind: AllKind,
-    state: &mut VmState<'_>,
-    ctx: &mut JsContext,
-    runtime: &mut JsRuntime,
-) -> Result<JsValue, JsError> {
-    // Eagerly call this.resolve(item) for each. On error, reject.
-    let mut resolved: Vec<JsValue> = Vec::with_capacity(items.len());
-    for item in &items {
-        match invoke_callable(resolve_method, receiver, &[*item], state, ctx, runtime) {
-            Ok(p) => resolved.push(p),
             Err(e) => {
                 let reason = js_error_to_value(runtime, &e);
                 invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime)?;
                 return Ok(result);
             }
-        }
-    }
-    finish_combinator_with_promises(
-        result, resolve_fn, reject_fn, resolved, kind, state, ctx, runtime,
-    )
-}
-
-/// Attach per-slot coordinator handlers to each item promise.
-#[allow(clippy::too_many_arguments)]
-fn finish_combinator_with_promises(
-    result: JsValue,
-    resolve_fn: JsValue,
-    reject_fn: JsValue,
-    promises: Vec<JsValue>,
-    kind: AllKind,
-    state: &mut VmState<'_>,
-    ctx: &mut JsContext,
-    runtime: &mut JsRuntime,
-) -> Result<JsValue, JsError> {
-    if promises.is_empty() {
-        match kind {
-            AllKind::All | AllKind::AllSettled => {
-                let arr = create_array_from_values(runtime, &[]);
-                invoke_callable(resolve_fn, JsValue::UNDEFINED, &[arr], state, ctx, runtime)?;
-            }
-            AllKind::Any => {
-                let errors_arr = create_empty_array(runtime);
-                let msg = methods::make_string_value("All promises were rejected");
-                let agg_err = create_aggregate_error(runtime, &[errors_arr, msg]);
-                invoke_callable(reject_fn, JsValue::UNDEFINED, &[agg_err], state, ctx, runtime)?;
-            }
-            AllKind::Race => {}
-        }
-        return Ok(result);
-    }
-    let coord = Box::new(CombinatorCoordinator::new(
-        promises.len(),
-        resolve_fn,
-        reject_fn,
-        kind,
-    ));
+        };
+    // Step 4: iterate, and for each item call `this.resolve(item)` and
+    // `.then(onf, onr)` to register the coordinator. The coordinator is
+    // allocated with a sentinel refcount of 1 that we release once iteration
+    // completes — this ensures the last-slot finalisation fires even if all
+    // promises settle synchronously during the loop.
+    let coord = Box::new(CombinatorCoordinator::new(1, resolve_fn, reject_fn, kind));
     let coord_ptr = Box::into_raw(coord);
-    for (i, p) in promises.iter().enumerate() {
-        let onf = make_combinator_handler(runtime, coord_ptr, i, true);
-        let onr = make_combinator_handler(runtime, coord_ptr, i, false);
-        if let Err(e) = invoke_promise_then(*p, onf, onr, state, ctx, runtime) {
-            let reason = js_error_to_value(runtime, &e);
-            combinator_mark_settled(coord_ptr);
-            let _ = invoke_callable(reject_fn, JsValue::UNDEFINED, &[reason], state, ctx, runtime);
-            return Ok(result);
+    let mut index: usize = 0;
+    let iteration_result = loop {
+        // Obtain next item from either source.
+        let value_opt: Option<Result<JsValue, JsError>> = if let Some(iter) = iter_handle {
+            match iterator_next(iter, state, ctx, runtime) {
+                Ok(step) => {
+                    if !step.is_object() {
+                        Some(Err(JsError::Type("iterator result is not an object".into())))
+                    } else {
+                        match get_own_or_inherited_prop(step, "done", state, ctx, runtime) {
+                            Ok(done) => {
+                                if is_truthy(done) {
+                                    None
+                                } else {
+                                    match get_own_or_inherited_prop(step, "value", state, ctx, runtime) {
+                                        Ok(v) => Some(Ok(v)),
+                                        Err(e) => Some(Err(e)),
+                                    }
+                                }
+                            }
+                            Err(e) => Some(Err(e)),
+                        }
+                    }
+                }
+                Err(e) => Some(Err(e)),
+            }
+        } else if let Some(items) = array_items_iter.as_mut() {
+            items.next().map(Ok)
+        } else {
+            None
+        };
+        let value = match value_opt {
+            None => break Ok(index),
+            Some(Err(e)) => break Err((e, true)),
+            Some(Ok(v)) => v,
+        };
+        // Grow coordinator for this slot (synchronously before any .then call).
+        unsafe {
+            let c = &mut *coord_ptr;
+            c.values.push(JsValue::UNDEFINED);
+            c.errors.push(JsValue::UNDEFINED);
+            c.seen.push(false);
+            c.remaining += 1;
+            c.refcount += 1;
         }
+        // `this.resolve(value)`
+        let next_promise = match invoke_callable(resolve_method, receiver, &[value], state, ctx, runtime) {
+            Ok(p) => p,
+            Err(e) => break Err((e, true)),
+        };
+        let onf = make_combinator_handler(runtime, coord_ptr, index, true);
+        let onr = make_combinator_handler(runtime, coord_ptr, index, false);
+        if let Err(e) = invoke_promise_then(next_promise, onf, onr, state, ctx, runtime) {
+            break Err((e, true));
+        }
+        index += 1;
+    };
+    // Release the sentinel refcount and remaining. If this was the last slot
+    // and no items arrived, the empty-iterator result must be dispatched here.
+    let (resolve_call, reject_call, free) = unsafe {
+        let c = &mut *coord_ptr;
+        c.refcount = c.refcount.saturating_sub(1);
+        c.remaining = c.remaining.saturating_sub(1);
+        match iteration_result {
+            Ok(n) if !c.settled => {
+                // Iteration completed normally. If no promise has remaining
+                // slots left, dispatch the completion now.
+                if n == 0 || c.remaining == 0 {
+                    c.settled = true;
+                    match c.kind {
+                        AllKind::All | AllKind::AllSettled => {
+                            let vals = c.values[..n].to_vec();
+                            let arr = create_array_from_values(runtime, &vals);
+                            (Some((c.resolve_fn, arr)), None, c.refcount == 0)
+                        }
+                        AllKind::Any => {
+                            let errs = c.errors[..n].to_vec();
+                            let errors_arr = create_array_from_values(runtime, &errs);
+                            let msg = methods::make_string_value("All promises were rejected");
+                            let agg_err =
+                                create_aggregate_error(runtime, &[errors_arr, msg]);
+                            (None, Some((c.reject_fn, agg_err)), c.refcount == 0)
+                        }
+                        AllKind::Race => (None, None, c.refcount == 0),
+                    }
+                } else {
+                    (None, None, c.refcount == 0)
+                }
+            }
+            Ok(_) => (None, None, c.refcount == 0),
+            Err((e, close_iter)) => {
+                if close_iter && let Some(iter) = iter_handle {
+                    let _ = call_iterator_return(iter, state, ctx, runtime);
+                }
+                if !c.settled {
+                    c.settled = true;
+                    let reason = js_error_to_value(runtime, &e);
+                    (None, Some((c.reject_fn, reason)), c.refcount == 0)
+                } else {
+                    (None, None, c.refcount == 0)
+                }
+            }
+        }
+    };
+    if let Some((f, v)) = resolve_call {
+        invoke_callable(f, JsValue::UNDEFINED, &[v], state, ctx, runtime)?;
+    }
+    if let Some((f, v)) = reject_call {
+        invoke_callable(f, JsValue::UNDEFINED, &[v], state, ctx, runtime)?;
+    }
+    if free {
+        // SAFETY: refcount == 0 and no handlers can reference coord any more.
+        unsafe { drop(Box::from_raw(coord_ptr)) };
     }
     Ok(result)
 }
+
 
 /// Get an iterator for an argument to a Promise combinator. Returns
 /// `Ok(Some(iter))` for proper iterables, `Ok(None)` for the array fast-path
@@ -19740,14 +19744,6 @@ fn call_iterator_return(
     invoke_callable(ret_method, iter, &[], state, ctx, runtime)
 }
 
-/// Mark the coordinator as settled so outstanding handlers skip dispatch.
-fn combinator_mark_settled(coord_ptr: *mut CombinatorCoordinator) {
-    // SAFETY: coord_ptr is valid for the lifetime of any outstanding handler.
-    unsafe {
-        let c = &mut *coord_ptr;
-        c.settled = true;
-    }
-}
 
 /// Read `obj.resolve` via normal property access semantics.
 ///
@@ -19852,15 +19848,16 @@ struct CombinatorCoordinator {
 }
 
 impl CombinatorCoordinator {
-    fn new(n: usize, resolve_fn: JsValue, reject_fn: JsValue, kind: AllKind) -> Self {
+    /// Create a coordinator with a single sentinel refcount / remaining. The
+    /// caller is expected to grow the vectors per-slot during iteration.
+    fn new(_n: usize, resolve_fn: JsValue, reject_fn: JsValue, kind: AllKind) -> Self {
         Self {
-            // Each slot has a fulfill + reject handler, but since exactly one
-            // fires per slot, we track refcount as the number of slots.
-            refcount: n,
-            remaining: n,
-            values: vec![JsValue::UNDEFINED; n],
-            errors: vec![JsValue::UNDEFINED; n],
-            seen: vec![false; n],
+            // Sentinel +1 for both counts; released when iteration completes.
+            refcount: 1,
+            remaining: 1,
+            values: Vec::new(),
+            errors: Vec::new(),
+            seen: Vec::new(),
             resolve_fn,
             reject_fn,
             kind,
@@ -19896,6 +19893,12 @@ fn make_combinator_handler(
         "$$comb_handler_kind".to_owned(),
         JsValue::new_int(i32::from(is_fulfill)),
     );
+    // Per spec, Promise.all Resolve Element functions have length 1 and the
+    // standard { writable: false, enumerable: false, configurable: true }.
+    let non_enum =
+        PropertyFlags::from_raw(PropertyFlags::CONFIGURABLE.bits());
+    obj.set_property_with_flags("length".to_owned(), JsValue::new_int(1), non_enum);
+    obj.set_property_with_flags("name".to_owned(), make_string_value(""), non_enum);
     leak_object(runtime, obj)
 }
 
