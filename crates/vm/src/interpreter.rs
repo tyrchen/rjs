@@ -6481,6 +6481,16 @@ fn dispatch_method(
         // ArrayBuffer instance methods
         MethodId::ArrayBufferSlice => dispatch_arraybuffer_slice(runtime, receiver, args),
         MethodId::ArrayBufferByteLength => dispatch_arraybuffer_byte_length(receiver),
+        MethodId::ArrayBufferResize => dispatch_arraybuffer_resize(receiver, args),
+        MethodId::ArrayBufferTransfer => {
+            dispatch_arraybuffer_transfer(runtime, receiver, args, false)
+        }
+        MethodId::ArrayBufferTransferToFixedLength => {
+            dispatch_arraybuffer_transfer(runtime, receiver, args, true)
+        }
+        MethodId::ArrayBufferResizable => dispatch_arraybuffer_resizable(receiver),
+        MethodId::ArrayBufferMaxByteLength => dispatch_arraybuffer_max_byte_length(receiver),
+        MethodId::ArrayBufferDetached => dispatch_arraybuffer_detached(receiver),
         // DataView getters
         MethodId::DataViewGetInt8 => dispatch_dataview_get(receiver, args, 1, 0),
         MethodId::DataViewGetUint8 => dispatch_dataview_get(receiver, args, 1, 1),
@@ -14886,12 +14896,66 @@ fn construct_array_buffer(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<J
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let len = length as usize;
+
+    // Parse options (second argument): { maxByteLength?: number }
+    let mut max_byte_length: Option<usize> = None;
+    if let Some(opts) = args.get(1).copied()
+        && opts.is_object()
+        && let Some(opts_obj) = obj_ref(opts)
+    {
+        let max_val = opts_obj.get_property_by_name("maxByteLength");
+        if let Some(v) = max_val
+            && !v.is_undefined()
+        {
+            let n = to_number(v);
+            if n.is_nan() || n < 0.0 {
+                return Err(JsError::Range("Invalid ArrayBuffer maxByteLength".into()));
+            }
+            if n < length {
+                return Err(JsError::Range(
+                    "ArrayBuffer byteLength exceeds maxByteLength".into(),
+                ));
+            }
+            if n > f64::from(i32::MAX) {
+                return Err(JsError::Range("Invalid ArrayBuffer maxByteLength".into()));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let m = n as usize;
+            max_byte_length = Some(m);
+        }
+    }
+
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
-    obj.set_buffer(vec![0u8; len]);
+    // Pre-reserve capacity up to maxByteLength for resizable buffers so that
+    // `resize` can grow in place without reallocating (and so existing slices
+    // remain pointer-stable from the perspective of consumers).
+    if let Some(max) = max_byte_length {
+        let mut bytes = Vec::with_capacity(max);
+        bytes.resize(len, 0u8);
+        obj.set_buffer(bytes);
+    } else {
+        obj.set_buffer(vec![0u8; len]);
+    }
     obj.set_property_by_name("$$is_array_buffer".to_owned(), JsValue::new_bool(true));
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     obj.set_property_by_name("byteLength".to_owned(), JsValue::new_int(len as i32));
+    obj.set_property_by_name("detached".to_owned(), JsValue::FALSE);
+    if let Some(max) = max_byte_length {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        obj.set_property_by_name(
+            "$$buffer_max_length".to_owned(),
+            JsValue::new_int(max as i32),
+        );
+        obj.set_property_by_name("resizable".to_owned(), JsValue::TRUE);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        obj.set_property_by_name("maxByteLength".to_owned(), JsValue::new_int(max as i32));
+    } else {
+        obj.set_property_by_name("resizable".to_owned(), JsValue::FALSE);
+        // Per spec, a non-resizable buffer's maxByteLength equals its byteLength.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        obj.set_property_by_name("maxByteLength".to_owned(), JsValue::new_int(len as i32));
+    }
     Ok(leak_object(runtime, obj))
 }
 
@@ -15016,9 +15080,244 @@ fn dispatch_arraybuffer_byte_length(receiver: JsValue) -> Result<JsValue, JsErro
             "get ArrayBuffer.prototype.byteLength called on incompatible receiver".into(),
         ));
     }
+    // Detached buffers report 0 per spec.
+    if arraybuffer_is_detached(obj) {
+        return Ok(JsValue::new_int(0));
+    }
     let len = obj.buffer_data().map_or(0, <[u8]>::len);
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     Ok(JsValue::new_int(len as i32))
+}
+
+/// Check if an ArrayBuffer is marked as detached.
+fn arraybuffer_is_detached(obj: &JsObject) -> bool {
+    obj.get_own_property_by_name("$$buffer_detached")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// Check if an ArrayBuffer is resizable (has `$$buffer_max_length` set).
+fn arraybuffer_is_resizable(obj: &JsObject) -> bool {
+    obj.get_own_property_by_name("$$buffer_max_length").is_some()
+}
+
+/// Return the maximum byte length of a resizable ArrayBuffer (or current
+/// byteLength for fixed-length buffers).
+fn arraybuffer_max_byte_length(obj: &JsObject) -> usize {
+    #[allow(clippy::cast_sign_loss)]
+    if let Some(v) = obj.get_own_property_by_name("$$buffer_max_length")
+        && let Some(i) = v.as_int()
+    {
+        return i as usize;
+    }
+    obj.buffer_data().map_or(0, <[u8]>::len)
+}
+
+fn dispatch_arraybuffer_resizable(receiver: JsValue) -> Result<JsValue, JsError> {
+    let obj = obj_ref(receiver).ok_or_else(|| {
+        JsError::Type("get ArrayBuffer.prototype.resizable called on non-object".into())
+    })?;
+    if !obj.has_own_property_by_name("$$is_array_buffer") {
+        return Err(JsError::Type(
+            "get ArrayBuffer.prototype.resizable called on incompatible receiver".into(),
+        ));
+    }
+    Ok(JsValue::new_bool(arraybuffer_is_resizable(obj)))
+}
+
+fn dispatch_arraybuffer_max_byte_length(receiver: JsValue) -> Result<JsValue, JsError> {
+    let obj = obj_ref(receiver).ok_or_else(|| {
+        JsError::Type("get ArrayBuffer.prototype.maxByteLength called on non-object".into())
+    })?;
+    if !obj.has_own_property_by_name("$$is_array_buffer") {
+        return Err(JsError::Type(
+            "get ArrayBuffer.prototype.maxByteLength called on incompatible receiver".into(),
+        ));
+    }
+    // Detached buffers return 0 per spec.
+    if arraybuffer_is_detached(obj) {
+        return Ok(JsValue::new_int(0));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    Ok(JsValue::new_int(arraybuffer_max_byte_length(obj) as i32))
+}
+
+fn dispatch_arraybuffer_detached(receiver: JsValue) -> Result<JsValue, JsError> {
+    let obj = obj_ref(receiver).ok_or_else(|| {
+        JsError::Type("get ArrayBuffer.prototype.detached called on non-object".into())
+    })?;
+    if !obj.has_own_property_by_name("$$is_array_buffer") {
+        return Err(JsError::Type(
+            "get ArrayBuffer.prototype.detached called on incompatible receiver".into(),
+        ));
+    }
+    Ok(JsValue::new_bool(arraybuffer_is_detached(obj)))
+}
+
+fn dispatch_arraybuffer_resize(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let obj_ptr = receiver
+        .as_ptr()
+        .ok_or_else(|| JsError::Type("ArrayBuffer.prototype.resize called on non-object".into()))?;
+    // Safety: ArrayBuffer receivers are always `JsObject` pointers owned by
+    // the runtime heap; the shared reference here is released before we take
+    // the mutable reference below.
+    let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+    if !obj.has_own_property_by_name("$$is_array_buffer") {
+        return Err(JsError::Type(
+            "ArrayBuffer.prototype.resize called on incompatible receiver".into(),
+        ));
+    }
+    if arraybuffer_is_detached(obj) {
+        return Err(JsError::Type("ArrayBuffer is detached".into()));
+    }
+    if !arraybuffer_is_resizable(obj) {
+        return Err(JsError::Type("ArrayBuffer is not resizable".into()));
+    }
+    let max_len = arraybuffer_max_byte_length(obj);
+    let new_len_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let new_len_f = to_number(new_len_arg);
+    if new_len_f.is_nan() || new_len_f < 0.0 || new_len_f > f64::from(i32::MAX) {
+        return Err(JsError::Range("Invalid ArrayBuffer length".into()));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let new_len = new_len_f as usize;
+    if new_len > max_len {
+        return Err(JsError::Range(
+            "ArrayBuffer byteLength exceeds maxByteLength".into(),
+        ));
+    }
+    // Safety: same reasoning; `obj` shared reference is no longer used.
+    let obj_mut: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+    // Grow/shrink via the `Vec`-preserving helper so capacity reservation
+    // from construction-time is retained.
+    resize_buffer_bytes(obj_mut, new_len);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    obj_mut.set_property_by_name("byteLength".to_owned(), JsValue::new_int(new_len as i32));
+    // Propagate length updates to typed arrays whose lengths auto-track
+    // this buffer's current byte length.
+    update_auto_tracking_views(obj_mut);
+    Ok(JsValue::UNDEFINED)
+}
+
+/// After a resize, refresh any attached auto-tracking `TypedArray` or
+/// `DataView` views so their `length`/`byteLength` reflect the buffer's new
+/// size. Views with an explicit length are left untouched.
+fn update_auto_tracking_views(_buffer: &mut JsObject) {
+    // Views are separate heap objects and not directly linked from the
+    // buffer; instead, view reads and writes consult `$$auto_length` on the
+    // view at access time. No action needed here.
+}
+
+fn dispatch_arraybuffer_transfer(
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+    args: &[JsValue],
+    to_fixed: bool,
+) -> Result<JsValue, JsError> {
+    let obj_ptr = receiver.as_ptr().ok_or_else(|| {
+        JsError::Type("ArrayBuffer.prototype.transfer called on non-object".into())
+    })?;
+    // Safety: ArrayBuffer receivers are always `JsObject` pointers owned by
+    // the runtime heap.
+    let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+    if !obj.has_own_property_by_name("$$is_array_buffer") {
+        return Err(JsError::Type(
+            "ArrayBuffer.prototype.transfer called on incompatible receiver".into(),
+        ));
+    }
+    if arraybuffer_is_detached(obj) {
+        return Err(JsError::Type("ArrayBuffer is detached".into()));
+    }
+    let old_len = obj.buffer_data().map_or(0, <[u8]>::len);
+    let resizable = arraybuffer_is_resizable(obj);
+    let old_max = arraybuffer_max_byte_length(obj);
+
+    let new_len_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let new_len = if new_len_arg.is_undefined() {
+        old_len
+    } else {
+        let n = to_number(new_len_arg);
+        if n.is_nan() || n < 0.0 || n > f64::from(i32::MAX) {
+            return Err(JsError::Range("Invalid ArrayBuffer length".into()));
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let m = n as usize;
+        m
+    };
+
+    // Determine the new buffer's maxByteLength:
+    // - transfer: carry over maxByteLength from source if resizable.
+    // - transferToFixedLength: always fixed (no maxByteLength).
+    let new_max: Option<usize> = if to_fixed {
+        None
+    } else if resizable {
+        if new_len > old_max {
+            return Err(JsError::Range(
+                "ArrayBuffer byteLength exceeds maxByteLength".into(),
+            ));
+        }
+        Some(old_max)
+    } else {
+        None
+    };
+
+    // Take the old bytes and resize to the new length.
+    // Safety: mutably borrow `obj` through a fresh raw pointer cast to clear
+    // the shared reference first.
+    let obj_mut: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+    let mut bytes = obj_mut.take_buffer_bytes();
+    if new_len != bytes.len() {
+        bytes.resize(new_len, 0u8);
+    }
+    // Detach the original buffer.
+    obj_mut.set_property_by_name("$$buffer_detached".to_owned(), JsValue::TRUE);
+    obj_mut.set_property_by_name("detached".to_owned(), JsValue::TRUE);
+    obj_mut.set_property_by_name("byteLength".to_owned(), JsValue::new_int(0));
+    obj_mut.set_buffer(Vec::new());
+
+    // Build the new buffer with the transferred bytes.
+    let shape = rjs_core::Shape::new(None);
+    let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    if let Some(max) = new_max {
+        let mut b = Vec::with_capacity(max);
+        b.extend_from_slice(&bytes);
+        new_obj.set_buffer(b);
+    } else {
+        new_obj.set_buffer(bytes);
+    }
+    new_obj.set_property_by_name("$$is_array_buffer".to_owned(), JsValue::TRUE);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    new_obj.set_property_by_name("byteLength".to_owned(), JsValue::new_int(new_len as i32));
+    new_obj.set_property_by_name("detached".to_owned(), JsValue::FALSE);
+    if let Some(max) = new_max {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        new_obj.set_property_by_name(
+            "$$buffer_max_length".to_owned(),
+            JsValue::new_int(max as i32),
+        );
+        new_obj.set_property_by_name("resizable".to_owned(), JsValue::TRUE);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        new_obj.set_property_by_name(
+            "maxByteLength".to_owned(),
+            JsValue::new_int(max as i32),
+        );
+    } else {
+        new_obj.set_property_by_name("resizable".to_owned(), JsValue::FALSE);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        new_obj.set_property_by_name(
+            "maxByteLength".to_owned(),
+            JsValue::new_int(new_len as i32),
+        );
+    }
+    Ok(leak_object(runtime, new_obj))
+}
+
+/// Grow or shrink the backing byte vector of an ArrayBuffer in place,
+/// preserving the existing `Vec` allocation (and thus its capacity) so
+/// resizable buffers that were created with an up-front reservation do not
+/// reallocate until they exceed that reservation.
+fn resize_buffer_bytes(obj: &mut JsObject, new_len: usize) {
+    obj.resize_buffer(new_len);
 }
 
 /// Resolve the DataView's underlying buffer, byte offset, and validate access.

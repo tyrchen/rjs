@@ -375,6 +375,18 @@ pub enum MethodId {
     ArrayBufferIsView = 790,
     ArrayBufferSlice = 791,
     ArrayBufferByteLength = 792,
+    /// `ArrayBuffer.prototype.resize(newLength)` — resize a resizable buffer.
+    ArrayBufferResize = 793,
+    /// `ArrayBuffer.prototype.transfer(newLength)` — transfer contents and detach original.
+    ArrayBufferTransfer = 794,
+    /// `ArrayBuffer.prototype.transferToFixedLength(newLength)` — transfer to fixed-length.
+    ArrayBufferTransferToFixedLength = 795,
+    /// `get ArrayBuffer.prototype.resizable` — whether buffer is resizable.
+    ArrayBufferResizable = 796,
+    /// `get ArrayBuffer.prototype.maxByteLength` — maximum byte length.
+    ArrayBufferMaxByteLength = 797,
+    /// `get ArrayBuffer.prototype.detached` — whether buffer is detached.
+    ArrayBufferDetached = 798,
     // RegExp instance methods
     RegExpTest = 800,
     RegExpExec = 801,
@@ -786,6 +798,12 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::ArrayBufferIsView => ("isView", 1),
         MethodId::ArrayBufferSlice => ("slice", 2),
         MethodId::ArrayBufferByteLength => ("byteLength", 0),
+        MethodId::ArrayBufferResize => ("resize", 1),
+        MethodId::ArrayBufferTransfer => ("transfer", 0),
+        MethodId::ArrayBufferTransferToFixedLength => ("transferToFixedLength", 0),
+        MethodId::ArrayBufferResizable => ("resizable", 0),
+        MethodId::ArrayBufferMaxByteLength => ("maxByteLength", 0),
+        MethodId::ArrayBufferDetached => ("detached", 0),
         // RegExp
         MethodId::RegExpTest => ("test", 1),
         MethodId::RegExpExec => ("exec", 1),
@@ -1158,6 +1176,12 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         790 => Some(MethodId::ArrayBufferIsView),
         791 => Some(MethodId::ArrayBufferSlice),
         792 => Some(MethodId::ArrayBufferByteLength),
+        793 => Some(MethodId::ArrayBufferResize),
+        794 => Some(MethodId::ArrayBufferTransfer),
+        795 => Some(MethodId::ArrayBufferTransferToFixedLength),
+        796 => Some(MethodId::ArrayBufferResizable),
+        797 => Some(MethodId::ArrayBufferMaxByteLength),
+        798 => Some(MethodId::ArrayBufferDetached),
         800 => Some(MethodId::RegExpTest),
         801 => Some(MethodId::RegExpExec),
         802 => Some(MethodId::RegExpToString),
@@ -1619,11 +1643,20 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
     }
 
     // ArrayBuffer instance methods
-    if (obj.has_own_property_by_name("$$is_array_buffer")
-        || obj.has_own_property_by_name("$$arraybuffer_proto_proxy"))
-        && name == "slice"
+    if obj.has_own_property_by_name("$$is_array_buffer")
+        || obj.has_own_property_by_name("$$arraybuffer_proto_proxy")
     {
-        return Some(make_method_value(MethodId::ArrayBufferSlice));
+        match name {
+            "slice" => return Some(make_method_value(MethodId::ArrayBufferSlice)),
+            "resize" => return Some(make_method_value(MethodId::ArrayBufferResize)),
+            "transfer" => return Some(make_method_value(MethodId::ArrayBufferTransfer)),
+            "transferToFixedLength" => {
+                return Some(make_method_value(
+                    MethodId::ArrayBufferTransferToFixedLength,
+                ));
+            }
+            _ => {}
+        }
     }
 
     // DataView instance methods

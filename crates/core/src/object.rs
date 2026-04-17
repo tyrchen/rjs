@@ -658,6 +658,26 @@ impl JsObject {
         self.buffer_bytes = Some(bytes);
     }
 
+    /// Take ownership of the underlying byte buffer, leaving an empty `Vec`
+    /// in its place. Used by `ArrayBuffer.prototype.transfer` to hand off
+    /// the backing store without copying.
+    #[inline]
+    pub fn take_buffer_bytes(&mut self) -> Vec<u8> {
+        self.buffer_bytes.take().unwrap_or_default()
+    }
+
+    /// Resize the underlying byte buffer in place, preserving capacity when
+    /// possible. Used by `ArrayBuffer.prototype.resize` for resizable
+    /// buffers.
+    #[inline]
+    pub fn resize_buffer(&mut self, new_len: usize) {
+        if let Some(bytes) = self.buffer_bytes.as_mut() {
+            bytes.resize(new_len, 0u8);
+        } else {
+            self.buffer_bytes = Some(vec![0u8; new_len]);
+        }
+    }
+
     /// Get the class ID of this object.
     #[inline]
     pub fn class_id(&self) -> ClassId {
