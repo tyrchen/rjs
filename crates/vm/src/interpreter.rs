@@ -6482,7 +6482,7 @@ fn dispatch_method(
         MethodId::ReflectConstruct => dispatch_reflect_construct(args, state, ctx, runtime),
         MethodId::ReflectDefineProperty => dispatch_reflect_define_property(args, runtime),
         MethodId::ReflectDeleteProperty => dispatch_reflect_delete_property(args),
-        MethodId::ReflectGet => dispatch_reflect_get(args),
+        MethodId::ReflectGet => dispatch_reflect_get(args, state, ctx, runtime),
         MethodId::ReflectGetOwnPropertyDescriptor => {
             dispatch_reflect_get_own_property_descriptor(args, runtime)
         }
@@ -6491,7 +6491,7 @@ fn dispatch_method(
         MethodId::ReflectIsExtensible => dispatch_reflect_is_extensible(args),
         MethodId::ReflectOwnKeys => dispatch_reflect_own_keys(args, runtime),
         MethodId::ReflectPreventExtensions => dispatch_reflect_prevent_extensions(args),
-        MethodId::ReflectSet => dispatch_reflect_set(args),
+        MethodId::ReflectSet => dispatch_reflect_set(args, state, ctx, runtime),
         MethodId::ReflectSetPrototypeOf => dispatch_reflect_set_prototype_of(args),
         // Iterator helpers (ES2025)
         MethodId::IteratorMap => {
@@ -20450,29 +20450,29 @@ fn dispatch_reflect_delete_property(args: &[JsValue]) -> Result<JsValue, JsError
     Ok(JsValue::new_bool(success))
 }
 
-fn dispatch_reflect_get(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_reflect_get(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !target.is_object() && target.tag() != JsTag::FunctionBytecode as i32 {
         return Err(JsError::Type("Reflect.get called on non-object".into()));
     }
     let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let receiver = args.get(2).copied().unwrap_or(target);
     let obj = match obj_ref(target) {
         Some(o) => o,
         None => return Ok(JsValue::UNDEFINED),
     };
     let name = js_value_to_property_key_string(key);
-    // Check for accessor descriptor (own or inherited): the getter is invoked
-    // synthetically via existing dispatch in the interpreter when we go
-    // through invoke_callable, but Reflect.get is a Rust-level helper so we
-    // honour accessors directly here. If the value lookup returns a function
-    // wrapped accessor, the real `[[Get]]` already calls it via the engine.
+    // Accessor properties: invoke the getter with `receiver` as `this`.
     if let Some((getter, _setter)) = obj.get_accessor(&name) {
         if getter.is_undefined() {
             return Ok(JsValue::UNDEFINED);
         }
-        // Without VM state we cannot invoke the getter here, so fall back to
-        // the property storage value (if any) which the regular get path
-        // already populates for accessor-backed properties.
+        return invoke_callable(getter, receiver, &[], state, ctx, runtime);
     }
     Ok(obj
         .get_property_by_name(&name)
@@ -20508,11 +20508,30 @@ fn dispatch_reflect_get_own_property_descriptor(
         None => return Ok(JsValue::UNDEFINED),
     };
     let name = js_value_to_property_key_string(key);
+
+    // Check for accessor descriptor first.
+    if let Some((getter, setter)) = obj.get_own_accessor(&name) {
+        let shape = rjs_core::Shape::new(None);
+        let mut desc = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+        let flags = obj.get_property_flags(&name);
+        desc.set_property_by_name("get".to_owned(), getter);
+        desc.set_property_by_name("set".to_owned(), setter);
+        desc.set_property_by_name(
+            "enumerable".to_owned(),
+            JsValue::new_bool(flags.contains(PropertyFlags::ENUMERABLE)),
+        );
+        desc.set_property_by_name(
+            "configurable".to_owned(),
+            JsValue::new_bool(flags.contains(PropertyFlags::CONFIGURABLE)),
+        );
+        return Ok(leak_object(runtime, desc));
+    }
+
     let val = match obj.get_own_property_by_name(&name) {
         Some(v) => v,
         None => return Ok(JsValue::UNDEFINED),
     };
-    // Build a descriptor object {value, writable, enumerable, configurable}.
+    // Build a data descriptor object {value, writable, enumerable, configurable}.
     let shape = rjs_core::Shape::new(None);
     let mut desc = JsObject::new(shape, rjs_core::CLASS_OBJECT);
     let flags = obj.get_property_flags(&name);
@@ -20616,18 +20635,32 @@ fn dispatch_reflect_prevent_extensions(args: &[JsValue]) -> Result<JsValue, JsEr
     Ok(JsValue::TRUE)
 }
 
-fn dispatch_reflect_set(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_reflect_set(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !target.is_object() && target.tag() != JsTag::FunctionBytecode as i32 {
         return Err(JsError::Type("Reflect.set called on non-object".into()));
     }
     let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let value = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    let receiver = args.get(3).copied().unwrap_or(target);
     let obj = match obj_mut(target) {
         Some(o) => o,
         None => return Ok(JsValue::FALSE),
     };
     let name = js_value_to_property_key_string(key);
+    // Accessor: invoke the setter with `receiver` as `this`.
+    if let Some((_getter, setter)) = obj.get_accessor(&name) {
+        if setter.is_undefined() {
+            return Ok(JsValue::FALSE);
+        }
+        invoke_callable(setter, receiver, &[value], state, ctx, runtime)?;
+        return Ok(JsValue::TRUE);
+    }
     // Per spec, Reflect.set returns false when the assignment would be rejected
     // (e.g., setting an own non-writable data property or assigning to a frozen
     // object). Approximate this by checking the existing flag bits and the
