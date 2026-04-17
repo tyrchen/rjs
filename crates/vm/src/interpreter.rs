@@ -8695,6 +8695,22 @@ fn dispatch_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
             "Map"
         } else if obj.has_own_property_by_name("$$set_data") {
             "Set"
+        } else if obj.has_own_property_by_name("$$weakmap_data") {
+            "WeakMap"
+        } else if obj.has_own_property_by_name("$$weakset_data") {
+            "WeakSet"
+        } else if obj.has_own_property_by_name("$$weakref_target") {
+            "WeakRef"
+        } else if obj.has_own_property_by_name("$$promise_state")
+            || matches!(obj.data(), ObjectData::Promise(_))
+        {
+            "Promise"
+        } else if obj.has_own_property_by_name("$$is_typed_array") {
+            // TypedArray instances already set @@toStringTag explicitly,
+            // but if the user removed it we still want a sensible default.
+            "Object"
+        } else if obj.buffer_data().is_some() {
+            "ArrayBuffer"
         } else if obj.has_own_property_by_name("$$is_arguments") {
             "Arguments"
         } else if obj.has_own_property_by_name("$$closure_func_ptr")
@@ -17487,6 +17503,14 @@ fn new_pending_promise(runtime: &mut JsRuntime) -> JsValue {
     obj.set_property_by_name(
         "$$promise_state".to_owned(),
         JsValue::new_int(PROMISE_MARKER_PENDING),
+    );
+    // Promise instances expose Symbol.toStringTag = "Promise" per spec
+    // 27.2.5.5, so `Object.prototype.toString` returns "[object Promise]".
+    let tag_key = format!("@@symbol_{SYM_TO_STRING_TAG}");
+    obj.set_property_with_flags(
+        tag_key,
+        make_string_value("Promise"),
+        PropertyFlags::CONFIGURABLE,
     );
     set_builtin_proto(&mut obj, BuiltinFn::Promise as usize, runtime);
     leak_object(runtime, obj)
