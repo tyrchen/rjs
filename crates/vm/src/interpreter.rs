@@ -1932,6 +1932,31 @@ fn exec_get_prop(
             state.stack.push(result);
             return Ok(());
         }
+        // Auto-tracking views on resizable ArrayBuffers need dynamic
+        // `length` / `byteLength` / `byteOffset`. Compute from the buffer's
+        // current state. This also handles the case where a fixed-length
+        // view's backing buffer was shrunk (view becomes out-of-bounds).
+        if (name == "length" || name == "byteLength" || name == "byteOffset")
+            && let Some(val) = typed_array_dynamic_prop(obj, &name)
+        {
+            state.stack.push(val);
+            return Ok(());
+        }
+        // `get ArrayBuffer.prototype.byteLength` also needs to track resize
+        // when the buffer is resizable.
+        if name == "byteLength"
+            && obj.has_own_property_by_name("$$is_array_buffer")
+            && arraybuffer_is_resizable(obj)
+        {
+            let len = if arraybuffer_is_detached(obj) {
+                0
+            } else {
+                obj.buffer_data().map_or(0, <[u8]>::len)
+            };
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            state.stack.push(JsValue::new_int(len as i32));
+            return Ok(());
+        }
         // Check own data property first (takes priority over inherited accessors)
         if let Some(val) = obj.get_own_property_by_name(&name) {
             state.stack.push(val);
@@ -15620,6 +15645,9 @@ fn construct_typed_array(
         let inner = obj_ref(arg0).ok_or_else(|| JsError::Type("invalid argument".into()))?;
         // new TypedArray(buffer [, byteOffset [, length]])
         if inner.has_own_property_by_name("$$is_array_buffer") {
+            if arraybuffer_is_detached(inner) {
+                return Err(JsError::Type("ArrayBuffer is detached".into()));
+            }
             let total = inner.buffer_data().map_or(0, <[u8]>::len);
             let byte_offset = args
                 .get(1)
@@ -15634,7 +15662,10 @@ fn construct_typed_array(
             if byte_offset > total || !byte_offset.is_multiple_of(elem_size) {
                 return Err(JsError::Range("byteOffset out of range".into()));
             }
-            let element_count = match args.get(2).copied() {
+            let is_resizable = arraybuffer_is_resizable(inner);
+            let length_arg = args.get(2).copied();
+            let has_length = matches!(length_arg, Some(v) if !v.is_undefined());
+            let element_count = match length_arg {
                 Some(v) if !v.is_undefined() => {
                     let n = to_number(v);
                     if n < 0.0 {
@@ -15648,19 +15679,29 @@ fn construct_typed_array(
                     n
                 }
                 _ => {
-                    let remaining = total - byte_offset;
-                    if !remaining.is_multiple_of(elem_size) {
-                        return Err(JsError::Range("buffer length not aligned".into()));
+                    if is_resizable {
+                        // Auto-tracking length: the number of elements is
+                        // computed dynamically from the buffer's current
+                        // length at each access. Initialize to current.
+                        let remaining = total.saturating_sub(byte_offset);
+                        remaining / elem_size
+                    } else {
+                        let remaining = total - byte_offset;
+                        if !remaining.is_multiple_of(elem_size) {
+                            return Err(JsError::Range("buffer length not aligned".into()));
+                        }
+                        remaining / elem_size
                     }
-                    remaining / elem_size
                 }
             };
-            return Ok(make_typed_array_view(
+            let auto_length = is_resizable && !has_length;
+            return Ok(make_typed_array_view_ext(
                 runtime,
                 arg0,
                 byte_offset,
                 element_count,
                 kind,
+                auto_length,
             ));
         }
         // new TypedArray(typedArray) — copy from another TypedArray
@@ -15716,6 +15757,19 @@ fn make_typed_array_view(
     length: usize,
     kind: TypedArrayKind,
 ) -> JsValue {
+    make_typed_array_view_ext(runtime, buffer, byte_offset, length, kind, false)
+}
+
+/// Create a typed-array view, optionally marking it as auto-tracking the
+/// backing resizable buffer's length.
+fn make_typed_array_view_ext(
+    runtime: &mut JsRuntime,
+    buffer: JsValue,
+    byte_offset: usize,
+    length: usize,
+    kind: TypedArrayKind,
+    auto_length: bool,
+) -> JsValue {
     let elem_size = kind.element_size();
     let byte_length = length * elem_size;
     let shape = rjs_core::Shape::new(None);
@@ -15730,6 +15784,9 @@ fn make_typed_array_view(
     );
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     obj.set_property_by_name("$$length".to_owned(), JsValue::new_int(length as i32));
+    if auto_length {
+        obj.set_property_by_name("$$auto_length".to_owned(), JsValue::TRUE);
+    }
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     obj.set_property_by_name("buffer".to_owned(), buffer);
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -15757,18 +15814,112 @@ fn make_typed_array_view(
     leak_object(runtime, obj)
 }
 
+/// Compute the `length`, `byteLength`, or `byteOffset` of a typed-array
+/// view dynamically, so that auto-tracking views on resizable ArrayBuffers
+/// always observe the buffer's current state. Returns `None` if `obj` is
+/// not a typed-array view (fall back to normal property lookup).
+fn typed_array_dynamic_prop(obj: &JsObject, name: &str) -> Option<JsValue> {
+    if !obj.has_own_property_by_name("$$is_typed_array") {
+        return None;
+    }
+    let kind_raw = obj.get_own_property_by_name("$$kind")?.as_int()?;
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let kind = TypedArrayKind::from_u8(kind_raw as u8)?;
+    let elem_size = kind.element_size();
+    let effective = typed_array_effective_length(obj);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    match name {
+        "length" => Some(JsValue::new_int(effective as i32)),
+        "byteLength" => Some(JsValue::new_int((effective * elem_size) as i32)),
+        "byteOffset" => {
+            // If the view became out-of-bounds (length == 0 while the
+            // buffer still has bytes before our offset), byteOffset also
+            // reads as 0 per spec.
+            let stored_off = obj
+                .get_own_property_by_name("$$byte_offset")
+                .and_then(|v| v.as_int())
+                .unwrap_or(0) as usize;
+            let buffer_val = obj.get_own_property_by_name("$$buffer")?;
+            let buf = obj_ref(buffer_val)?;
+            let total = buf.buffer_data().map_or(0, <[u8]>::len);
+            if arraybuffer_is_detached(buf) || stored_off > total {
+                Some(JsValue::new_int(0))
+            } else {
+                Some(JsValue::new_int(stored_off as i32))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Compute the effective (current) length of a typed-array view, accounting
+/// for auto-tracking views backed by a resizable ArrayBuffer. Returns 0 for
+/// detached or out-of-bounds views per spec.
+fn typed_array_effective_length(view: &JsObject) -> usize {
+    let kind_raw = view
+        .get_own_property_by_name("$$kind")
+        .and_then(|v| v.as_int())
+        .unwrap_or(0);
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let Some(kind) = TypedArrayKind::from_u8(kind_raw as u8) else {
+        return 0;
+    };
+    let elem_size = kind.element_size();
+    let byte_offset = view
+        .get_own_property_by_name("$$byte_offset")
+        .and_then(|v| v.as_int())
+        .unwrap_or(0) as usize;
+    let buffer_val = match view.get_own_property_by_name("$$buffer") {
+        Some(v) => v,
+        None => return 0,
+    };
+    let Some(buf) = obj_ref(buffer_val) else {
+        return 0;
+    };
+    if arraybuffer_is_detached(buf) {
+        return 0;
+    }
+    let total = buf.buffer_data().map_or(0, <[u8]>::len);
+    let auto_length = view
+        .get_own_property_by_name("$$auto_length")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if auto_length {
+        // View tracks the buffer's current length.
+        if byte_offset > total {
+            return 0;
+        }
+        return (total - byte_offset) / elem_size;
+    }
+    // Fixed-length view. Return stored length, but treat as 0 if the
+    // backing buffer shrank out from under it.
+    let stored = view
+        .get_own_property_by_name("$$length")
+        .and_then(|v| v.as_int())
+        .unwrap_or(0) as usize;
+    if byte_offset + stored * elem_size > total {
+        return 0;
+    }
+    stored
+}
+
 /// Read an element from a typed array view at the given index.
 fn read_typed_array_element(view: &JsObject, idx: usize) -> Option<JsValue> {
     let kind_raw = view.get_own_property_by_name("$$kind")?.as_int()?;
     #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
     let kind = TypedArrayKind::from_u8(kind_raw as u8)?;
-    let length = view.get_own_property_by_name("$$length")?.as_int()?;
-    if idx >= length as usize {
+    // Use effective length so resizable-buffer views return undefined for
+    // indexes outside the current backing length.
+    let length = typed_array_effective_length(view);
+    if idx >= length {
         return Some(JsValue::UNDEFINED);
     }
     let byte_offset = view.get_own_property_by_name("$$byte_offset")?.as_int()? as usize;
     let buffer = view.get_own_property_by_name("$$buffer")?;
     let buf_obj = obj_ref(buffer)?;
+    if arraybuffer_is_detached(buf_obj) {
+        return Some(JsValue::UNDEFINED);
+    }
     let bytes = buf_obj.buffer_data()?;
     let offset = byte_offset + idx * kind.element_size();
     if offset + kind.element_size() > bytes.len() {
@@ -15844,10 +15995,8 @@ fn write_typed_array_element(view_val: JsValue, idx: usize, value: JsValue) {
         Some(k) => k,
         None => return,
     };
-    let length = view
-        .get_own_property_by_name("$$length")
-        .and_then(|v| v.as_int())
-        .unwrap_or(0) as usize;
+    // Use effective length (handles resizable auto-tracking + shrunk buffers).
+    let length = typed_array_effective_length(view);
     if idx >= length {
         return;
     }
@@ -15863,6 +16012,9 @@ fn write_typed_array_element(view_val: JsValue, idx: usize, value: JsValue) {
         Some(b) => b,
         None => return,
     };
+    if arraybuffer_is_detached(buf) {
+        return;
+    }
     let bytes = match buf.buffer_data_mut() {
         Some(b) => b,
         None => return,
