@@ -6446,7 +6446,9 @@ fn dispatch_method(
         }
         MethodId::PromiseAny => dispatch_promise_any(receiver, args, state, ctx, runtime),
         MethodId::PromiseTry => dispatch_promise_try(args, state, ctx, runtime),
-        MethodId::PromiseWithResolvers => dispatch_promise_with_resolvers(runtime),
+        MethodId::PromiseWithResolvers => {
+            dispatch_promise_with_resolvers(receiver, state, ctx, runtime)
+        }
         MethodId::PromiseThen => dispatch_promise_then(receiver, args, state, ctx, runtime),
         MethodId::PromiseCatch => dispatch_promise_catch(receiver, args, state, ctx, runtime),
         MethodId::PromiseFinally => dispatch_promise_finally(receiver, args, state, ctx, runtime),
@@ -20160,11 +20162,20 @@ fn dispatch_promise_try(
 /// `Promise.withResolvers()` — ES2024
 ///
 /// Returns a plain object with `{ promise, resolve, reject }`.
-fn dispatch_promise_with_resolvers(runtime: &mut JsRuntime) -> Result<JsValue, JsError> {
-    let promise = new_pending_promise(runtime);
-    let resolve_fn = make_resolver(runtime, promise, RESOLVER_KIND_RESOLVE);
-    let reject_fn = make_resolver(runtime, promise, RESOLVER_KIND_REJECT);
-
+fn dispatch_promise_with_resolvers(
+    receiver: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Spec §27.2.4.2: first step is NewPromiseCapability(this), which
+    // requires `this` to be a constructor (object).
+    if !receiver.is_object() && receiver.tag() != JsTag::FunctionBytecode as i32 {
+        return Err(JsError::Type(
+            "Promise.withResolvers: `this` is not an object".into(),
+        ));
+    }
+    let (promise, resolve_fn, reject_fn) = new_promise_capability(receiver, state, ctx, runtime)?;
     let shape = rjs_core::Shape::new(None);
     let mut result_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
     result_obj.set_property_by_name("promise".to_owned(), promise);
