@@ -4404,6 +4404,8 @@ fn builtin_to_string_tag(builtin_id: usize) -> &'static str {
         "Math"
     } else if builtin_id == BuiltinFn::Json as usize {
         "JSON"
+    } else if builtin_id == BuiltinFn::Reflect as usize {
+        "Reflect"
     } else {
         // All other built-in constructors (Array, Object, String, Number,
         // Boolean, Function, Date, RegExp, Map, Set, Promise, ArrayBuffer,
