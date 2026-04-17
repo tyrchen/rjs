@@ -9007,10 +9007,11 @@ fn dispatch_array_index_of(
 ) -> Result<JsValue, JsError> {
     let search = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
-    let (_total_len, elements) =
-        collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let len = elements.len() as i32;
+    let raw_len = get_array_length_with_accessors(obj, receiver, state, ctx, runtime)?;
+    if raw_len <= 0 {
+        return Ok(JsValue::new_int(-1));
+    }
+    let len = raw_len.max(0);
     let from_index = if args.len() >= 2 {
         let raw = value_to_number(args[1]);
         if raw.is_nan() {
@@ -9023,12 +9024,39 @@ fn dispatch_array_index_of(
     } else {
         0
     };
-    #[allow(clippy::cast_sign_loss)]
-    for (i, elem) in elements.iter().enumerate().skip(from_index as usize) {
-        if let Some(val) = elem {
-            if strict_equal(*val, search) {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                return Ok(JsValue::new_int(i as i32));
+    if from_index >= len {
+        return Ok(JsValue::new_int(-1));
+    }
+    // Iterate by HasProperty/Get instead of pre-collecting, so a length of
+    // i32::MAX with only a couple of own indices does not blow up the budget.
+    // For huge sparse lengths fall back to iterating the object's own numeric
+    // property keys instead of every index in `0..len`.
+    const MAX_ITERATE: i32 = 1 << 16;
+    if len > MAX_ITERATE {
+        let mut indices: Vec<i32> = obj
+            .own_property_names()
+            .iter()
+            .filter_map(|n| n.parse::<i32>().ok())
+            .filter(|&i| i >= from_index && i < len)
+            .collect();
+        indices.sort_unstable();
+        for i in indices {
+            let name = i.to_string();
+            let val =
+                get_object_property_with_accessors(obj, receiver, &name, state, ctx, runtime)?;
+            if strict_equal(val, search) {
+                return Ok(JsValue::new_int(i));
+            }
+        }
+        return Ok(JsValue::new_int(-1));
+    }
+    for i in from_index..len {
+        let name = i.to_string();
+        if obj.has_property_by_name(&name) {
+            let val =
+                get_object_property_with_accessors(obj, receiver, &name, state, ctx, runtime)?;
+            if strict_equal(val, search) {
+                return Ok(JsValue::new_int(i));
             }
         }
     }
