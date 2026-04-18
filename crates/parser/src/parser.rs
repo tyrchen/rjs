@@ -607,6 +607,13 @@ pub enum Op {
     /// in a regular call, it is `undefined`.
     LoadNewTarget = 178,
 
+    /// Coerce the value on top of the stack to a property key (via
+    /// `ToPropertyKey`, which invokes `ToPrimitive` on objects). Used by
+    /// computed property names in object literals to preserve the spec
+    /// evaluation order: the key is coerced before the value expression is
+    /// evaluated.
+    ToPropertyKey = 179,
+
     /// Halt execution (end of script).
     Halt = 255,
 }
@@ -698,6 +705,9 @@ pub struct ParsedFunction {
     pub has_simple_params: bool,
     /// Whether this is an arrow function (not constructable with `new`).
     pub is_arrow: bool,
+    /// Original source text for `Function.prototype.toString`. Empty for
+    /// functions synthesized without a source (e.g., built-in trampolines).
+    pub source_text: String,
 }
 
 /// Information about a declared local variable.
@@ -865,6 +875,11 @@ pub struct Parser<'src> {
     lexer: Lexer<'src>,
     current: Token,
     previous: Token,
+    /// Byte offset where the *previous* token (the one in `self.previous`)
+    /// began in the source buffer. Used by arrow-function callers to
+    /// recover the start of a shorthand like `name => expr` after the
+    /// identifier has already been consumed.
+    prev_token_start: usize,
     had_newline: bool,
     is_module: bool,
     strict_mode: bool,
@@ -972,6 +987,7 @@ impl<'src> Parser<'src> {
             lexer,
             current: first,
             previous: Token::Eof,
+            prev_token_start: 0,
             had_newline,
             is_module: false,
             strict_mode: false,
@@ -1014,6 +1030,16 @@ impl<'src> Parser<'src> {
         self.file = file.to_owned();
     }
 
+    /// Slice the source bytes between the given byte offsets as a UTF-8
+    /// `String`. Invalid UTF-8 is replaced using the standard lossy
+    /// conversion.
+    fn slice_source(&self, start: usize, end: usize) -> String {
+        let src = self.lexer.source();
+        let s = start.min(src.len());
+        let e = end.min(src.len()).max(s);
+        String::from_utf8_lossy(&src[s..e]).into_owned()
+    }
+
     /// Parse a complete script or module.
     ///
     /// If the source contains `import` or `export` declarations at the top
@@ -1024,15 +1050,10 @@ impl<'src> Parser<'src> {
     ///
     /// Returns `ParseError` on any syntax error.
     pub fn parse_script(&mut self) -> Result<ParsedFunction, ParseError> {
-        // Check for "use strict" directive
-        if let Token::String(ref s) = self.current
-            && s == "use strict"
-        {
-            self.strict_mode = true;
-            self.lexer.strict_mode = true;
-            self.advance()?;
-            self.eat(&Token::Semicolon)?;
-        }
+        // Directive prologue: consume string literals at the start of the
+        // script. Track whether any contained a legacy octal/\8\9 escape;
+        // if `"use strict"` is among them, retroactively reject them.
+        self.parse_directive_prologue()?;
 
         // Pre-scan for `var` declarations at script level and hoist them
         // as locals so they can be referenced before their declaration.
@@ -1076,6 +1097,7 @@ impl<'src> Parser<'src> {
             captured_locals: Vec::new(),
             has_simple_params: true,
             is_arrow: false,
+            source_text: String::new(),
         })
     }
 
@@ -1083,9 +1105,78 @@ impl<'src> Parser<'src> {
 
     fn advance(&mut self) -> Result<(), ParseError> {
         self.previous = std::mem::replace(&mut self.current, Token::Eof);
+        // The current token's start becomes the new previous token's start.
+        self.prev_token_start = self.lexer.token_start;
         self.current = self.lexer.next_token()?;
         self.had_newline = self.lexer.had_newline();
         Ok(())
+    }
+
+    /// Consume the directive prologue at the start of a script, function
+    /// body, or arrow body. A directive is an ExpressionStatement whose
+    /// expression is exactly a single string literal.
+    ///
+    /// Returns `true` if `"use strict"` was encountered. Retroactively
+    /// rejects directive strings containing legacy octal / `\8` / `\9`
+    /// escapes when strict mode is engaged by this prologue (spec
+    /// "HasDirectSuper" / "UseStrictDirective" early errors).
+    fn parse_directive_prologue(&mut self) -> Result<bool, ParseError> {
+        let mut saw_use_strict = false;
+        let mut prologue_had_legacy = false;
+        #[allow(clippy::while_let_loop)]
+        loop {
+            let (value, had_legacy) = match &self.current {
+                Token::String(s) => (s.clone(), self.lexer.last_string_had_legacy_escape),
+                _ => break,
+            };
+            // Save state so we can roll back if the string is not a directive
+            // (e.g. `"foo".bar`).
+            let saved_pos = self.lexer.save_pos();
+            let saved_legacy = self.lexer.last_string_had_legacy_escape;
+            let saved_lexer_strict = self.lexer.strict_mode;
+            let saved_current = self.current.clone();
+            let saved_previous = self.previous.clone();
+            let saved_had_newline = self.had_newline;
+
+            self.advance()?;
+            let is_directive_terminator = self.current == Token::Semicolon
+                || self.current == Token::RBrace
+                || self.current == Token::Eof
+                || self.had_newline;
+            if !is_directive_terminator {
+                // Not a directive; roll back and let the caller parse the
+                // expression statement normally.
+                self.lexer.restore_pos(saved_pos);
+                self.lexer.last_string_had_legacy_escape = saved_legacy;
+                self.lexer.strict_mode = saved_lexer_strict;
+                self.current = saved_current;
+                self.previous = saved_previous;
+                self.had_newline = saved_had_newline;
+                break;
+            }
+            // Consume optional `;`.
+            self.eat(&Token::Semicolon)?;
+            // Emit a no-op expression statement: Push + Pop, matching the
+            // standard ExpressionStatement semantics.
+            let idx = self.add_string_constant(&value);
+            self.emit_op(Op::LoadConst);
+            self.emit_u32(idx);
+            self.emit_op(Op::Pop);
+            if value == "use strict" {
+                self.strict_mode = true;
+                self.lexer.strict_mode = true;
+                saw_use_strict = true;
+            }
+            if had_legacy {
+                prologue_had_legacy = true;
+            }
+        }
+        if saw_use_strict && prologue_had_legacy {
+            return Err(self.error(
+                "octal escape sequences are not allowed in strict mode (directive prologue)",
+            ));
+        }
+        Ok(saw_use_strict)
     }
 
     fn expect(&mut self, token: &Token) -> Result<(), ParseError> {
@@ -3462,6 +3553,9 @@ impl<'src> Parser<'src> {
     // -- Function parsing --
 
     fn parse_function_declaration(&mut self) -> Result<(), ParseError> {
+        // Capture start offset of "function" (or "async" prefix) for
+        // `Function.prototype.toString` source preservation.
+        let start_offset = self.lexer.token_start;
         // Optional 'async' prefix
         let is_async = self.eat(&Token::Async)?;
         self.advance()?; // skip 'function'
@@ -3478,7 +3572,11 @@ impl<'src> Parser<'src> {
             String::new()
         };
 
-        let func = self.parse_function_body(&name, is_generator, is_async)?;
+        let mut func = self.parse_function_body(&name, is_generator, is_async)?;
+        // `token_end` points to the byte immediately after the closing `}` was
+        // consumed, excluding any trailing whitespace/comments.
+        let end_offset = self.lexer.token_end;
+        func.source_text = self.slice_source(start_offset, end_offset);
 
         // Reject duplicate lexical names in block and switch scopes for
         // function declarations (they are lexically scoped in blocks).
@@ -3522,11 +3620,28 @@ impl<'src> Parser<'src> {
         self.parse_function_expression_with_async(false)
     }
 
+    #[allow(dead_code)]
     fn parse_async_function_expression(&mut self) -> Result<(), ParseError> {
         self.parse_function_expression_with_async(true)
     }
 
+    fn parse_async_function_expression_from(
+        &mut self,
+        start_offset: usize,
+    ) -> Result<(), ParseError> {
+        self.parse_function_expression_with_async_from(true, start_offset)
+    }
+
     fn parse_function_expression_with_async(&mut self, is_async: bool) -> Result<(), ParseError> {
+        let start_offset = self.lexer.token_start;
+        self.parse_function_expression_with_async_from(is_async, start_offset)
+    }
+
+    fn parse_function_expression_with_async_from(
+        &mut self,
+        is_async: bool,
+        start_offset: usize,
+    ) -> Result<(), ParseError> {
         self.advance()?; // skip 'function'
 
         // Optional generator '*'
@@ -3541,7 +3656,11 @@ impl<'src> Parser<'src> {
             String::new()
         };
 
-        let func = self.parse_function_body(&name, is_generator, is_async)?;
+        let mut func = self.parse_function_body(&name, is_generator, is_async)?;
+        // `token_end` points to the byte immediately after the closing `}` was
+        // consumed, excluding any trailing whitespace/comments.
+        let end_offset = self.lexer.token_end;
+        func.source_text = self.slice_source(start_offset, end_offset);
 
         let func_idx = self.functions.len();
         self.functions.push(func);
@@ -3553,6 +3672,27 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_arrow_function(&mut self, params: Vec<String>) -> Result<(), ParseError> {
+        self.parse_arrow_function_with_source(params, None)
+    }
+
+    /// Parse an arrow function, optionally capturing `source_text` starting at
+    /// `start_offset`. When `start_offset` is `None`, `prev_token_start` is
+    /// used so shorthand arrows like `name => 1` keep the source starting at
+    /// `name`.
+    fn parse_arrow_function_with_source(
+        &mut self,
+        params: Vec<String>,
+        start_offset: Option<usize>,
+    ) -> Result<(), ParseError> {
+        let start_offset = start_offset.unwrap_or(self.prev_token_start);
+        self.parse_arrow_function_impl(params, start_offset)
+    }
+
+    fn parse_arrow_function_impl(
+        &mut self,
+        params: Vec<String>,
+        start_offset: usize,
+    ) -> Result<(), ParseError> {
         // Arrow functions always have strict parameter semantics: no duplicates.
         for i in 0..params.len() {
             for j in (i + 1)..params.len() {
@@ -3641,6 +3781,9 @@ impl<'src> Parser<'src> {
             self.emit_op(ret_op);
         }
 
+        let end_offset = self.lexer.token_end;
+        let source_text = self.slice_source(start_offset, end_offset);
+
         // Simple arrow: params is Vec<String>, no defaults possible
         #[allow(clippy::cast_possible_truncation)]
         let func = ParsedFunction {
@@ -3666,6 +3809,7 @@ impl<'src> Parser<'src> {
             captured_locals: std::mem::take(&mut self.current_captured_locals),
             has_simple_params: true, // updated below if non-simple
             is_arrow: true,
+            source_text,
         };
 
         self.pop_parent_scope(
@@ -3708,13 +3852,22 @@ impl<'src> Parser<'src> {
         self.parse_function_body_inner(name, is_generator, is_async, false)
     }
 
-    fn parse_method_body(
+    /// Parse a method body, capturing source text starting at `start_offset`.
+    /// Callers pass the byte offset where the method's source begins so the
+    /// preserved text round-trips correctly through
+    /// `Function.prototype.toString` (including leading `async`, `*`, `get`,
+    /// `set`, and the method name).
+    fn parse_method_body_from(
         &mut self,
         name: &str,
         is_generator: bool,
         is_async: bool,
+        start_offset: usize,
     ) -> Result<ParsedFunction, ParseError> {
-        self.parse_function_body_inner(name, is_generator, is_async, true)
+        let mut func = self.parse_function_body_inner(name, is_generator, is_async, true)?;
+        let end_offset = self.lexer.token_end;
+        func.source_text = self.slice_source(start_offset, end_offset);
+        Ok(func)
     }
 
     fn parse_function_body_inner(
@@ -3810,15 +3963,9 @@ impl<'src> Parser<'src> {
 
         // Parse block, checking for "use strict" directive at the start
         self.expect(&Token::LBrace)?;
-        // Check for "use strict" directive prologue
-        if let Token::String(ref s) = self.current
-            && s == "use strict"
-        {
-            self.strict_mode = true;
-            self.lexer.strict_mode = true;
-            self.advance()?;
-            self.eat(&Token::Semicolon)?;
-
+        // Scan directive prologue; enters strict mode if "use strict" appears.
+        let entered_strict = self.parse_directive_prologue()?;
+        if entered_strict {
             // "use strict" in a function body with non-simple parameters is
             // a SyntaxError per ES2024 sec-function-definitions-static-semantics-early-errors.
             let is_simple = params.iter().all(|p| matches!(p, ParamSpec::Ident(_)));
@@ -3968,6 +4115,7 @@ impl<'src> Parser<'src> {
             captured_locals: std::mem::take(&mut self.current_captured_locals),
             has_simple_params: simple_params,
             is_arrow: false,
+            source_text: String::new(),
         };
 
         // Pop the parent scope we pushed when entering this function and
@@ -4565,6 +4713,14 @@ impl<'src> Parser<'src> {
             self.advance()?;
         }
 
+        // Capture the start offset of the MethodDefinition's source text —
+        // per spec §20.2.3.5 `Function.prototype.toString`, the source
+        // preserved for a class method starts at its MethodDefinition (i.e.
+        // after any leading `static` modifier) and runs through the closing
+        // brace. This matches every assertion in the test262
+        // `built-ins/Function/prototype/toString/*-static.js` fixtures.
+        let element_start = self.lexer.token_start;
+
         // Check for `async` prefix (async methods / async generator methods).
         // In class bodies, `async` as a method prefix is always recognized
         // regardless of preceding newlines (unlike statement-level where
@@ -4734,7 +4890,8 @@ impl<'src> Parser<'src> {
                 name.clone()
             };
 
-            let func = self.parse_method_body(&func_name, _is_generator, _is_async)?;
+            let func =
+                self.parse_method_body_from(&func_name, _is_generator, _is_async, element_start)?;
             let func_idx = self.functions.len();
             self.functions.push(func);
 
@@ -5056,6 +5213,7 @@ impl<'src> Parser<'src> {
             captured_locals: Vec::new(),
             has_simple_params: true,
             is_arrow: false,
+            source_text: String::new(),
         };
 
         // Restore outer state
@@ -5149,6 +5307,7 @@ impl<'src> Parser<'src> {
             captured_locals: std::mem::take(&mut self.current_captured_locals),
             has_simple_params: true, // updated below if non-simple
             is_arrow: false,
+            source_text: String::new(),
         };
 
         self.pop_parent_scope(
@@ -5308,6 +5467,7 @@ impl<'src> Parser<'src> {
             captured_locals: Vec::new(),
             has_simple_params: true,
             is_arrow: false,
+            source_text: String::new(),
         };
 
         self.bytecode = outer_bytecode;
@@ -5455,6 +5615,7 @@ impl<'src> Parser<'src> {
             captured_locals: Vec::new(),
             has_simple_params: true,
             is_arrow: false,
+            source_text: String::new(),
         };
 
         self.bytecode = outer_bytecode;
@@ -7211,13 +7372,14 @@ impl<'src> Parser<'src> {
             }
             Token::LParen => {
                 // Could be: (expr), or (params) => body
+                let lparen_start = self.lexer.token_start;
                 // Try to detect arrow function by peeking
                 if let Some(params) = self.try_parse_arrow_params()? {
-                    return self.parse_arrow_function(params);
+                    return self.parse_arrow_function_with_source(params, Some(lparen_start));
                 }
                 // Fallback: check for complex arrow params (destructuring, defaults)
                 if self.is_arrow_with_complex_params() {
-                    return self.parse_arrow_function_full();
+                    return self.parse_arrow_function_full_from(lparen_start);
                 }
                 self.advance()?;
                 self.parse_expression()?;
@@ -7231,22 +7393,24 @@ impl<'src> Parser<'src> {
             Token::Async => {
                 // `async function ...` or `async () =>` or `async x =>`
                 // in expression position.
+                let async_start = self.lexer.token_start;
                 self.advance()?;
                 if self.check(&Token::Function) {
-                    // async function expression (generator or not)
-                    return self.parse_async_function_expression();
+                    // async function expression (generator or not). Pass the
+                    // `async` start so toString preserves the full source.
+                    return self.parse_async_function_expression_from(async_start);
                 }
                 // Async arrow: set in_async for the arrow body.
                 let outer_in_async = self.in_async;
                 self.in_async = true;
                 if self.check(&Token::LParen) {
                     if self.is_arrow_with_complex_params() {
-                        let r = self.parse_arrow_function_full();
+                        let r = self.parse_arrow_function_full_from(async_start);
                         self.in_async = outer_in_async;
                         return r;
                     }
                     if let Some(params) = self.try_parse_arrow_params()? {
-                        let r = self.parse_arrow_function(params);
+                        let r = self.parse_arrow_function_with_source(params, Some(async_start));
                         self.in_async = outer_in_async;
                         return r;
                     }
@@ -7254,7 +7418,8 @@ impl<'src> Parser<'src> {
                 if let Token::Ident(_) = &self.current {
                     let name = self.expect_identifier()?;
                     if !self.had_newline && self.check(&Token::Arrow) {
-                        let r = self.parse_arrow_function(vec![name]);
+                        let r =
+                            self.parse_arrow_function_with_source(vec![name], Some(async_start));
                         self.in_async = outer_in_async;
                         return r;
                     }
@@ -7449,8 +7614,10 @@ impl<'src> Parser<'src> {
     }
 
     /// Parse an arrow function with full parameter support (destructuring,
-    /// defaults, rest). Assumes current token is `(`.
-    fn parse_arrow_function_full(&mut self) -> Result<(), ParseError> {
+    /// defaults, rest). Assumes current token is `(`. `start_offset` is the
+    /// byte position where the arrow's source text begins — the leading
+    /// `(` for a plain arrow, or the `async` keyword for an async arrow.
+    fn parse_arrow_function_full_from(&mut self, start_offset: usize) -> Result<(), ParseError> {
         self.expect(&Token::LParen)?;
         let params = self.parse_parameter_list()?;
         self.expect(&Token::RParen)?;
@@ -7621,6 +7788,8 @@ impl<'src> Parser<'src> {
 
         #[allow(clippy::cast_possible_truncation)]
         let computed_fn_length = compute_fn_length(&params);
+        let end_offset = self.lexer.token_end;
+        let arrow_source_text = self.slice_source(start_offset, end_offset);
         let func = ParsedFunction {
             bytecode: std::mem::take(&mut self.bytecode),
             constants: std::mem::take(&mut self.constants),
@@ -7643,7 +7812,12 @@ impl<'src> Parser<'src> {
             closure_vars: std::mem::take(&mut self.current_closure_vars),
             captured_locals: std::mem::take(&mut self.current_captured_locals),
             has_simple_params: true, // updated below if non-simple
+            // Preserve the existing `is_arrow: false` behavior for complex
+            // arrows until we audit the `prototype`/`SetFunctionName` paths
+            // that may depend on it; the captured `source_text` is still
+            // sufficient for `Function.prototype.toString`.
             is_arrow: false,
+            source_text: arrow_source_text,
         };
 
         self.pop_parent_scope(
@@ -7695,6 +7869,13 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_property_definition(&mut self) -> Result<(), ParseError> {
+        // Capture the byte offset at the beginning of the property so that
+        // method definitions (`name() { ... }`, `*name() { ... }`,
+        // `async name() { ... }`, `get name() { ... }`, etc.) preserve the
+        // full source text — modifier plus name plus body — for
+        // `Function.prototype.toString`.
+        let property_start = self.lexer.token_start;
+
         // Handle generator method shorthand: *name() { ... }
         if self.eat(&Token::Star)? {
             let name = self.parse_property_name_string()?;
@@ -7703,7 +7884,7 @@ impl<'src> Parser<'src> {
             self.emit_u32(idx);
             let outer_in_class_method = self.in_class_method;
             self.in_class_method = true;
-            let func = self.parse_method_body(&name, true, false)?;
+            let func = self.parse_method_body_from(&name, true, false, property_start)?;
             self.in_class_method = outer_in_class_method;
             let func_idx = self.functions.len();
             self.functions.push(func);
@@ -7718,11 +7899,17 @@ impl<'src> Parser<'src> {
         if self.eat(&Token::LBracket)? {
             self.parse_assignment_expr()?;
             self.expect(&Token::RBracket)?;
+            // Per spec 13.2.5.4: `ComputedPropertyName` evaluates the
+            // expression, then calls ToPropertyKey. Do the coercion now —
+            // before evaluating the value — so any user `toString`/`valueOf`
+            // runs before the value expression.
+            self.emit_op(Op::ToPropertyKey);
             if self.check(&Token::LParen) {
                 // Computed method shorthand: [expr]() { ... }
                 let outer_in_class_method = self.in_class_method;
                 self.in_class_method = true;
-                let func = self.parse_method_body("<computed>", false, false)?;
+                let func =
+                    self.parse_method_body_from("<computed>", false, false, property_start)?;
                 self.in_class_method = outer_in_class_method;
                 let func_idx = self.functions.len();
                 self.functions.push(func);
@@ -7803,7 +7990,7 @@ impl<'src> Parser<'src> {
                     "keyword 'get'/'set' must not contain escape sequences when used as accessor",
                 ));
             }
-            return self.parse_getter_setter_method(&key);
+            return self.parse_getter_setter_method(&key, property_start);
         }
 
         // Check for async method: `async name() { ... }` or `async *name() { ... }`
@@ -7819,9 +8006,9 @@ impl<'src> Parser<'src> {
             if self.current == Token::Star {
                 // async generator method: `async *name() { ... }`
                 self.advance()?;
-                return self.parse_async_method_shorthand(true);
+                return self.parse_async_method_shorthand(true, property_start);
             }
-            return self.parse_async_method_shorthand(false);
+            return self.parse_async_method_shorthand(false, property_start);
         }
 
         // Check for generator method: `*name() { ... }`
@@ -7829,7 +8016,7 @@ impl<'src> Parser<'src> {
 
         // Check for method shorthand: `name() { ... }`
         if self.check(&Token::LParen) {
-            return self.parse_method_shorthand(&key);
+            return self.parse_method_shorthand(&key, property_start);
         }
 
         if self.eat(&Token::Colon)? {
@@ -7886,7 +8073,11 @@ impl<'src> Parser<'src> {
     ///
     /// The `get`/`set` keyword has already been consumed. We parse the property name,
     /// parameter list, and body using `parse_function_body`.
-    fn parse_getter_setter_method(&mut self, accessor: &str) -> Result<(), ParseError> {
+    fn parse_getter_setter_method(
+        &mut self,
+        accessor: &str,
+        source_start: usize,
+    ) -> Result<(), ParseError> {
         // Handle computed property name: get [expr]() { ... }
         let is_computed = self.check(&Token::LBracket);
         if is_computed {
@@ -7928,7 +8119,7 @@ impl<'src> Parser<'src> {
         // Getter/setter methods in object literals allow `super` property access.
         let outer_in_class_method = self.in_class_method;
         self.in_class_method = true;
-        let func = self.parse_method_body(&func_name, false, false)?;
+        let func = self.parse_method_body_from(&func_name, false, false, source_start)?;
         self.in_class_method = outer_in_class_method;
         let func_idx = self.functions.len();
         self.functions.push(func);
@@ -7945,7 +8136,11 @@ impl<'src> Parser<'src> {
     }
 
     /// Parse a method shorthand `name() { ... }` in an object literal.
-    fn parse_method_shorthand(&mut self, name: &str) -> Result<(), ParseError> {
+    fn parse_method_shorthand(
+        &mut self,
+        name: &str,
+        source_start: usize,
+    ) -> Result<(), ParseError> {
         let idx = self.add_string_constant(name);
         self.emit_op(Op::LoadConst);
         self.emit_u32(idx);
@@ -7953,7 +8148,7 @@ impl<'src> Parser<'src> {
         // Object method shorthand allows `super` property access per ES2015+.
         let outer_in_class_method = self.in_class_method;
         self.in_class_method = true;
-        let func = self.parse_method_body(name, false, false)?;
+        let func = self.parse_method_body_from(name, false, false, source_start)?;
         self.in_class_method = outer_in_class_method;
         let func_idx = self.functions.len();
         self.functions.push(func);
@@ -7967,7 +8162,11 @@ impl<'src> Parser<'src> {
 
     /// Parse an async method shorthand `async name() { ... }` in an object literal.
     /// The `async` keyword has already been consumed.
-    fn parse_async_method_shorthand(&mut self, is_generator: bool) -> Result<(), ParseError> {
+    fn parse_async_method_shorthand(
+        &mut self,
+        is_generator: bool,
+        source_start: usize,
+    ) -> Result<(), ParseError> {
         let name = self.parse_property_name_string()?;
         let idx = self.add_string_constant(&name);
         self.emit_op(Op::LoadConst);
@@ -7977,7 +8176,7 @@ impl<'src> Parser<'src> {
         let outer_in_class_method = self.in_class_method;
         self.in_class_method = true;
         // Parse the method body with proper generator/async flags.
-        let func = self.parse_method_body(&name, is_generator, true)?;
+        let func = self.parse_method_body_from(&name, is_generator, true, source_start)?;
         self.in_class_method = outer_in_class_method;
         let func_idx = self.functions.len();
         self.functions.push(func);
@@ -8094,7 +8293,47 @@ impl<'src> Parser<'src> {
             return Err(self.error("expected 'target' after 'new.'"));
         }
 
-        self.parse_primary_expr()?;
+        // Parse nested `new` first — grammar `NewExpression: new NewExpression`
+        // — so `new new Foo()` works (inner `new Foo()` has Arguments and binds
+        // its `CallNew`; outer `new` then constructs the result).
+        if self.current == Token::New {
+            self.parse_new_expr()?;
+        } else {
+            self.parse_primary_expr()?;
+        }
+
+        // Consume member-access suffix (`.name`, `[expr]`) that binds
+        // tighter than `new` per grammar
+        // `MemberExpression: MemberExpression . IdentifierName | MemberExpression [ Expression ]`.
+        // Stop at `(` since that is the `new MemberExpression Arguments`
+        // form and belongs to *this* `new` operator.
+        loop {
+            match &self.current {
+                Token::Dot => {
+                    self.advance()?;
+                    if let Token::PrivateName(ref pn) = self.current {
+                        let pn = pn.clone();
+                        self.validate_private_name_usage(&pn)?;
+                        let atom = self.intern_private_name(&pn);
+                        self.advance()?;
+                        self.emit_op(Op::PrivateGet);
+                        self.emit_u32(atom);
+                    } else {
+                        let name = self.expect_identifier_or_keyword()?;
+                        let atom_idx = self.add_string_constant(&name);
+                        self.emit_op(Op::GetProp);
+                        self.emit_u32(atom_idx);
+                    }
+                }
+                Token::LBracket => {
+                    self.advance()?;
+                    self.parse_expression()?;
+                    self.expect(&Token::RBracket)?;
+                    self.emit_op(Op::GetElem);
+                }
+                _ => break,
+            }
+        }
 
         // Arguments
         if self.eat(&Token::LParen)? {

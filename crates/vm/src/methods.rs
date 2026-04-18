@@ -465,6 +465,43 @@ pub enum MethodId {
     /// `get [Symbol.species]()` — returns `this`. Used as the getter on
     /// `Promise[Symbol.species]`, `Array[Symbol.species]`, etc.
     SpeciesGetter = 905,
+    /// `Function.prototype[Symbol.hasInstance]` — performs `OrdinaryHasInstance`
+    /// with `this` as the constructor and the first argument as the value.
+    FunctionHasInstance = 906,
+    /// Annex B §B.2.2 `Object.prototype.__defineGetter__(key, getter)`.
+    ObjectDefineGetter = 907,
+    /// Annex B §B.2.2 `Object.prototype.__defineSetter__(key, setter)`.
+    ObjectDefineSetter = 908,
+    /// Annex B §B.2.2 `Object.prototype.__lookupGetter__(key)`.
+    ObjectLookupGetter = 909,
+    /// Annex B §B.2.2 `Object.prototype.__lookupSetter__(key)`.
+    ObjectLookupSetter = 910,
+    /// `get RegExp.prototype.flags` — §22.2.6.3.
+    RegExpFlagsGetter = 911,
+    /// `get RegExp.prototype.source` — §22.2.6.10.
+    RegExpSourceGetter = 912,
+    /// `get RegExp.prototype.global` — §22.2.6.4.
+    RegExpGlobalGetter = 913,
+    /// `get RegExp.prototype.ignoreCase` — §22.2.6.6.
+    RegExpIgnoreCaseGetter = 914,
+    /// `get RegExp.prototype.multiline` — §22.2.6.9.
+    RegExpMultilineGetter = 915,
+    /// `get RegExp.prototype.dotAll` — §22.2.6.2.
+    RegExpDotAllGetter = 916,
+    /// `get RegExp.prototype.sticky` — §22.2.6.13.
+    RegExpStickyGetter = 917,
+    /// `get RegExp.prototype.unicode` — §22.2.6.17.
+    RegExpUnicodeGetter = 918,
+    /// `get RegExp.prototype.hasIndices` — §22.2.6.5.
+    RegExpHasIndicesGetter = 919,
+    /// `get RegExp.prototype.unicodeSets` — §22.2.6.18.
+    RegExpUnicodeSetsGetter = 920,
+    /// `get Map.prototype.size` — §24.1.3.10.
+    MapSizeGetter = 921,
+    /// `get Set.prototype.size` — §24.2.3.9.
+    SetSizeGetter = 922,
+    /// `Symbol.prototype[@@toPrimitive](hint)` — §20.4.3.5.
+    SymbolToPrimitive = 923,
 }
 
 /// Return the JavaScript name and expected argument count for a built-in
@@ -872,6 +909,24 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::IteratorIdentity => ("[Symbol.iterator]", 0),
         MethodId::ProxyRevocable => ("revocable", 2),
         MethodId::SpeciesGetter => ("get [Symbol.species]", 0),
+        MethodId::FunctionHasInstance => ("[Symbol.hasInstance]", 1),
+        MethodId::ObjectDefineGetter => ("__defineGetter__", 2),
+        MethodId::ObjectDefineSetter => ("__defineSetter__", 2),
+        MethodId::ObjectLookupGetter => ("__lookupGetter__", 1),
+        MethodId::ObjectLookupSetter => ("__lookupSetter__", 1),
+        MethodId::RegExpFlagsGetter => ("get flags", 0),
+        MethodId::RegExpSourceGetter => ("get source", 0),
+        MethodId::RegExpGlobalGetter => ("get global", 0),
+        MethodId::RegExpIgnoreCaseGetter => ("get ignoreCase", 0),
+        MethodId::RegExpMultilineGetter => ("get multiline", 0),
+        MethodId::RegExpDotAllGetter => ("get dotAll", 0),
+        MethodId::RegExpStickyGetter => ("get sticky", 0),
+        MethodId::RegExpUnicodeGetter => ("get unicode", 0),
+        MethodId::RegExpHasIndicesGetter => ("get hasIndices", 0),
+        MethodId::RegExpUnicodeSetsGetter => ("get unicodeSets", 0),
+        MethodId::MapSizeGetter => ("get size", 0),
+        MethodId::SetSizeGetter => ("get size", 0),
+        MethodId::SymbolToPrimitive => ("[Symbol.toPrimitive]", 1),
     }
 }
 
@@ -1259,6 +1314,24 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         903 => Some(MethodId::IteratorIdentity),
         904 => Some(MethodId::ProxyRevocable),
         905 => Some(MethodId::SpeciesGetter),
+        906 => Some(MethodId::FunctionHasInstance),
+        907 => Some(MethodId::ObjectDefineGetter),
+        908 => Some(MethodId::ObjectDefineSetter),
+        909 => Some(MethodId::ObjectLookupGetter),
+        910 => Some(MethodId::ObjectLookupSetter),
+        911 => Some(MethodId::RegExpFlagsGetter),
+        912 => Some(MethodId::RegExpSourceGetter),
+        913 => Some(MethodId::RegExpGlobalGetter),
+        914 => Some(MethodId::RegExpIgnoreCaseGetter),
+        915 => Some(MethodId::RegExpMultilineGetter),
+        916 => Some(MethodId::RegExpDotAllGetter),
+        917 => Some(MethodId::RegExpStickyGetter),
+        918 => Some(MethodId::RegExpUnicodeGetter),
+        919 => Some(MethodId::RegExpHasIndicesGetter),
+        920 => Some(MethodId::RegExpUnicodeSetsGetter),
+        921 => Some(MethodId::MapSizeGetter),
+        922 => Some(MethodId::SetSizeGetter),
+        923 => Some(MethodId::SymbolToPrimitive),
         _ => None,
     }
 }

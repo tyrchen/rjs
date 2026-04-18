@@ -600,7 +600,7 @@ fn dispatch_op(
         Some(Op::Le) => exec_comparison(state, ctx, runtime, CmpOp::Le)?,
         Some(Op::Gt) => exec_comparison(state, ctx, runtime, CmpOp::Gt)?,
         Some(Op::Ge) => exec_comparison(state, ctx, runtime, CmpOp::Ge)?,
-        Some(Op::InstanceOf) => exec_instanceof(state)?,
+        Some(Op::InstanceOf) => exec_instanceof(state, ctx, runtime)?,
         Some(Op::In) => exec_in(state, ctx, runtime)?,
         Some(Op::Neg) => exec_neg(state, ctx, runtime)?,
         Some(Op::Pos) => exec_pos(state, ctx, runtime)?,
@@ -613,6 +613,11 @@ fn dispatch_op(
         Some(Op::Dec) => exec_inc_dec(state, false)?,
         Some(Op::ToNumeric) => exec_to_numeric(state, ctx, runtime)?,
         Some(Op::LoadNewTarget) => state.stack.push(state.new_target),
+        Some(Op::ToPropertyKey) => {
+            let val = stack_pop(&mut state.stack)?;
+            let key = to_property_key(val, state, ctx, runtime)?;
+            state.stack.push(make_string_value(&key));
+        }
         Some(Op::Jump) => exec_jump(state)?,
         Some(Op::JumpIfFalse) => exec_jump_if(state, false)?,
         Some(Op::JumpIfTrue) => exec_jump_if(state, true)?,
@@ -649,7 +654,7 @@ fn dispatch_op(
         Some(Op::NewArray) => exec_new_array(state, runtime)?,
         Some(Op::ArrayAppend) => exec_array_append(state)?,
         Some(Op::ArrayAppendSpread) => exec_array_append_spread(state, ctx, runtime)?,
-        Some(Op::DefineProperty) => exec_define_property(state)?,
+        Some(Op::DefineProperty) => exec_define_property(state, ctx, runtime)?,
         Some(Op::PushCatch) => exec_push_catch(state, HandlerKind::Catch)?,
         Some(Op::PushFinally) => exec_push_catch(state, HandlerKind::Finally)?,
         Some(Op::PopCatch) => exec_pop_catch(state)?,
@@ -732,7 +737,7 @@ fn dispatch_op(
         // -- Class opcodes (Phase C) --
         Some(Op::ClassCreate) => exec_class_create(state, runtime)?,
         Some(Op::ClassSetup) => exec_class_setup(state, runtime)?,
-        Some(Op::DefineClassMethod) => exec_define_class_method(state)?,
+        Some(Op::DefineClassMethod) => exec_define_class_method(state, ctx, runtime)?,
         Some(Op::SuperCall) => exec_super_call(state, ctx, runtime)?,
         Some(Op::SuperCallSpread) => exec_super_call_spread(state, ctx, runtime)?,
         Some(Op::SuperGet) => exec_super_get(state)?,
@@ -745,8 +750,8 @@ fn dispatch_op(
         Some(Op::ClassFieldInit) => exec_class_field_init(state, ctx, runtime)?,
         Some(Op::TemplateObject) => exec_template_object(state, runtime)?,
         Some(Op::ObjectSpread) => exec_object_spread(state, ctx, runtime)?,
-        Some(Op::DefineGetter) => exec_define_getter(state)?,
-        Some(Op::DefineSetter) => exec_define_setter(state)?,
+        Some(Op::DefineGetter) => exec_define_getter(state, ctx, runtime)?,
+        Some(Op::DefineSetter) => exec_define_setter(state, ctx, runtime)?,
         Some(Op::DeleteProp) => exec_delete_prop(state, ctx, runtime)?,
         Some(Op::SuperGetComputed) => exec_super_get_computed(state)?,
         Some(Op::SuperSetComputed) => exec_super_set_computed(state)?,
@@ -944,6 +949,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         175 => Some(Op::SetGlobalStrict),
         176 => Some(Op::ToNumeric),
         178 => Some(Op::LoadNewTarget),
+        179 => Some(Op::ToPropertyKey),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -1486,6 +1492,53 @@ fn populate_global_this(obj: &mut JsObject) {
             make_builtin_fn_value(BuiltinFn::ArrayBuffer)
         }),
         ("DataView", || make_builtin_fn_value(BuiltinFn::DataView)),
+        ("Int8Array", || make_builtin_fn_value(BuiltinFn::Int8Array)),
+        ("Uint8Array", || {
+            make_builtin_fn_value(BuiltinFn::Uint8Array)
+        }),
+        ("Uint8ClampedArray", || {
+            make_builtin_fn_value(BuiltinFn::Uint8ClampedArray)
+        }),
+        ("Int16Array", || {
+            make_builtin_fn_value(BuiltinFn::Int16Array)
+        }),
+        ("Uint16Array", || {
+            make_builtin_fn_value(BuiltinFn::Uint16Array)
+        }),
+        ("Int32Array", || {
+            make_builtin_fn_value(BuiltinFn::Int32Array)
+        }),
+        ("Uint32Array", || {
+            make_builtin_fn_value(BuiltinFn::Uint32Array)
+        }),
+        ("Float32Array", || {
+            make_builtin_fn_value(BuiltinFn::Float32Array)
+        }),
+        ("Float64Array", || {
+            make_builtin_fn_value(BuiltinFn::Float64Array)
+        }),
+        ("BigInt64Array", || {
+            make_builtin_fn_value(BuiltinFn::BigInt64Array)
+        }),
+        ("BigUint64Array", || {
+            make_builtin_fn_value(BuiltinFn::BigUint64Array)
+        }),
+        ("FinalizationRegistry", || {
+            make_builtin_fn_value(BuiltinFn::FinalizationRegistry)
+        }),
+        ("Iterator", || make_builtin_fn_value(BuiltinFn::Iterator)),
+        ("encodeURI", || {
+            methods::make_method_value(MethodId::EncodeURI)
+        }),
+        ("encodeURIComponent", || {
+            methods::make_method_value(MethodId::EncodeURIComponent)
+        }),
+        ("decodeURI", || {
+            methods::make_method_value(MethodId::DecodeURI)
+        }),
+        ("decodeURIComponent", || {
+            methods::make_method_value(MethodId::DecodeURIComponent)
+        }),
     ];
     let fn_flags = PropertyFlags::from_raw(
         PropertyFlags::WRITABLE.bits() | PropertyFlags::CONFIGURABLE.bits(),
@@ -1932,6 +1985,16 @@ fn exec_get_prop(
             state.stack.push(result);
             return Ok(());
         }
+        // Spec §10.2.4 AddRestrictedFunctionProperties: bound functions and
+        // strict-mode user functions install poisoned `caller` / `arguments`
+        // accessors that throw TypeError on read or write.
+        if (name == "caller" || name == "arguments")
+            && obj.has_own_property_by_name("$$bound_target")
+        {
+            return Err(JsError::Type(format!(
+                "'{name}' property of bound function may not be accessed"
+            )));
+        }
         // Auto-tracking views on resizable ArrayBuffers need dynamic
         // `length` / `byteLength` / `byteOffset`. Compute from the buffer's
         // current state. This also handles the case where a fixed-length
@@ -2265,34 +2328,16 @@ fn coerce_object_to_string(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<String, JsError> {
-    if let Some(ptr) = obj_val.as_ptr() {
-        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-        // Check for $$primitive_value first (String wrapper objects)
-        if let Some(prim) = obj.get_own_property_by_name("$$primitive_value")
-            && prim.is_string()
-        {
-            return Ok(methods::js_value_to_rust_string(prim));
-        }
-        // Try user-defined toString()
-        if let Some(to_str) = obj.get_property_by_name("toString")
-            && is_callable(to_str)
-        {
-            let result = invoke_callable(to_str, obj_val, &[], state, ctx, runtime)?;
-            if !result.is_object() {
-                return Ok(value_to_string(result));
-            }
-        }
-        // Try valueOf()
-        if let Some(val_of) = obj.get_property_by_name("valueOf")
-            && is_callable(val_of)
-        {
-            let result = invoke_callable(val_of, obj_val, &[], state, ctx, runtime)?;
-            if !result.is_object() {
-                return Ok(value_to_string(result));
-            }
-        }
+    // Spec ToString(argument of Object type) = ToPrimitive(arg, "string") then
+    // ToString. `to_primitive_hint` handles Symbol.toPrimitive precedence as
+    // well as toString/valueOf fallback.
+    let prim = to_primitive_hint(obj_val, "string", state, ctx, runtime)?;
+    if prim.tag() == JsTag::Symbol as i32 {
+        return Err(JsError::Type(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
     }
-    Ok(value_to_string(obj_val))
+    Ok(value_to_string(prim))
 }
 
 /// Spec-compliant `ToString(argument)` that calls user-defined `toString()`
@@ -2322,49 +2367,30 @@ fn js_to_number(
 ) -> Result<f64, JsError> {
     if val.is_object() || val.tag() == JsTag::FunctionBytecode as i32 {
         let prim = coerce_object_to_primitive_number(val, state, ctx, runtime)?;
+        if prim.tag() == JsTag::Symbol as i32 {
+            return Err(JsError::Type(
+                "Cannot convert a Symbol value to a number".into(),
+            ));
+        }
         Ok(value_to_number(prim))
+    } else if val.tag() == JsTag::Symbol as i32 {
+        Err(JsError::Type(
+            "Cannot convert a Symbol value to a number".into(),
+        ))
     } else {
         Ok(value_to_number(val))
     }
 }
 
-/// ToPrimitive with hint "number": try `valueOf()` first, then `toString()`.
+/// Spec ToPrimitive(obj, hint "number") — honors Symbol.toPrimitive before the
+/// ordinary `valueOf` / `toString` fallback.
 fn coerce_object_to_primitive_number(
     obj_val: JsValue,
     state: &mut VmState<'_>,
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    if let Some(ptr) = obj_val.as_ptr() {
-        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-        // Check for $$primitive_value first (Number wrapper objects)
-        if let Some(prim) = obj.get_own_property_by_name("$$primitive_value")
-            && !prim.is_object()
-        {
-            return Ok(prim);
-        }
-        // Try valueOf()
-        if let Some(val_of) = obj.get_property_by_name("valueOf")
-            && is_callable(val_of)
-        {
-            let result = invoke_callable(val_of, obj_val, &[], state, ctx, runtime)?;
-            if !result.is_object() {
-                return Ok(result);
-            }
-        }
-        // Try toString()
-        if let Some(to_str) = obj.get_property_by_name("toString")
-            && is_callable(to_str)
-        {
-            let result = invoke_callable(to_str, obj_val, &[], state, ctx, runtime)?;
-            if !result.is_object() {
-                return Ok(result);
-            }
-        }
-    }
-    Err(JsError::Type(
-        "Cannot convert object to primitive value".into(),
-    ))
+    to_primitive_hint(obj_val, "number", state, ctx, runtime)
 }
 
 /// Get the `length` property of an array-like object, invoking accessor
@@ -2391,6 +2417,48 @@ fn get_array_length_with_accessors(
     }
 }
 
+/// Spec `LengthOfArrayLike(obj)` as an `f64` — returns `ToLength(Get(obj,
+/// "length"))` without clamping to `i32`. Used by Array.prototype methods
+/// whose downstream ArraySpeciesCreate must throw `RangeError` when the
+/// length exceeds the Array length limit (2^32 − 1). Accessor getters on
+/// `length` fire and abrupt completions propagate.
+fn length_of_array_like_f64(
+    obj: &JsObject,
+    obj_val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<f64, JsError> {
+    let val = get_object_property_with_accessors(obj, obj_val, "length", state, ctx, runtime)?;
+    let n = js_to_number(val, state, ctx, runtime)?;
+    // ToLength: min(max(x, 0), 2^53 - 1).
+    if n.is_nan() || n <= 0.0 {
+        return Ok(0.0);
+    }
+    let capped = n.trunc().min(9_007_199_254_740_991.0);
+    Ok(capped)
+}
+
+/// Variant of [`get_array_length_with_accessors`] that throws `RangeError`
+/// when the length would not round-trip through `ArrayCreate` (i.e. is
+/// greater than `2^32 − 1`). Array methods that call `ArraySpeciesCreate`
+/// and then iterate should use this to short-circuit before looping
+/// billions of times on adversarial `length` values.
+fn array_species_length_checked(
+    obj: &JsObject,
+    obj_val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<i32, JsError> {
+    let len = length_of_array_like_f64(obj, obj_val, state, ctx, runtime)?;
+    if len > f64::from(u32::MAX) {
+        return Err(JsError::Range("Invalid array length".into()));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    Ok(len as i32)
+}
+
 /// This is the accessor-aware version of [`collect_array_elements`] that
 /// properly handles `Object.defineProperty` getters on array indices.
 fn collect_array_elements_with_accessors(
@@ -2409,32 +2477,6 @@ fn collect_array_elements_with_accessors(
         elements.push(val);
     }
     Ok(elements)
-}
-
-/// Sparse version of element collection: returns `None` for indices where
-/// the object does not have the property (`HasProperty` returns false).
-/// This is needed for array methods like `filter`, `map`, `forEach`, etc.
-/// that must skip holes per the ES spec.
-fn collect_sparse_array_elements(
-    obj: &JsObject,
-    obj_val: JsValue,
-    state: &mut VmState<'_>,
-    ctx: &mut JsContext,
-    runtime: &mut JsRuntime,
-) -> Result<(usize, Vec<Option<JsValue>>), JsError> {
-    let raw_len = get_array_length_with_accessors(obj, obj_val, state, ctx, runtime)?;
-    let len = raw_len.clamp(0, 0x7FFF_FFFF) as usize;
-    let mut elements = Vec::with_capacity(len);
-    for i in 0..len {
-        let name = i.to_string();
-        if obj.has_property_by_name(&name) {
-            let val = get_object_property_with_accessors(obj, obj_val, &name, state, ctx, runtime)?;
-            elements.push(Some(val));
-        } else {
-            elements.push(None);
-        }
-    }
-    Ok((len, elements))
 }
 
 /// Build an object that acts as the `prototype` of a builtin constructor
@@ -2517,10 +2559,124 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
     } else if builtin_id == BuiltinFn::StringFn as usize {
         obj.set_property_by_name("$$primitive_value".to_owned(), make_string_value(""));
     }
+    // `%Function.prototype%` itself is a callable built-in function object
+    // that accepts any arguments and returns `undefined`. It has
+    // `length: 0` and `name: ""` as non-writable, non-enumerable,
+    // configurable data properties, and a `[@@hasInstance]` method that
+    // performs `OrdinaryHasInstance(this, V)` per spec §20.2.3.6.
+    if builtin_id == BuiltinFn::Function as usize {
+        let len_name_flags =
+            rjs_core::PropertyFlags::from_raw(rjs_core::PropertyFlags::CONFIGURABLE.bits());
+        obj.set_property_with_flags("length".to_owned(), JsValue::new_int(0), len_name_flags);
+        obj.set_property_with_flags("name".to_owned(), make_string_value(""), len_name_flags);
+        // `Function.prototype[Symbol.hasInstance]` is { writable: false,
+        // enumerable: false, configurable: false } per spec §20.2.3.6.
+        obj.set_property_with_flags(
+            format!("@@symbol_{SYM_HAS_INSTANCE}"),
+            methods::make_method_value(methods::MethodId::FunctionHasInstance),
+            rjs_core::PropertyFlags::from_raw(0),
+        );
+    }
+
     // Populate prototype with method values so that e.g.
     // `Map.prototype.get` resolves to the correct built-in method.
     // All builtin prototype methods are non-enumerable per spec.
     populate_prototype_methods(&mut obj, builtin_id);
+
+    // Per spec, these prototypes carry a `Symbol.toStringTag` data
+    // property with `{ writable: false, enumerable: false, configurable:
+    // true }`. `Object.prototype.toString.call(new Map())` yields
+    // `"[object Map]"` via this property; deleting it makes it fall back
+    // to `"[object Object]"` (matches test262 `symbol-tag-*-builtin.js`).
+    let proto_to_string_tag = match builtin_id {
+        id if id == BuiltinFn::Map as usize => Some("Map"),
+        id if id == BuiltinFn::Set as usize => Some("Set"),
+        id if id == BuiltinFn::WeakMap as usize => Some("WeakMap"),
+        id if id == BuiltinFn::WeakSet as usize => Some("WeakSet"),
+        id if id == BuiltinFn::WeakRef as usize => Some("WeakRef"),
+        id if id == BuiltinFn::FinalizationRegistry as usize => Some("FinalizationRegistry"),
+        id if id == BuiltinFn::Promise as usize => Some("Promise"),
+        id if id == BuiltinFn::ArrayBuffer as usize => Some("ArrayBuffer"),
+        id if id == BuiltinFn::DataView as usize => Some("DataView"),
+        id if id == BuiltinFn::TypedArray as usize => Some("TypedArray"),
+        id if id == BuiltinFn::Iterator as usize => Some("Iterator"),
+        id if id == BuiltinFn::Symbol as usize => Some("Symbol"),
+        _ => None,
+    };
+    if let Some(tag) = proto_to_string_tag {
+        let tag_flags =
+            rjs_core::PropertyFlags::from_raw(rjs_core::PropertyFlags::CONFIGURABLE.bits());
+        obj.set_property_with_flags(
+            format!("@@symbol_{SYM_TO_STRING_TAG}"),
+            make_string_value(tag),
+            tag_flags,
+        );
+    }
+    // Install `[@@toPrimitive]` on `Symbol.prototype` and `Date.prototype`
+    // per spec §20.4.3.5 / §21.4.4.45. The descriptor is
+    // `{ writable: false, enumerable: false, configurable: true }`.
+    if builtin_id == BuiltinFn::Symbol as usize || builtin_id == BuiltinFn::Date as usize {
+        let flags = rjs_core::PropertyFlags::from_raw(rjs_core::PropertyFlags::CONFIGURABLE.bits());
+        let method_id = if builtin_id == BuiltinFn::Symbol as usize {
+            methods::MethodId::SymbolToPrimitive
+        } else {
+            methods::MethodId::DateToPrimitive
+        };
+        obj.set_property_with_flags(
+            format!("@@symbol_{SYM_TO_PRIMITIVE}"),
+            methods::make_method_value(method_id),
+            flags,
+        );
+    }
+
+    // Install Map/Set `.size` as an accessor on the prototype per spec.
+    // Instances keep their own `size` data property so normal
+    // `map.size` reads stay fast (own-data wins over proto-accessor), but
+    // `Object.getOwnPropertyDescriptor(Map.prototype, "size")` now
+    // returns the proper accessor descriptor, and `get.call(nonMap)`
+    // throws `TypeError`.
+    if builtin_id == BuiltinFn::Map as usize || builtin_id == BuiltinFn::Set as usize {
+        let accessor_flags = rjs_core::PropertyFlags::from_raw(
+            rjs_core::PropertyFlags::CONFIGURABLE.bits() | rjs_core::PropertyFlags::GETSET.bits(),
+        );
+        let getter = if builtin_id == BuiltinFn::Map as usize {
+            methods::MethodId::MapSizeGetter
+        } else {
+            methods::MethodId::SetSizeGetter
+        };
+        obj.define_getter("size".to_owned(), make_method_value(getter));
+        obj.set_property_flags("size".to_owned(), accessor_flags);
+    }
+
+    // Install the regexp-prototype accessors per spec §22.2.6. RegExp
+    // instances carry their own matching `flags`/`source`/individual flag
+    // data properties, so regular `regex.flags` lookups find the
+    // instance's own data first and never reach these accessors —
+    // preserving the fast path. `Object.getOwnPropertyDescriptor(
+    // RegExp.prototype, "flags")` now returns a proper accessor
+    // descriptor, and `get.call(RegExp.prototype)` / `get.call(notRegex)`
+    // behave per spec.
+    if builtin_id == BuiltinFn::RegExp as usize {
+        let accessor_flags = rjs_core::PropertyFlags::from_raw(
+            rjs_core::PropertyFlags::CONFIGURABLE.bits() | rjs_core::PropertyFlags::GETSET.bits(),
+        );
+        for (name, method_id) in [
+            ("flags", methods::MethodId::RegExpFlagsGetter),
+            ("source", methods::MethodId::RegExpSourceGetter),
+            ("global", methods::MethodId::RegExpGlobalGetter),
+            ("ignoreCase", methods::MethodId::RegExpIgnoreCaseGetter),
+            ("multiline", methods::MethodId::RegExpMultilineGetter),
+            ("dotAll", methods::MethodId::RegExpDotAllGetter),
+            ("sticky", methods::MethodId::RegExpStickyGetter),
+            ("unicode", methods::MethodId::RegExpUnicodeGetter),
+            ("hasIndices", methods::MethodId::RegExpHasIndicesGetter),
+            ("unicodeSets", methods::MethodId::RegExpUnicodeSetsGetter),
+        ] {
+            obj.define_getter(name.to_owned(), make_method_value(method_id));
+            obj.set_property_flags(name.to_owned(), accessor_flags);
+        }
+    }
+
     // Install `get`-only accessors on ArrayBuffer.prototype so that e.g.
     // `ArrayBuffer.prototype.byteLength` (accessed without a receiver)
     // throws a TypeError per spec. Instance property lookups still find
@@ -2543,26 +2699,33 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
     }
     let val = leak_object(runtime, obj);
     runtime.builtin_prototype_cache.insert(builtin_id, val);
-    // Set the [[Prototype]] of this prototype to Object.prototype, except
-    // for Object.prototype itself (whose [[Prototype]] is null) and Error
-    // subtypes (which inherit from Error.prototype, handled separately).
-    if builtin_id != BuiltinFn::Object as usize && !is_error_builtin(builtin_id) {
-        // Get-or-create Object.prototype to link the chain.
-        let obj_proto_opt = if let Some(p) = runtime
-            .builtin_prototype_cache
-            .get(&(BuiltinFn::Object as usize))
-        {
+    // Link the prototype [[Prototype]] chain:
+    //   Object.prototype → null
+    //   Error.prototype → Object.prototype
+    //   NativeError.prototype (TypeError/RangeError/…) → Error.prototype
+    //   everything else → Object.prototype
+    let parent_builtin_id = if builtin_id == BuiltinFn::Object as usize {
+        None
+    } else if builtin_id == BuiltinFn::Error as usize {
+        Some(BuiltinFn::Object as usize)
+    } else if is_error_builtin(builtin_id) {
+        Some(BuiltinFn::Error as usize)
+    } else {
+        Some(BuiltinFn::Object as usize)
+    };
+    if let Some(parent_id) = parent_builtin_id {
+        let parent_opt = if let Some(p) = runtime.builtin_prototype_cache.get(&parent_id) {
             Some(*p)
         } else {
-            make_builtin_prototype_proxy(BuiltinFn::Object as usize, runtime)
+            make_builtin_prototype_proxy(parent_id, runtime)
         };
-        if let Some(obj_proto) = obj_proto_opt
-            && let Some(obj_ptr) = obj_proto.as_ptr()
+        if let Some(parent) = parent_opt
+            && let Some(parent_ptr) = parent.as_ptr()
             && let Some(self_ptr) = val.as_ptr()
         {
             let self_obj = unsafe { &mut *self_ptr.cast::<JsObject>() };
             if self_obj.get_proto().is_none() {
-                self_obj.set_proto(obj_ptr.cast::<JsObject>());
+                self_obj.set_proto(parent_ptr.cast::<JsObject>());
             }
         }
     }
@@ -2714,6 +2877,12 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
             ("hasOwnProperty", MethodId::HasOwnProperty),
             ("propertyIsEnumerable", MethodId::PropertyIsEnumerable),
             ("isPrototypeOf", MethodId::IsPrototypeOf),
+            ("toLocaleString", MethodId::ToString),
+            // Annex B §B.2.2 legacy accessor helpers.
+            ("__defineGetter__", MethodId::ObjectDefineGetter),
+            ("__defineSetter__", MethodId::ObjectDefineSetter),
+            ("__lookupGetter__", MethodId::ObjectLookupGetter),
+            ("__lookupSetter__", MethodId::ObjectLookupSetter),
         ]
     } else if builtin_id == BuiltinFn::Function as usize {
         &[
@@ -3091,27 +3260,51 @@ fn resolve_function_property(
         "toString" => Ok(make_method_value(MethodId::FunctionToString)),
         "name" => Ok(resolve_function_name(func_idx, state)),
         "length" => Ok(resolve_function_length(func_idx, state)),
-        "prototype" => Ok(get_or_create_func_prototype(func_idx, state, runtime)),
-        // Object.prototype methods inherited by all functions
+        "prototype" => {
+            // Arrow functions, bound methods, and built-in methods do not
+            // have a `prototype` property. Return undefined in those cases.
+            if func_idx >= CLOSURE_PTR_THRESHOLD {
+                let func = unsafe { resolve_closure_func(func_idx) };
+                if func.is_arrow {
+                    return Ok(JsValue::UNDEFINED);
+                }
+            } else if extract_method_id_from_idx(func_idx).is_some() {
+                return Ok(JsValue::UNDEFINED);
+            }
+            Ok(get_or_create_func_prototype(func_idx, state, runtime))
+        }
+        // Object.prototype methods inherited by all functions (via
+        // Function.prototype → Object.prototype on the chain).
         "hasOwnProperty" => Ok(make_method_value(MethodId::HasOwnProperty)),
+        "propertyIsEnumerable" => Ok(make_method_value(MethodId::PropertyIsEnumerable)),
+        "isPrototypeOf" => Ok(make_method_value(MethodId::IsPrototypeOf)),
+        "valueOf" => Ok(make_method_value(MethodId::ValueOf)),
+        "toLocaleString" => Ok(make_method_value(MethodId::FunctionToString)),
         "constructor" => Ok(make_builtin_fn_value(BuiltinFn::Function)),
         "caller" | "arguments" => {
-            // Per ES spec §10.2.4 / AddRestrictedFunctionProperties:
-            // strict-mode functions have poisoned "caller" and "arguments"
-            // accessors that throw TypeError on access.
-            // Only strict-mode functions throw; non-strict return null.
+            // Per ES spec §10.2.4 AddRestrictedFunctionProperties: strict-mode
+            // functions have poisoned `caller` and `arguments` accessors that
+            // throw TypeError on read. Reified closures carry an `is_strict`
+            // flag directly; for nested bytecode functions we fall back to
+            // the caller's current strictness as a proxy (function bodies
+            // declared inside a strict script are strict).
+            let mut is_strict_user_fn = false;
             if func_idx >= CLOSURE_PTR_THRESHOLD {
-                let func_ptr = func_idx as *const ParsedFunction;
-                let func = unsafe { &*func_ptr };
-                if func.is_strict {
-                    return Err(JsError::Type(
-                        "'caller', 'callee', and 'arguments' properties may not be accessed on \
-                         strict mode functions or the arguments objects for calls to them"
-                            .to_owned(),
-                    ));
-                }
+                let func = unsafe { resolve_closure_func(func_idx) };
+                is_strict_user_fn = func.is_strict && !func.is_arrow;
+            } else if func_idx < BUILTIN_FN_MARKER && extract_method_id_from_idx(func_idx).is_none()
+            {
+                // Inherit the enclosing frame's strictness: script-level
+                // functions inside a `"use strict"` file share that flag.
+                is_strict_user_fn = state.is_strict;
             }
-            // Non-strict or builtin: return null (legacy .caller/.arguments)
+            if is_strict_user_fn {
+                return Err(JsError::Type(
+                    "'caller', 'callee', and 'arguments' properties may not be accessed on strict \
+                     mode functions or the arguments objects for calls to them"
+                        .to_owned(),
+                ));
+            }
             Ok(JsValue::NULL)
         }
         _ => Ok(JsValue::UNDEFINED),
@@ -3212,6 +3405,14 @@ fn exec_set_prop(
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &JsObject = unsafe { &*obj_ptr.cast::<JsObject>() };
+        // Restricted `caller` / `arguments` on bound functions (spec §10.2.4).
+        if (name == "caller" || name == "arguments")
+            && obj.has_own_property_by_name("$$bound_target")
+        {
+            return Err(JsError::Type(format!(
+                "'{name}' property of bound function may not be accessed"
+            )));
+        }
         // Proxy object: dispatch via `set` trap.
         if obj.has_own_property_by_name(PROXY_TARGET) {
             let ok = proxy_set(obj_val, &name, val, obj_val, state, ctx, runtime)?;
@@ -3275,6 +3476,20 @@ fn exec_set_prop(
         }
         // Reify function values so they survive context switches.
         let val = reify_func_value(val, state);
+        // Array `[[Set]]` of "length" runs ArraySetLength per spec §10.4.2.4:
+        // when the new length is smaller than the current length, truncate
+        // by deleting every indexed property `i` with `i >= new_len`.
+        // Non-configurable entries abort the shrink at their index (we
+        // already set length to the last successfully-removable + 1).
+        if obj.class_id() == rjs_core::CLASS_ARRAY && name == "length" {
+            array_set_length(obj, val, state.is_strict)?;
+            if obj_val.as_ptr() == state.this_val.as_ptr() && state.this_val.is_object() {
+                let globals = unsafe { &mut *state.globals };
+                globals.insert(name, val);
+            }
+            state.stack.push(val);
+            return Ok(());
+        }
         obj.set_property_by_name(name.clone(), val);
         // If setting on the global `this`, also sync to the globals HashMap
         // so that global variable lookups find the property.
@@ -3800,8 +4015,33 @@ fn to_primitive_hint(
                 return Ok(result);
             }
         }
-        // Default: return function's toString representation
-        return Ok(make_string_value("function() { [native code] }"));
+        // Default: return the function's preserved source text if we have
+        // one, otherwise fall back to a synthetic `function <name>() { [native
+        // code] }` rendition.
+        if func_idx >= CLOSURE_PTR_THRESHOLD {
+            let func = unsafe { resolve_closure_func(func_idx) };
+            if !func.source_text.is_empty() {
+                return Ok(make_string_value(&func.source_text));
+            }
+            return Ok(make_string_value(&format_native_function(&func.name)));
+        }
+        if func_idx >= BUILTIN_FN_MARKER {
+            let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            let name = builtin_constructor_name(builtin_id);
+            return Ok(make_string_value(&format_native_function(name)));
+        }
+        if let Some(mid) = extract_method_id_from_idx(func_idx) {
+            let (name, _) = methods::method_info(mid);
+            return Ok(make_string_value(&format_native_function(name)));
+        }
+        if func_idx < state.functions.len() {
+            let func = &state.functions[func_idx];
+            if !func.source_text.is_empty() {
+                return Ok(make_string_value(&func.source_text));
+            }
+            return Ok(make_string_value(&format_native_function(&func.name)));
+        }
+        return Ok(make_string_value(&format_native_function("")));
     }
     // Wrapper objects (e.g. new Number(42)) — unwrap the inner primitive.
     if let Some(prim) = get_primitive_value(val) {
@@ -4458,14 +4698,44 @@ fn exec_comparison(
 /// Without full prototype chains, we use class IDs and builtin markers to
 /// determine the result. All objects are instances of Object. Error objects
 /// are checked against their `$$error_type` marker.
-fn exec_instanceof(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_instanceof(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let rhs = stack_pop(&mut state.stack)?;
     let lhs = stack_pop(&mut state.stack)?;
+
+    // 1. Check Symbol.hasInstance on rhs: if defined and callable, invoke it with lhs and return
+    //    ToBoolean(result). Spec 13.10.2 step 2.
+    if rhs.is_object()
+        && let Some(obj) = obj_ref(rhs)
+    {
+        let key = format!("@@symbol_{SYM_HAS_INSTANCE}");
+        if let Some(has_inst_fn) = obj.get_property_by_name(&key)
+            && !has_inst_fn.is_undefined()
+            && is_callable(has_inst_fn)
+        {
+            let result = invoke_callable(has_inst_fn, rhs, &[lhs], state, ctx, runtime)?;
+            state.stack.push(JsValue::new_bool(is_truthy(result)));
+            return Ok(());
+        }
+        if let Some((getter, _)) = obj.get_accessor(&key)
+            && !getter.is_undefined()
+        {
+            let method = invoke_callable(getter, rhs, &[], state, ctx, runtime)?;
+            if is_callable(method) {
+                let result = invoke_callable(method, rhs, &[lhs], state, ctx, runtime)?;
+                state.stack.push(JsValue::new_bool(is_truthy(result)));
+                return Ok(());
+            }
+        }
+    }
 
     // Class constructor objects are stored as regular objects with $$class_func_ptr.
     // Bound functions have $$bound_target.
     // Reified closures are objects with $$closure_func_ptr.
-    let is_callable = rhs.tag() == JsTag::FunctionBytecode as i32
+    let is_callable_rhs = rhs.tag() == JsTag::FunctionBytecode as i32
         || (rhs.is_object()
             && rhs.as_ptr().is_some_and(|p| {
                 let obj: &JsObject = unsafe { &*p.cast::<JsObject>() };
@@ -4474,7 +4744,7 @@ fn exec_instanceof(state: &mut VmState<'_>) -> Result<(), JsError> {
                     || obj.has_own_property_by_name("$$closure_func_ptr")
             }));
 
-    if !is_callable {
+    if !is_callable_rhs {
         return Err(JsError::Type(
             "right-hand side of 'instanceof' is not callable".into(),
         ));
@@ -4770,7 +5040,7 @@ fn exec_in(
     let obj_val = stack_pop(&mut state.stack)?;
     let key = stack_pop(&mut state.stack)?;
 
-    let name = js_value_to_property_key(key);
+    let name = to_property_key(key, state, ctx, runtime)?;
 
     if obj_val.is_object() {
         let obj_ptr = obj_val
@@ -4967,6 +5237,9 @@ fn exec_typeof(state: &mut VmState<'_>) -> Result<(), JsError> {
                     // Internal callable helper objects: executor, resolvers,
                     // combinator handlers — observable to user code as
                     // functions (e.g. `typeof executor === 'function'`).
+                    "function"
+                } else if obj.has_own_property_by_name("$$function_proto_proxy") {
+                    // %Function.prototype% is itself a callable built-in.
                     "function"
                 } else {
                     "object"
@@ -5586,6 +5859,12 @@ fn dispatch_any_callable(
             state.stack.push(result);
             return Ok(());
         }
+        // `%Function.prototype%` returns `undefined` for any call.
+        if obj.has_own_property_by_name("$$function_proto_proxy") {
+            state.stack.push(JsValue::UNDEFINED);
+            state.last_prop_receiver = JsValue::UNDEFINED;
+            return Ok(());
+        }
     }
 
     // Check for bound method dispatch.
@@ -5708,6 +5987,13 @@ fn exec_call(
                 resolve_bound_callable(func_val, JsValue::UNDEFINED, &args, runtime)?;
             let result = invoke_callable(target, bound_this, &full_args, state, ctx, runtime)?;
             state.stack.push(result);
+            return Ok(());
+        }
+        // `%Function.prototype%` is a callable built-in that returns `undefined`
+        // regardless of arguments (spec §20.2.3).
+        if obj.has_own_property_by_name("$$function_proto_proxy") {
+            state.stack.push(JsValue::UNDEFINED);
+            state.last_prop_receiver = JsValue::UNDEFINED;
             return Ok(());
         }
     }
@@ -6233,9 +6519,19 @@ fn dispatch_method(
     // receiver is a non-string object.  Per spec, step 2 of most String
     // prototype algorithms is `Let S = ? ToString(thisValue)`.  We call the
     // JS `toString` / `valueOf` methods so user-defined coercions take effect.
-    let receiver = if is_string_method(method_id) && !receiver.is_string() && receiver.is_object() {
-        let s = coerce_object_to_string(receiver, state, ctx, runtime)?;
-        make_string_value(&s)
+    // Symbols throw TypeError (ToString rejects symbols).
+    let receiver = if is_string_method(method_id) && !receiver.is_string() {
+        if receiver.tag() == JsTag::Symbol as i32 {
+            return Err(JsError::Type(
+                "Cannot convert a Symbol value to a string".into(),
+            ));
+        }
+        if receiver.is_object() {
+            let s = coerce_object_to_string(receiver, state, ctx, runtime)?;
+            make_string_value(&s)
+        } else {
+            receiver
+        }
     } else {
         receiver
     };
@@ -6255,21 +6551,23 @@ fn dispatch_method(
         MethodId::ArrayMap => dispatch_array_map(receiver, args, state, ctx, runtime),
         MethodId::ArrayFilter => dispatch_array_filter(receiver, args, state, ctx, runtime),
         MethodId::ArrayForEach => dispatch_array_foreach(receiver, args, state, ctx, runtime),
-        MethodId::ArraySlice => dispatch_array_slice(runtime, receiver, args),
+        MethodId::ArraySlice => dispatch_array_slice(runtime, receiver, args, state, ctx),
         MethodId::ArrayShift => dispatch_array_shift(receiver),
         MethodId::ArrayUnshift => dispatch_array_unshift(receiver, args),
-        MethodId::ArraySplice => dispatch_array_splice(runtime, receiver, args),
+        MethodId::ArraySplice => dispatch_array_splice(runtime, receiver, args, state, ctx),
         MethodId::ArraySort => dispatch_array_sort(receiver, args, state, ctx, runtime),
         MethodId::ArrayReverse => dispatch_array_reverse(receiver),
-        MethodId::ArrayConcat => dispatch_array_concat(runtime, receiver, args),
+        MethodId::ArrayConcat => dispatch_array_concat(runtime, receiver, args, state, ctx),
         MethodId::ArrayEvery => dispatch_array_every(receiver, args, state, ctx, runtime),
         MethodId::ArraySome => dispatch_array_some(receiver, args, state, ctx, runtime),
         MethodId::ArrayReduce => dispatch_array_reduce(receiver, args, state, ctx, runtime),
         MethodId::ArrayReduceRight => {
             dispatch_array_reduce_right(receiver, args, state, ctx, runtime)
         }
-        MethodId::ArrayFill => dispatch_array_fill(receiver, args),
-        MethodId::ArrayCopyWithin => dispatch_array_copy_within(receiver, args),
+        MethodId::ArrayFill => dispatch_array_fill(receiver, args, state, ctx, runtime),
+        MethodId::ArrayCopyWithin => {
+            dispatch_array_copy_within(receiver, args, state, ctx, runtime)
+        }
         MethodId::ArrayLastIndexOf => {
             dispatch_array_last_index_of(receiver, args, state, ctx, runtime)
         }
@@ -6283,9 +6581,9 @@ fn dispatch_method(
         MethodId::ArrayToReversed => dispatch_array_to_reversed(runtime, receiver),
         MethodId::ArrayToSpliced => dispatch_array_to_spliced(runtime, receiver, args),
         MethodId::ArrayWith => dispatch_array_with(runtime, receiver, args),
-        MethodId::ArrayFlat => dispatch_array_flat(runtime, receiver, args),
+        MethodId::ArrayFlat => dispatch_array_flat(runtime, receiver, args, state, ctx),
         MethodId::ArrayFlatMap => dispatch_array_flat_map(runtime, receiver, args, state, ctx),
-        MethodId::ArrayAt => dispatch_array_at(receiver, args),
+        MethodId::ArrayAt => dispatch_array_at(receiver, args, state, ctx, runtime),
         MethodId::ArrayToString => dispatch_array_to_string(receiver),
         MethodId::ArrayKeys => Ok(make_iterator_object(
             runtime,
@@ -6374,9 +6672,21 @@ fn dispatch_method(
             dispatch_object_prevent_extensions(args, state, ctx, runtime)
         }
         MethodId::ObjectIsExtensible => dispatch_object_is_extensible(args, state, ctx, runtime),
-        MethodId::ObjectFromEntries => dispatch_object_from_entries(runtime, args),
+        MethodId::ObjectFromEntries => dispatch_object_from_entries(runtime, args, state, ctx),
         MethodId::PropertyIsEnumerable => dispatch_property_is_enumerable(receiver, args),
         MethodId::IsPrototypeOf => dispatch_is_prototype_of(receiver, args),
+        MethodId::ObjectDefineGetter => {
+            dispatch_object_define_accessor(receiver, args, true, state, ctx, runtime)
+        }
+        MethodId::ObjectDefineSetter => {
+            dispatch_object_define_accessor(receiver, args, false, state, ctx, runtime)
+        }
+        MethodId::ObjectLookupGetter => {
+            dispatch_object_lookup_accessor(receiver, args, true, state, ctx, runtime)
+        }
+        MethodId::ObjectLookupSetter => {
+            dispatch_object_lookup_accessor(receiver, args, false, state, ctx, runtime)
+        }
         MethodId::ArrayIsArray => dispatch_array_is_array(args),
         MethodId::MathAbs => dispatch_math_unary(args, f64::abs),
         MethodId::MathFloor => dispatch_math_unary(args, f64::floor),
@@ -6421,10 +6731,14 @@ fn dispatch_method(
         MethodId::NumberParseFloat => {
             call_parse_float(args.first().copied().unwrap_or(JsValue::UNDEFINED))
         }
-        MethodId::NumberToFixed => dispatch_number_to_fixed(receiver, args),
+        MethodId::NumberToFixed => dispatch_number_to_fixed(receiver, args, state, ctx, runtime),
         MethodId::NumberToStringRadix => dispatch_number_to_string_radix(receiver, args),
-        MethodId::NumberToPrecision => dispatch_number_to_precision(receiver, args),
-        MethodId::NumberToExponential => dispatch_number_to_exponential(receiver, args),
+        MethodId::NumberToPrecision => {
+            dispatch_number_to_precision(receiver, args, state, ctx, runtime)
+        }
+        MethodId::NumberToExponential => {
+            dispatch_number_to_exponential(receiver, args, state, ctx, runtime)
+        }
         MethodId::StringFromCharCode => dispatch_string_from_char_code(args),
         MethodId::StringFromCodePoint => dispatch_string_from_code_point(args),
         MethodId::StringRaw => dispatch_string_raw(runtime, args),
@@ -6651,21 +6965,49 @@ fn dispatch_method(
         MethodId::DateGetUTCSeconds => dispatch_date_getter(receiver, 5, false),
         MethodId::DateGetUTCMilliseconds => dispatch_date_getter(receiver, 6, false),
         // Date instance setters (local)
-        MethodId::DateSetFullYear => dispatch_date_setter(receiver, 0, 3, true, args),
-        MethodId::DateSetMonth => dispatch_date_setter(receiver, 1, 3, true, args),
-        MethodId::DateSetDate => dispatch_date_setter(receiver, 2, 3, true, args),
-        MethodId::DateSetHours => dispatch_date_setter(receiver, 3, 7, true, args),
-        MethodId::DateSetMinutes => dispatch_date_setter(receiver, 4, 7, true, args),
-        MethodId::DateSetSeconds => dispatch_date_setter(receiver, 5, 7, true, args),
-        MethodId::DateSetMilliseconds => dispatch_date_setter(receiver, 6, 7, true, args),
+        MethodId::DateSetFullYear => {
+            dispatch_date_setter(receiver, 0, 3, true, args, state, ctx, runtime)
+        }
+        MethodId::DateSetMonth => {
+            dispatch_date_setter(receiver, 1, 3, true, args, state, ctx, runtime)
+        }
+        MethodId::DateSetDate => {
+            dispatch_date_setter(receiver, 2, 3, true, args, state, ctx, runtime)
+        }
+        MethodId::DateSetHours => {
+            dispatch_date_setter(receiver, 3, 7, true, args, state, ctx, runtime)
+        }
+        MethodId::DateSetMinutes => {
+            dispatch_date_setter(receiver, 4, 7, true, args, state, ctx, runtime)
+        }
+        MethodId::DateSetSeconds => {
+            dispatch_date_setter(receiver, 5, 7, true, args, state, ctx, runtime)
+        }
+        MethodId::DateSetMilliseconds => {
+            dispatch_date_setter(receiver, 6, 7, true, args, state, ctx, runtime)
+        }
         // Date instance setters (UTC)
-        MethodId::DateSetUTCFullYear => dispatch_date_setter(receiver, 0, 3, false, args),
-        MethodId::DateSetUTCMonth => dispatch_date_setter(receiver, 1, 3, false, args),
-        MethodId::DateSetUTCDate => dispatch_date_setter(receiver, 2, 3, false, args),
-        MethodId::DateSetUTCHours => dispatch_date_setter(receiver, 3, 7, false, args),
-        MethodId::DateSetUTCMinutes => dispatch_date_setter(receiver, 4, 7, false, args),
-        MethodId::DateSetUTCSeconds => dispatch_date_setter(receiver, 5, 7, false, args),
-        MethodId::DateSetUTCMilliseconds => dispatch_date_setter(receiver, 6, 7, false, args),
+        MethodId::DateSetUTCFullYear => {
+            dispatch_date_setter(receiver, 0, 3, false, args, state, ctx, runtime)
+        }
+        MethodId::DateSetUTCMonth => {
+            dispatch_date_setter(receiver, 1, 3, false, args, state, ctx, runtime)
+        }
+        MethodId::DateSetUTCDate => {
+            dispatch_date_setter(receiver, 2, 3, false, args, state, ctx, runtime)
+        }
+        MethodId::DateSetUTCHours => {
+            dispatch_date_setter(receiver, 3, 7, false, args, state, ctx, runtime)
+        }
+        MethodId::DateSetUTCMinutes => {
+            dispatch_date_setter(receiver, 4, 7, false, args, state, ctx, runtime)
+        }
+        MethodId::DateSetUTCSeconds => {
+            dispatch_date_setter(receiver, 5, 7, false, args, state, ctx, runtime)
+        }
+        MethodId::DateSetUTCMilliseconds => {
+            dispatch_date_setter(receiver, 6, 7, false, args, state, ctx, runtime)
+        }
         // Date other
         MethodId::DateGetTime => {
             let tv = get_date_time_value(receiver)?;
@@ -6722,7 +7064,7 @@ fn dispatch_method(
             crate::date::DatePart::Both,
             false,
         ),
-        MethodId::DateToJSON => dispatch_date_to_json(receiver),
+        MethodId::DateToJSON => dispatch_date_to_json(receiver, state, ctx, runtime),
         MethodId::DateToLocaleDateString => dispatch_date_format(
             receiver,
             crate::date::DateFmt::Locale,
@@ -6742,27 +7084,44 @@ fn dispatch_method(
             false,
         ),
         MethodId::DateToPrimitive => {
-            // [Symbol.toPrimitive](hint): "default"/"string" → toString, "number" → valueOf
-            let hint = to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
-            match hint.as_str() {
-                "number" | "integer" => {
-                    let tv = get_date_time_value(receiver)?;
-                    Ok(JsValue::new_float64(tv))
-                }
-                "string" | "default" => dispatch_date_format(
-                    receiver,
-                    crate::date::DateFmt::Local,
-                    crate::date::DatePart::Both,
-                    false,
-                ),
-                _ => Err(JsError::Type("invalid hint".into())),
+            // Spec §21.4.4.45 Date.prototype[@@toPrimitive](hint):
+            //   1. If Type(O) is not Object, throw TypeError.
+            //   2. If hint is "string"/"default" → tryFirst = "string". Else if hint is "number" →
+            //      tryFirst = "number". Else throw TypeError.
+            //   3. Return OrdinaryToPrimitive(O, tryFirst).
+            // Note: the algorithm does NOT require `O` to be a Date
+            // object, only an object. `Date.prototype[@@toPrimitive].
+            // call(plainObj, "default")` therefore invokes the object's
+            // own `toString` / `valueOf`.
+            if !receiver.is_object() {
+                return Err(JsError::Type(
+                    "Date.prototype[Symbol.toPrimitive] called on non-object".into(),
+                ));
             }
+            let hint_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+            if !hint_val.is_string() {
+                return Err(JsError::Type(
+                    "Date.prototype[Symbol.toPrimitive] hint must be a string".into(),
+                ));
+            }
+            let hint = methods::js_value_to_rust_string(hint_val);
+            let (first, second) = match hint.as_str() {
+                "string" | "default" => ("toString", "valueOf"),
+                "number" => ("valueOf", "toString"),
+                _ => {
+                    return Err(JsError::Type(format!(
+                        "Date.prototype[Symbol.toPrimitive]: invalid hint '{hint}'"
+                    )));
+                }
+            };
+            let obj = obj_ref(receiver).ok_or_else(|| JsError::Type("not an object".into()))?;
+            ordinary_to_primitive(receiver, obj, first, second, state, ctx, runtime)
         }
         // Function.prototype.call / apply / bind / toString
         MethodId::FunctionCall => dispatch_function_call(receiver, args, state, ctx, runtime),
         MethodId::FunctionApply => dispatch_function_apply(receiver, args, state, ctx, runtime),
         MethodId::FunctionBind => dispatch_function_bind(receiver, args, state, runtime),
-        MethodId::FunctionToString => dispatch_function_to_string(receiver),
+        MethodId::FunctionToString => dispatch_function_to_string(receiver, state),
         // JSON static methods
         MethodId::JsonParse => dispatch_json_parse(runtime, args, state, ctx),
         MethodId::JsonStringify => dispatch_json_stringify(runtime, args, state, ctx),
@@ -6865,7 +7224,239 @@ fn dispatch_method(
         MethodId::IteratorIdentity => Ok(receiver),
         // `get [Symbol.species]()` — returns `this`.
         MethodId::SpeciesGetter => Ok(receiver),
+        // `Function.prototype[Symbol.hasInstance](V)` — spec §20.2.3.6.
+        MethodId::FunctionHasInstance => dispatch_function_has_instance(receiver, args, state),
+        MethodId::RegExpFlagsGetter => dispatch_regexp_flags_getter(receiver, state, ctx, runtime),
+        MethodId::RegExpSourceGetter => dispatch_regexp_source_getter(receiver),
+        MethodId::RegExpGlobalGetter => dispatch_regexp_flag_getter(receiver, 'g'),
+        MethodId::RegExpIgnoreCaseGetter => dispatch_regexp_flag_getter(receiver, 'i'),
+        MethodId::RegExpMultilineGetter => dispatch_regexp_flag_getter(receiver, 'm'),
+        MethodId::RegExpDotAllGetter => dispatch_regexp_flag_getter(receiver, 's'),
+        MethodId::RegExpStickyGetter => dispatch_regexp_flag_getter(receiver, 'y'),
+        MethodId::RegExpUnicodeGetter => dispatch_regexp_flag_getter(receiver, 'u'),
+        MethodId::RegExpHasIndicesGetter => dispatch_regexp_flag_getter(receiver, 'd'),
+        MethodId::RegExpUnicodeSetsGetter => dispatch_regexp_flag_getter(receiver, 'v'),
+        MethodId::MapSizeGetter => dispatch_collection_size_getter(receiver, "$$map_data", true),
+        MethodId::SetSizeGetter => dispatch_collection_size_getter(receiver, "$$set_data", false),
+        MethodId::SymbolToPrimitive => dispatch_symbol_to_primitive(receiver),
     }
+}
+
+/// `Symbol.prototype[@@toPrimitive](hint)` — returns `thisSymbolValue(this)`
+/// per spec §20.4.3.5. Ignores the hint.
+fn dispatch_symbol_to_primitive(receiver: JsValue) -> Result<JsValue, JsError> {
+    if receiver.tag() == JsTag::Symbol as i32 {
+        return Ok(receiver);
+    }
+    if receiver.is_object()
+        && let Some(obj) = obj_ref(receiver)
+        && let Some(prim) = obj.get_own_property_by_name("$$primitive_value")
+        && prim.tag() == JsTag::Symbol as i32
+    {
+        return Ok(prim);
+    }
+    Err(JsError::Type(
+        "Symbol.prototype[Symbol.toPrimitive] called on non-Symbol".into(),
+    ))
+}
+
+/// `get Map.prototype.size` / `get Set.prototype.size` per spec §24.1.3.10
+/// / §24.2.3.9. Returns the count of live entries (for Map, entries are
+/// stored as `[k0, v0, k1, v1, ...]`, so the count is `length / 2`);
+/// throws `TypeError` if the receiver doesn't carry the appropriate
+/// internal data slot.
+fn dispatch_collection_size_getter(
+    receiver: JsValue,
+    data_key: &'static str,
+    halve: bool,
+) -> Result<JsValue, JsError> {
+    let Some(obj) = obj_ref(receiver) else {
+        return Err(JsError::Type("size getter called on non-object".into()));
+    };
+    let Some(entries) = obj.get_own_property_by_name(data_key) else {
+        return Err(JsError::Type(
+            "size getter called on incompatible receiver".into(),
+        ));
+    };
+    let entries_obj = obj_ref(entries).ok_or_else(|| JsError::Type("corrupt entries".into()))?;
+    #[allow(clippy::cast_possible_wrap)]
+    let len = methods::get_array_length(entries_obj);
+    let count = if halve { len / 2 } else { len };
+    Ok(JsValue::new_int(count))
+}
+
+/// Helper: true iff `obj` is `%RegExp.prototype%` itself. When the
+/// receiver of a RegExp prototype getter is the prototype itself the
+/// spec returns the default value rather than throwing.
+fn is_regexp_prototype(obj: &JsObject) -> bool {
+    obj.has_own_property_by_name("$$regexp_proto_proxy")
+}
+
+/// Helper: does `obj` carry a regexp `[[OriginalFlags]]` / `[[OriginalSource]]`
+/// slot? Real RegExp instances store `source` as an own data property
+/// alongside the compiled regex; we use the presence of the compiled
+/// regex marker as a proxy.
+fn has_regexp_internal_slots(obj: &JsObject) -> bool {
+    obj.has_own_property_by_name("$$regexp_compiled")
+}
+
+/// `get RegExp.prototype.<flag>` — per spec §22.2.6.*:
+/// 1. If `this` is not an object → TypeError.
+/// 2. If `this` has no `[[OriginalFlags]]` slot: a. If `this === %RegExp.prototype%` → return
+///    `undefined`. b. Else → TypeError.
+/// 3. Otherwise return whether the flag character is present.
+fn dispatch_regexp_flag_getter(receiver: JsValue, flag_char: char) -> Result<JsValue, JsError> {
+    let Some(obj) = obj_ref(receiver) else {
+        return Err(JsError::Type(format!(
+            "RegExp.prototype getter '{flag_char}' called on non-object"
+        )));
+    };
+    if !has_regexp_internal_slots(obj) {
+        if is_regexp_prototype(obj) {
+            return Ok(JsValue::UNDEFINED);
+        }
+        return Err(JsError::Type(format!(
+            "RegExp.prototype getter '{flag_char}' called on incompatible receiver"
+        )));
+    }
+    let flags = obj
+        .get_own_property_by_name("flags")
+        .filter(|v| v.is_string())
+        .map_or_else(String::new, methods::js_value_to_rust_string);
+    Ok(JsValue::new_bool(flags.contains(flag_char)))
+}
+
+/// `get RegExp.prototype.source` — same 1/2/3 as above; default value
+/// when `this === %RegExp.prototype%` is the spec-mandated `"(?:)"`.
+/// Also applies `EscapeRegExpPattern` per §22.2.6.10.1: empty source
+/// becomes `"(?:)"`, and line terminators / `/` are escaped so the
+/// return value round-trips through a regex literal.
+fn dispatch_regexp_source_getter(receiver: JsValue) -> Result<JsValue, JsError> {
+    let Some(obj) = obj_ref(receiver) else {
+        return Err(JsError::Type(
+            "RegExp.prototype.source called on non-object".into(),
+        ));
+    };
+    if !has_regexp_internal_slots(obj) {
+        if is_regexp_prototype(obj) {
+            return Ok(make_string_value("(?:)"));
+        }
+        return Err(JsError::Type(
+            "RegExp.prototype.source called on incompatible receiver".into(),
+        ));
+    }
+    // The instance's `source` is already escaped at construction time
+    // (see `create_regexp_object`), so we can return it directly.
+    Ok(obj
+        .get_own_property_by_name("source")
+        .filter(|v| v.is_string())
+        .unwrap_or_else(|| make_string_value("(?:)")))
+}
+
+/// `EscapeRegExpPattern ( P, F )` — §22.2.6.10.1. Produces a String that
+/// when parsed as a RegExp pattern yields the same matcher. Empty
+/// source → `"(?:)"`. Unescaped `/` (outside a character class) and
+/// bare line terminators are escaped so the result can be wrapped in a
+/// RegExp literal (`/` … `/F`) without changing the matched language.
+fn escape_regexp_pattern(src: &str) -> String {
+    if src.is_empty() {
+        return "(?:)".into();
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut chars = src.chars().peekable();
+    let mut in_class = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                // Preserve backslash-escaped sequences verbatim (e.g.
+                // `\/`, `\n`, `\[`), so we don't double-escape them.
+                out.push('\\');
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            }
+            '[' if !in_class => {
+                out.push('[');
+                in_class = true;
+            }
+            ']' if in_class => {
+                out.push(']');
+                in_class = false;
+            }
+            '/' if !in_class => out.push_str("\\/"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `get RegExp.prototype.flags` — composes the flag string from the
+/// individual boolean getters per spec §22.2.6.3 (so user overrides of a
+/// single flag getter still participate).
+fn dispatch_regexp_flags_getter(
+    receiver: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    if !receiver.is_object() {
+        return Err(JsError::Type(
+            "RegExp.prototype.flags called on non-object".into(),
+        ));
+    }
+    let Some(obj) = obj_ref(receiver) else {
+        return Ok(make_string_value(""));
+    };
+    // Unlike the individual getters, `flags` doesn't throw on a
+    // non-RegExp object — it just reads each flag via `Get(R, name)` and
+    // concatenates, so any object exposing the boolean flags works.
+    let mut out = String::with_capacity(8);
+    for (name, ch) in [
+        ("hasIndices", 'd'),
+        ("global", 'g'),
+        ("ignoreCase", 'i'),
+        ("multiline", 'm'),
+        ("dotAll", 's'),
+        ("unicode", 'u'),
+        ("unicodeSets", 'v'),
+        ("sticky", 'y'),
+    ] {
+        let val = get_object_property_with_accessors(obj, receiver, name, state, ctx, runtime)?;
+        if is_truthy(val) {
+            out.push(ch);
+        }
+    }
+    Ok(make_string_value(&out))
+}
+
+/// `Function.prototype[Symbol.hasInstance](V)` per spec §20.2.3.6. Performs
+/// `OrdinaryHasInstance(this, V)`: if `this` is not callable or `V` is not
+/// an object, returns `false`; otherwise walks `V`'s `[[Prototype]]` chain
+/// looking for `this.prototype`.
+fn dispatch_function_has_instance(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &VmState<'_>,
+) -> Result<JsValue, JsError> {
+    // Step 1: If IsCallable(F) is false, return false.
+    if !is_callable(receiver) {
+        return Ok(JsValue::FALSE);
+    }
+    let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !value.is_object() && value.tag() != JsTag::FunctionBytecode as i32 {
+        return Ok(JsValue::FALSE);
+    }
+    let rhs_builtin_id = extract_builtin_id(receiver);
+    Ok(JsValue::new_bool(instanceof_check(
+        value,
+        receiver,
+        rhs_builtin_id,
+        state.globals,
+    )))
 }
 
 /// `Function.prototype.call(thisArg, ...args)`
@@ -6878,6 +7469,12 @@ fn dispatch_function_call(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    // Spec §20.2.3.3 step 1: If IsCallable(func) is false, throw TypeError.
+    if !is_callable(receiver) {
+        return Err(JsError::Type(
+            "Function.prototype.call called on non-callable".into(),
+        ));
+    }
     let this_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let call_args = if args.len() > 1 { &args[1..] } else { &[] };
     // Resolve the actual callable from receiver (may be a bound function)
@@ -6897,15 +7494,51 @@ fn dispatch_function_apply(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    // Spec §20.2.3.1 step 1: If IsCallable(func) is false, throw TypeError.
+    if !is_callable(receiver) {
+        return Err(JsError::Type(
+            "Function.prototype.apply called on non-callable".into(),
+        ));
+    }
     let this_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let args_array = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let call_args = extract_apply_args(args_array);
+    let call_args = create_list_from_array_like(args_array, state, ctx, runtime)?;
     let (func, resolved_this, full_args) =
         resolve_bound_callable(receiver, this_arg, &call_args, runtime)?;
     invoke_callable(func, resolved_this, &full_args, state, ctx, runtime)
 }
 
-/// Extract arguments from the `argsArray` parameter of `Function.prototype.apply`.
+/// Spec `CreateListFromArrayLike(obj)` — returns the indexed elements of an
+/// object-with-length. `null` / `undefined` produce an empty list. Any other
+/// non-object throws `TypeError`. Accessor getters on `length` and indexed
+/// slots are honored; abrupt completions propagate.
+fn create_list_from_array_like(
+    args_array: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<Vec<JsValue>, JsError> {
+    if args_array.is_null_or_undefined() {
+        return Ok(Vec::new());
+    }
+    if !args_array.is_object() {
+        return Err(JsError::Type(
+            "CreateListFromArrayLike called on non-object".into(),
+        ));
+    }
+    let Some(ptr) = args_array.as_ptr() else {
+        return Ok(Vec::new());
+    };
+    // SAFETY: pointer obtained from an object value.
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    collect_array_elements_with_accessors(obj, args_array, state, ctx, runtime)
+}
+
+/// Relaxed variant of `CreateListFromArrayLike` used by the compiled-spread
+/// call-method path (`Op::CallMethodSpread`). Unlike `apply`, the spread
+/// opcode passes an already-constructed, dense array produced by the
+/// compiler's spread collection sequence, so it never encounters primitives
+/// and the spec's `TypeError`-on-non-object branch is unreachable here.
 fn extract_apply_args(args_array: JsValue) -> Vec<JsValue> {
     if args_array.is_null_or_undefined() {
         return Vec::new();
@@ -6954,8 +7587,13 @@ fn dispatch_function_bind(
 fn callable_name_and_length(target: JsValue, state: &VmState<'_>) -> (String, i32) {
     if target.tag() == JsTag::FunctionBytecode as i32 {
         let idx = target.as_ptr().map_or(0, |p| p as usize);
-        let name_v = resolve_function_name(idx, state);
-        let len_v = resolve_function_length(idx, state);
+        // Check user-defined overrides in the globals side-channel first so
+        // that `Object.defineProperty(f, 'name', {value:'x'})` is honored.
+        let globals = unsafe { &*state.globals };
+        let name_override = globals.get(&format!("$$func_prop:{idx}:name")).copied();
+        let length_override = globals.get(&format!("$$func_prop:{idx}:length")).copied();
+        let name_v = name_override.unwrap_or_else(|| resolve_function_name(idx, state));
+        let len_v = length_override.unwrap_or_else(|| resolve_function_length(idx, state));
         let name = if name_v.is_string() {
             methods::js_value_to_rust_string(name_v)
         } else {
@@ -7084,39 +7722,76 @@ fn resolve_bound_callable(
 }
 
 /// `Function.prototype.toString()`
-fn dispatch_function_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
-    // ECMAScript `Function.prototype.toString` requires us to return a string
-    // that "parses as a function declaration". We don't retain the original
-    // source text, so we synthesise a representation that includes the actual
-    // function name when known. Tests usually only inspect that the result
-    // contains "function" and the name.
+fn dispatch_function_to_string(receiver: JsValue, state: &VmState<'_>) -> Result<JsValue, JsError> {
+    // Spec §20.2.3.5: `Function.prototype.toString` throws TypeError when
+    // invoked on a value that is not a function object.
+    if !is_callable(receiver) {
+        return Err(JsError::Type(
+            "Function.prototype.toString requires a callable this".into(),
+        ));
+    }
+
     if receiver.tag() == JsTag::FunctionBytecode as i32 {
         let func_idx = receiver.as_ptr().map_or(0, |p| p as usize);
 
-        // Closure-pointer encoded function values.
         if func_idx >= CLOSURE_PTR_THRESHOLD {
-            // SAFETY: closure-marker pointers come from reify_func_value.
             let func = unsafe { resolve_closure_func(func_idx) };
+            if !func.source_text.is_empty() {
+                return Ok(make_string_value(&func.source_text));
+            }
             return Ok(make_string_value(&format_native_function(&func.name)));
         }
-        // Built-in constructors / namespaces.
         if func_idx >= BUILTIN_FN_MARKER {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             let name = builtin_constructor_name(builtin_id);
             return Ok(make_string_value(&format_native_function(name)));
         }
-        // Bound built-in methods.
         if let Some(mid) = extract_method_id_from_idx(func_idx) {
             let (name, _) = methods::method_info(mid);
             return Ok(make_string_value(&format_native_function(name)));
         }
+        if func_idx < state.functions.len() {
+            let func = &state.functions[func_idx];
+            if !func.source_text.is_empty() {
+                return Ok(make_string_value(&func.source_text));
+            }
+            return Ok(make_string_value(&format_native_function(&func.name)));
+        }
     }
 
-    // Object with a hidden function pointer (closures, classes, bound).
     if receiver.is_object()
         && let Some(ptr) = receiver.as_ptr()
     {
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        // Bound function: synthesize the standard "function BoundFoo() { [native code] }"
+        // rendition that all engines produce for bound wrappers.
+        if obj.has_own_property_by_name("$$bound_target") {
+            let name = obj
+                .get_own_property_by_name("name")
+                .filter(|v| v.is_string())
+                .map(methods::js_value_to_rust_string)
+                .unwrap_or_else(|| "".into());
+            return Ok(make_string_value(&format_native_function(&name)));
+        }
+        // Proxy: fall back to synthetic rendition.
+        if obj.has_own_property_by_name(PROXY_TARGET) {
+            return Ok(make_string_value(&format_native_function("")));
+        }
+        // User-defined class constructor: emit `class ClassName { ... }` using
+        // the preserved source text when available.
+        if let Some(src_val) = obj.get_own_property_by_name("$$class_source")
+            && src_val.is_string()
+        {
+            return Ok(src_val);
+        }
+        if let Some(func_ptr_val) = obj.get_own_property_by_name("$$class_func_ptr")
+            && let Some(raw_ptr) = func_ptr_val.as_ptr()
+        {
+            let func: &ParsedFunction = unsafe { &*raw_ptr.cast::<ParsedFunction>() };
+            if !func.source_text.is_empty() {
+                return Ok(make_string_value(&func.source_text));
+            }
+        }
         if let Some(name_val) = obj.get_own_property_by_name("name")
             && name_val.is_string()
         {
@@ -7131,6 +7806,11 @@ fn dispatch_function_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
 
 /// Render `function NAME() { [native code] }` (or anonymous form when blank).
 fn format_native_function(name: &str) -> String {
+    // `function.name` may legally contain non-identifier characters
+    // (e.g. `"bound "` from `Function.prototype.bind`), but the
+    // `NativeFunction` grammar embedded in `Function.prototype.toString`
+    // requires an `IdentifierName` — so trim trailing whitespace.
+    let name = name.trim_end();
     if name.is_empty() {
         "function () { [native code] }".to_owned()
     } else {
@@ -9012,15 +9692,26 @@ fn dispatch_date_getter(
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_date_setter(
     receiver: JsValue,
     first_field: usize,
     end_field: usize,
     is_local: bool,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let tv = get_date_time_value(receiver)?;
-    let nums: Vec<f64> = args.iter().map(|a| to_number(*a)).collect();
+    // Per spec, each setXxx reads `this`'s [[DateValue]] once, then coerces
+    // its arguments left-to-right via `ToNumber` — which invokes user
+    // `valueOf` / `Symbol.toPrimitive` on object arguments. Abrupt
+    // completions from these coercions propagate before the write.
+    let mut nums: Vec<f64> = Vec::with_capacity(args.len());
+    for arg in args {
+        nums.push(js_to_number(*arg, state, ctx, runtime)?);
+    }
     let new_tv = crate::date::set_fields(tv, first_field, end_field, is_local, &nums);
     set_date_time_value(receiver, new_tv)?;
     Ok(JsValue::new_float64(new_tv))
@@ -9045,15 +9736,44 @@ fn dispatch_date_format(
     }
 }
 
-fn dispatch_date_to_json(receiver: JsValue) -> Result<JsValue, JsError> {
-    let tv = get_date_time_value(receiver)?;
-    if tv.is_nan() || tv.is_infinite() {
+fn dispatch_date_to_json(
+    receiver: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Spec §21.4.4.37 Date.prototype.toJSON ( key ):
+    //   1. Let O be ? ToObject(this value).
+    //   2. Let tv be ? ToPrimitive(O, number).
+    //   3. If tv is a Number and tv is not finite, return null.
+    //   4. Return ? Invoke(O, "toISOString").
+    // This algorithm does *not* require the receiver to be a Date — it
+    // just needs `toISOString` to be callable on it.
+    if receiver.is_null_or_undefined() {
+        return Err(JsError::Type(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let o = if receiver.is_object() {
+        receiver
+    } else {
+        to_object_value(runtime, receiver)?
+    };
+    let tv = to_primitive_hint(o, "number", state, ctx, runtime)?;
+    if let Some(f) = tv.as_float64()
+        && !f.is_finite()
+    {
         return Ok(JsValue::NULL);
     }
-    match crate::date::format_date(tv, crate::date::DateFmt::Iso, crate::date::DatePart::Both) {
-        Some(s) => Ok(make_string_value(&s)),
-        None => Ok(JsValue::NULL),
+    // `Invoke(O, "toISOString", « »)`: look up toISOString via the
+    // prototype chain and call it with `this = O`.
+    let iso = get_own_or_inherited_prop(o, "toISOString", state, ctx, runtime)?;
+    if !is_callable(iso) {
+        return Err(JsError::Type(
+            "Date.prototype.toJSON: toISOString is not callable".into(),
+        ));
     }
+    invoke_callable(iso, o, &[], state, ctx, runtime)
 }
 
 // -- toString / valueOf / hasOwnProperty --
@@ -9081,6 +9801,9 @@ fn dispatch_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
     }
     if receiver.is_symbol() {
         return Ok(make_string_value("[object Symbol]"));
+    }
+    if receiver.is_big_int() {
+        return Ok(make_string_value("[object BigInt]"));
     }
     // Handle built-in namespace objects (Math, JSON, etc.) that are stored
     // as BuiltinFn values rather than real JsObject instances.
@@ -9111,41 +9834,15 @@ fn dispatch_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
         }
 
         // Object.prototype.toString returns "[object Type]" based on class
+        // Per ECMAScript §20.1.3.6, only these internal slots contribute to
+        // `builtinTag`. All other types (Map, Set, WeakMap, Promise,
+        // TypedArray, ArrayBuffer, DataView, RegExp-from-subclass, ...) fall
+        // back to `"Object"`; user code relies on `Symbol.toStringTag` on the
+        // prototype for their rendering, and deleting that tag should return
+        // `"[object Object]"`.
         let class = obj.class_id();
         let tag = if class == rjs_core::CLASS_ARRAY {
             "Array"
-        } else if class == rjs_core::CLASS_DATE {
-            "Date"
-        } else if class == rjs_core::CLASS_REGEXP {
-            "RegExp"
-        } else if class == rjs_core::CLASS_STRING {
-            "String"
-        } else if class == rjs_core::CLASS_NUMBER {
-            "Number"
-        } else if class == rjs_core::CLASS_BOOLEAN {
-            "Boolean"
-        } else if class == rjs_core::CLASS_ERROR {
-            "Error"
-        } else if obj.has_own_property_by_name("$$map_data") {
-            "Map"
-        } else if obj.has_own_property_by_name("$$set_data") {
-            "Set"
-        } else if obj.has_own_property_by_name("$$weakmap_data") {
-            "WeakMap"
-        } else if obj.has_own_property_by_name("$$weakset_data") {
-            "WeakSet"
-        } else if obj.has_own_property_by_name("$$weakref_target") {
-            "WeakRef"
-        } else if obj.has_own_property_by_name("$$promise_state")
-            || matches!(obj.data(), ObjectData::Promise(_))
-        {
-            "Promise"
-        } else if obj.has_own_property_by_name("$$is_typed_array") {
-            // TypedArray instances already set @@toStringTag explicitly,
-            // but if the user removed it we still want a sensible default.
-            "Object"
-        } else if obj.buffer_data().is_some() {
-            "ArrayBuffer"
         } else if obj.has_own_property_by_name("$$is_arguments") {
             "Arguments"
         } else if obj.has_own_property_by_name("$$closure_func_ptr")
@@ -9153,6 +9850,18 @@ fn dispatch_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
             || obj.has_own_property_by_name("$$bound_target")
         {
             "Function"
+        } else if class == rjs_core::CLASS_ERROR {
+            "Error"
+        } else if class == rjs_core::CLASS_BOOLEAN {
+            "Boolean"
+        } else if class == rjs_core::CLASS_NUMBER {
+            "Number"
+        } else if class == rjs_core::CLASS_STRING {
+            "String"
+        } else if class == rjs_core::CLASS_DATE {
+            "Date"
+        } else if class == rjs_core::CLASS_REGEXP {
+            "RegExp"
         } else {
             "Object"
         };
@@ -9277,7 +9986,42 @@ fn dispatch_has_own_property(receiver: JsValue, args: &[JsValue]) -> Result<JsVa
 
 fn dispatch_array_push(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
     let obj = receiver_as_object_mut(receiver)?;
-    let mut len = get_array_length(obj);
+    // Read raw length; if it's +Infinity and args are non-empty, push must
+    // throw TypeError (spec §23.1.3.23 step 5).
+    let raw = obj
+        .get_property_by_name("length")
+        .unwrap_or(JsValue::UNDEFINED);
+    let raw_num = if let Some(i) = raw.as_int() {
+        f64::from(i)
+    } else if let Some(f) = raw.as_float64() {
+        f
+    } else if let Some(b) = raw.as_bool() {
+        f64::from(u8::from(b))
+    } else if raw.is_null() {
+        0.0
+    } else if raw.is_undefined() {
+        f64::NAN
+    } else if raw.is_string() {
+        let s = methods::js_value_to_rust_string(raw);
+        s.trim().parse::<f64>().unwrap_or(f64::NAN)
+    } else {
+        0.0
+    };
+    let base_len = methods::to_length_i32(raw_num);
+    if raw_num.is_infinite() && raw_num > 0.0 && !args.is_empty() {
+        return Err(JsError::Type(
+            "Invalid array length (would exceed Number.MAX_SAFE_INTEGER)".into(),
+        ));
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let arg_count = args.len() as i64;
+    let new_len = i64::from(base_len) + arg_count;
+    if new_len > 0x1F_FFFF_FFFF_FFFF_i64 {
+        return Err(JsError::Type(
+            "Invalid array length (would exceed Number.MAX_SAFE_INTEGER)".into(),
+        ));
+    }
+    let mut len = base_len;
     for arg in args {
         obj.set_property_by_name(len.to_string(), *arg);
         len = len.saturating_add(1);
@@ -9290,12 +10034,15 @@ fn dispatch_array_pop(receiver: JsValue) -> Result<JsValue, JsError> {
     let obj = receiver_as_object_mut(receiver)?;
     let len = get_array_length(obj);
     if len == 0 {
+        obj.set_property_by_name("length".to_owned(), JsValue::new_int(0));
         return Ok(JsValue::UNDEFINED);
     }
     let last_key = (len - 1).to_string();
     let val = obj
         .get_own_property_by_name(&last_key)
         .unwrap_or(JsValue::UNDEFINED);
+    // Per spec, pop() deletes the last element and shrinks `length`.
+    obj.remove_data_property(&last_key);
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(len - 1));
     Ok(val)
 }
@@ -9346,7 +10093,7 @@ fn dispatch_array_index_of(
     }
     let len = raw_len.max(0);
     let from_index = if args.len() >= 2 {
-        let raw = value_to_number(args[1]);
+        let raw = js_to_number(args[1], state, ctx, runtime)?;
         if raw.is_nan() {
             0
         } else {
@@ -9409,7 +10156,7 @@ fn dispatch_array_includes(
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let len = elements.len() as i32;
     let from_index = if args.len() >= 2 {
-        let raw = value_to_number(args[1]);
+        let raw = js_to_number(args[1], state, ctx, runtime)?;
         if raw.is_nan() {
             0
         } else {
@@ -9441,29 +10188,43 @@ fn dispatch_array_slice(
     runtime: &mut JsRuntime,
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements(obj);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let len = elements.len() as i32;
+    let len = array_species_length_checked(obj, receiver, state, ctx, runtime)?;
 
     let start_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let start_raw = if start_arg.is_undefined() {
         0.0
     } else {
-        value_to_number(start_arg)
+        js_to_number(start_arg, state, ctx, runtime)?
     };
     let end_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let end_raw = if end_arg.is_undefined() {
         f64::from(len)
     } else {
-        value_to_number(end_arg)
+        js_to_number(end_arg, state, ctx, runtime)?
     };
 
     let start = normalize_array_index(start_raw, len);
     let end = normalize_array_index(end_raw, len);
+    let count = end.saturating_sub(start);
 
-    build_array_from_slice(runtime, &elements, start, end)
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let result = array_species_create(receiver, count as i32, state, ctx, runtime)?;
+
+    let mut n: i64 = 0;
+    for k in start..end {
+        let key = k.to_string();
+        if obj.has_property_by_name(&key) {
+            let v = get_object_property_with_accessors(obj, receiver, &key, state, ctx, runtime)?;
+            set_indexed_property(result, n, v)?;
+        }
+        n += 1;
+    }
+    set_array_length_property(result, n)?;
+    Ok(result)
 }
 
 /// Per ES spec, validate that the callback argument is callable.
@@ -9486,31 +10247,34 @@ fn dispatch_array_map(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    // Spec §23.1.3.19: Let O = ToObject(this), Let len = ? LengthOfArrayLike(O);
+    // Then ArraySpeciesCreate(O, len) — which throws RangeError if the
+    // length can't be round-tripped through ArrayCreate (>2^32-1 for
+    // non-Array receivers where the constructor validates the length).
+    let obj = receiver_as_object(receiver)?;
+    let len = array_species_length_checked(obj, receiver, state, ctx, runtime)?;
     let callback = require_callable_callback(args)?;
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let obj = receiver_as_object(receiver)?;
-    let (len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
 
-    // map creates a result array of the same length; holes stay as holes
-    let mut results = Vec::with_capacity(len);
-    for (i, elem) in elements.iter().enumerate() {
-        if let Some(val) = elem {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let idx_val = JsValue::new_int(i as i32);
-            let result = call_js_function_with_this(
+    let result = array_species_create(receiver, len, state, ctx, runtime)?;
+    for k in 0..len {
+        let key = k.to_string();
+        if obj.has_property_by_name(&key) {
+            let val = get_object_property_with_accessors(obj, receiver, &key, state, ctx, runtime)?;
+            let idx_val = JsValue::new_int(k);
+            let mapped = call_js_function_with_this(
                 callback,
                 this_arg,
-                &[*val, idx_val, receiver],
+                &[val, idx_val, receiver],
                 state,
                 ctx,
                 runtime,
             )?;
-            results.push(result);
-        } else {
-            results.push(JsValue::UNDEFINED);
+            set_indexed_property(result, i64::from(k), mapped)?;
         }
     }
-    Ok(build_array_from_vec(runtime, &results))
+    set_array_length_property(result, i64::from(len))?;
+    Ok(result)
 }
 
 fn dispatch_array_filter(
@@ -9520,30 +10284,34 @@ fn dispatch_array_filter(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    let obj = receiver_as_object(receiver)?;
+    let len = array_species_length_checked(obj, receiver, state, ctx, runtime)?;
     let callback = require_callable_callback(args)?;
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let obj = receiver_as_object(receiver)?;
-    let (_len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
 
-    let mut results = Vec::new();
-    for (i, elem) in elements.iter().enumerate() {
-        if let Some(val) = elem {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let idx_val = JsValue::new_int(i as i32);
-            let result = call_js_function_with_this(
+    let result = array_species_create(receiver, 0, state, ctx, runtime)?;
+    let mut to: i64 = 0;
+    for k in 0..len {
+        let key = k.to_string();
+        if obj.has_property_by_name(&key) {
+            let val = get_object_property_with_accessors(obj, receiver, &key, state, ctx, runtime)?;
+            let idx_val = JsValue::new_int(k);
+            let sel = call_js_function_with_this(
                 callback,
                 this_arg,
-                &[*val, idx_val, receiver],
+                &[val, idx_val, receiver],
                 state,
                 ctx,
                 runtime,
             )?;
-            if is_truthy(result) {
-                results.push(*val);
+            if is_truthy(sel) {
+                set_indexed_property(result, to, val)?;
+                to += 1;
             }
         }
     }
-    Ok(build_array_from_vec(runtime, &results))
+    set_array_length_property(result, to)?;
+    Ok(result)
 }
 
 fn dispatch_array_foreach(
@@ -9553,24 +10321,26 @@ fn dispatch_array_foreach(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    let obj = receiver_as_object(receiver)?;
+    let len = get_array_length_with_accessors(obj, receiver, state, ctx, runtime)?;
     let callback = require_callable_callback(args)?;
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let obj = receiver_as_object(receiver)?;
-    let (_len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
 
-    for (i, elem) in elements.iter().enumerate() {
-        if let Some(val) = elem {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let idx_val = JsValue::new_int(i as i32);
-            call_js_function_with_this(
-                callback,
-                this_arg,
-                &[*val, idx_val, receiver],
-                state,
-                ctx,
-                runtime,
-            )?;
+    for k in 0..len {
+        let key = k.to_string();
+        if !obj.has_property_by_name(&key) {
+            continue;
         }
+        let val = get_object_property_with_accessors(obj, receiver, &key, state, ctx, runtime)?;
+        let idx_val = JsValue::new_int(k);
+        call_js_function_with_this(
+            callback,
+            this_arg,
+            &[val, idx_val, receiver],
+            state,
+            ctx,
+            runtime,
+        )?;
     }
     Ok(JsValue::UNDEFINED)
 }
@@ -9581,18 +10351,27 @@ fn dispatch_array_shift(receiver: JsValue) -> Result<JsValue, JsError> {
     let obj = receiver_as_object_mut(receiver)?;
     let len = get_array_length(obj);
     if len == 0 {
+        obj.set_property_by_name("length".to_owned(), JsValue::new_int(0));
         return Ok(JsValue::UNDEFINED);
     }
     let first = obj
         .get_own_property_by_name("0")
         .unwrap_or(JsValue::UNDEFINED);
-    // Shift all elements down by one
+    // Shift all elements down by one, preserving sparseness (holes stay holes).
     for i in 1..len {
-        let val = obj
-            .get_own_property_by_name(&i.to_string())
-            .unwrap_or(JsValue::UNDEFINED);
-        obj.set_property_by_name((i - 1).to_string(), val);
+        let from = i.to_string();
+        let to = (i - 1).to_string();
+        if obj.has_own_property_by_name(&from) {
+            let val = obj
+                .get_own_property_by_name(&from)
+                .unwrap_or(JsValue::UNDEFINED);
+            obj.set_property_by_name(to, val);
+        } else {
+            obj.remove_data_property(&to);
+        }
     }
+    // Delete the last slot and shrink length.
+    obj.remove_data_property(&(len - 1).to_string());
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(len - 1));
     Ok(first)
 }
@@ -9622,12 +10401,20 @@ fn dispatch_array_splice(
     runtime: &mut JsRuntime,
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
-    let obj = receiver_as_object_mut(receiver)?;
-    let len = get_array_length(obj);
+    // Spec §23.1.3.28.
+    let obj = receiver_as_object(receiver)?;
+    let len = array_species_length_checked(obj, receiver, state, ctx, runtime)?;
 
-    // Parse start
-    let start_raw = args.first().copied().map_or(0.0, value_to_number);
+    // Parse relativeStart with spec ToIntegerOrInfinity semantics.
+    let start_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let start_raw = if start_arg.is_undefined() {
+        0.0
+    } else {
+        js_to_number(start_arg, state, ctx, runtime)?
+    };
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let start = if start_raw.is_nan() {
         0
@@ -9636,24 +10423,34 @@ fn dispatch_array_splice(
         if s < 0 { (len + s).max(0) } else { s.min(len) }
     };
 
-    // Parse delete count
-    let delete_count = if args.len() < 2 {
+    // Resolve deleteCount.
+    let delete_count = if args.is_empty() {
+        0
+    } else if args.len() < 2 {
         len - start
     } else {
-        let dc = args.get(1).copied().map_or(0.0, value_to_number);
+        let dc = js_to_number(args[1], state, ctx, runtime)?;
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let dc_i = (dc as i32).max(0).min(len - start);
         dc_i
     };
 
-    // Collect deleted elements
-    let mut deleted = Vec::with_capacity(delete_count as usize);
+    // Build the species-created result with deleted count and populate via
+    // CreateDataPropertyOrThrow-like Set.
+    let deleted = array_species_create(receiver, delete_count, state, ctx, runtime)?;
+    let obj_mut = receiver_as_object_mut(receiver)?;
+
+    let mut collected: Vec<JsValue> = Vec::with_capacity(delete_count.max(0) as usize);
     for i in 0..delete_count {
-        let val = obj
+        let v = obj_mut
             .get_own_property_by_name(&(start + i).to_string())
             .unwrap_or(JsValue::UNDEFINED);
-        deleted.push(val);
+        collected.push(v);
     }
+    for (i, v) in collected.iter().enumerate() {
+        set_indexed_property(deleted, i as i64, *v)?;
+    }
+    set_array_length_property(deleted, i64::from(delete_count))?;
 
     let items = if args.len() > 2 { &args[2..] } else { &[] };
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -9661,32 +10458,34 @@ fn dispatch_array_splice(
     let shift = item_count - delete_count;
 
     if shift > 0 {
-        // Move elements right to make room
         for i in (start + delete_count..len).rev() {
-            let val = obj
+            let val = obj_mut
                 .get_own_property_by_name(&i.to_string())
                 .unwrap_or(JsValue::UNDEFINED);
-            obj.set_property_by_name((i + shift).to_string(), val);
+            obj_mut.set_property_by_name((i + shift).to_string(), val);
         }
     } else if shift < 0 {
-        // Move elements left
         for i in (start + delete_count)..len {
-            let val = obj
+            let val = obj_mut
                 .get_own_property_by_name(&i.to_string())
                 .unwrap_or(JsValue::UNDEFINED);
-            obj.set_property_by_name((i + shift).to_string(), val);
+            obj_mut.set_property_by_name((i + shift).to_string(), val);
+        }
+        // Delete trailing entries after shift-left.
+        let new_len = len.saturating_add(shift);
+        for i in new_len..len {
+            obj_mut.remove_data_property(&i.to_string());
         }
     }
 
-    // Insert new items
     for (i, item) in items.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        obj.set_property_by_name((start + i as i32).to_string(), *item);
+        obj_mut.set_property_by_name((start + i as i32).to_string(), *item);
     }
 
     let new_len = len.saturating_add(shift);
-    obj.set_property_by_name("length".to_owned(), JsValue::new_int(new_len));
-    Ok(build_array_from_vec(runtime, &deleted))
+    obj_mut.set_property_by_name("length".to_owned(), JsValue::new_int(new_len));
+    Ok(deleted)
 }
 
 fn dispatch_array_sort(
@@ -9756,9 +10555,11 @@ fn array_sort_compare(
         return Ok(value_to_number(result));
     }
 
-    // Default: lexicographic (ToString)
-    let sa = value_to_string(a);
-    let sb = value_to_string(b);
+    // Default comparator: spec §23.1.3.30.1 steps 6–10. Let xString and
+    // yString be `? ToString(x)` and `? ToString(y)` (which go through
+    // ToPrimitive + toString/valueOf for objects).
+    let sa = js_to_string(a, state, ctx, runtime)?;
+    let sb = js_to_string(b, state, ctx, runtime)?;
     Ok(match sa.cmp(&sb) {
         std::cmp::Ordering::Less => -1.0,
         std::cmp::Ordering::Equal => 0.0,
@@ -9783,44 +10584,94 @@ fn dispatch_array_concat(
     runtime: &mut JsRuntime,
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
-    let obj = receiver_as_object(receiver)?;
-    // Spec §23.1.3.1: construct the result by iterating [O, ...args], and for
-    // each item, check IsConcatSpreadable. Arrays are spreadable by default;
-    // other objects may opt in via Symbol.isConcatSpreadable.
-    let mut result: Vec<JsValue> = Vec::new();
-    // First, the receiver O.
-    if is_concat_spreadable(obj) {
-        result.extend_from_slice(&collect_array_elements(obj));
-    } else {
-        result.push(receiver);
-    }
-    for arg in args {
-        if arg.is_object()
-            && let Some(arg_ptr) = arg.as_ptr()
-        {
-            let arg_obj: &JsObject = unsafe { &*arg_ptr.cast::<JsObject>() };
-            if is_concat_spreadable(arg_obj) {
-                result.extend_from_slice(&collect_array_elements(arg_obj));
-                continue;
+    // Step 1: O = ToObject(this). receiver_as_object does the validation.
+    let _ = receiver_as_object(receiver)?;
+    // Step 2: A = ArraySpeciesCreate(O, 0). Any abrupt completion propagates.
+    let result = array_species_create(receiver, 0, state, ctx, runtime)?;
+    let mut n: i64 = 0;
+
+    // Iterate [receiver, ...args], applying IsConcatSpreadable per §23.1.3.1.
+    let mut items: Vec<JsValue> = Vec::with_capacity(args.len() + 1);
+    items.push(receiver);
+    items.extend_from_slice(args);
+
+    for item in items {
+        if is_concat_spreadable_spec(item, state, ctx, runtime)? {
+            // Materialize FunctionBytecode receivers so their side-channel
+            // indexed properties become visible via `has_property_by_name`.
+            let (spread_val, item_obj) = if item.tag() == JsTag::FunctionBytecode as i32 {
+                let mv = materialize_func_as_object(item, state.globals, runtime);
+                let ptr = mv
+                    .as_ptr()
+                    .ok_or_else(|| JsError::Type("materialized function has no pointer".into()))?;
+                (mv, unsafe { &*ptr.cast::<JsObject>() })
+            } else {
+                let ptr = item
+                    .as_ptr()
+                    .ok_or_else(|| JsError::Type("spreadable item must be an object".into()))?;
+                (item, unsafe { &*ptr.cast::<JsObject>() })
+            };
+            let len = get_array_length_with_accessors(item_obj, spread_val, state, ctx, runtime)?;
+            if n + i64::from(len) > 0x1F_FFFF_FFFF_FFFF_i64 {
+                return Err(JsError::Type(
+                    "concat result length exceeds Number.MAX_SAFE_INTEGER".into(),
+                ));
             }
+            for k in 0..len {
+                let key = k.to_string();
+                if item_obj.has_property_by_name(&key) {
+                    let sub = get_object_property_with_accessors(
+                        item_obj, spread_val, &key, state, ctx, runtime,
+                    )?;
+                    set_indexed_property(result, n + i64::from(k), sub)?;
+                }
+            }
+            n += i64::from(len);
+        } else {
+            set_indexed_property(result, n, item)?;
+            n += 1;
         }
-        result.push(*arg);
     }
-    Ok(build_array_from_vec(runtime, &result))
+
+    set_array_length_property(result, n)?;
+    Ok(result)
 }
 
-/// Spec §23.1.3.1.1 IsConcatSpreadable: arrays are spreadable by default,
-/// and any object may opt in via `@@isConcatSpreadable`.
-fn is_concat_spreadable(obj: &JsObject) -> bool {
+/// Spec §23.1.3.1.1 IsConcatSpreadable — arrays are spreadable by default,
+/// and any object (including a function set with `@@isConcatSpreadable = true`)
+/// may opt in. Uses accessor-aware Get so user getters are observed (and
+/// propagate abrupt completions).
+fn is_concat_spreadable_spec(
+    item: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<bool, JsError> {
     let key = format!("@@symbol_{SYM_IS_CONCAT_SPREADABLE}");
-    if let Some(v) = obj.get_property_by_name(&key) {
-        if v.is_undefined() {
-            return obj.class_id() == rjs_core::CLASS_ARRAY;
+    if item.tag() == JsTag::FunctionBytecode as i32 {
+        // Functions live on the `$$func_prop:…` side channel. Only treated as
+        // spreadable when the user explicitly sets `@@isConcatSpreadable`.
+        let v = get_own_or_inherited_prop(item, &key, state, ctx, runtime)?;
+        if !v.is_undefined() {
+            return Ok(is_truthy(v));
         }
-        return is_truthy(v);
+        return Ok(false);
     }
-    obj.class_id() == rjs_core::CLASS_ARRAY
+    if !item.is_object() {
+        return Ok(false);
+    }
+    let Some(ptr) = item.as_ptr() else {
+        return Ok(false);
+    };
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let v = get_object_property_with_accessors(obj, item, &key, state, ctx, runtime)?;
+    if !v.is_undefined() {
+        return Ok(is_truthy(v));
+    }
+    Ok(obj.class_id() == rjs_core::CLASS_ARRAY)
 }
 
 fn dispatch_array_every(
@@ -9830,26 +10681,28 @@ fn dispatch_array_every(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    let obj = receiver_as_object(receiver)?;
+    let len = get_array_length_with_accessors(obj, receiver, state, ctx, runtime)?;
     let callback = require_callable_callback(args)?;
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let obj = receiver_as_object(receiver)?;
-    let (_len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
 
-    for (i, elem) in elements.iter().enumerate() {
-        if let Some(val) = elem {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let idx_val = JsValue::new_int(i as i32);
-            let result = call_js_function_with_this(
-                callback,
-                this_arg,
-                &[*val, idx_val, receiver],
-                state,
-                ctx,
-                runtime,
-            )?;
-            if !is_truthy(result) {
-                return Ok(JsValue::FALSE);
-            }
+    for k in 0..len {
+        let key = k.to_string();
+        if !obj.has_property_by_name(&key) {
+            continue;
+        }
+        let val = get_object_property_with_accessors(obj, receiver, &key, state, ctx, runtime)?;
+        let idx_val = JsValue::new_int(k);
+        let result = call_js_function_with_this(
+            callback,
+            this_arg,
+            &[val, idx_val, receiver],
+            state,
+            ctx,
+            runtime,
+        )?;
+        if !is_truthy(result) {
+            return Ok(JsValue::FALSE);
         }
     }
     Ok(JsValue::TRUE)
@@ -9862,26 +10715,28 @@ fn dispatch_array_some(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    let obj = receiver_as_object(receiver)?;
+    let len = get_array_length_with_accessors(obj, receiver, state, ctx, runtime)?;
     let callback = require_callable_callback(args)?;
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let obj = receiver_as_object(receiver)?;
-    let (_len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
 
-    for (i, elem) in elements.iter().enumerate() {
-        if let Some(val) = elem {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let idx_val = JsValue::new_int(i as i32);
-            let result = call_js_function_with_this(
-                callback,
-                this_arg,
-                &[*val, idx_val, receiver],
-                state,
-                ctx,
-                runtime,
-            )?;
-            if is_truthy(result) {
-                return Ok(JsValue::TRUE);
-            }
+    for k in 0..len {
+        let key = k.to_string();
+        if !obj.has_property_by_name(&key) {
+            continue;
+        }
+        let val = get_object_property_with_accessors(obj, receiver, &key, state, ctx, runtime)?;
+        let idx_val = JsValue::new_int(k);
+        let result = call_js_function_with_this(
+            callback,
+            this_arg,
+            &[val, idx_val, receiver],
+            state,
+            ctx,
+            runtime,
+        )?;
+        if is_truthy(result) {
+            return Ok(JsValue::TRUE);
         }
     }
     Ok(JsValue::FALSE)
@@ -9894,9 +10749,10 @@ fn dispatch_array_reduce(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let callback = require_callable_callback(args)?;
+    // Spec §23.1.3.24: Let len = ? LengthOfArrayLike(O); then check callback.
     let obj = receiver_as_object(receiver)?;
-    let (_len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
+    let len = get_array_length_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let callback = require_callable_callback(args)?;
 
     let has_initial = args.len() >= 2;
     let mut accumulator = if has_initial {
@@ -9906,23 +10762,25 @@ fn dispatch_array_reduce(
     };
     let mut found_initial = has_initial;
 
-    for (i, elem) in elements.iter().enumerate() {
-        if let Some(val) = elem {
-            if !found_initial {
-                accumulator = *val;
-                found_initial = true;
-                continue;
-            }
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let idx_val = JsValue::new_int(i as i32);
-            accumulator = call_js_function(
-                callback,
-                &[accumulator, *val, idx_val, receiver],
-                state,
-                ctx,
-                runtime,
-            )?;
+    for k in 0..len {
+        let key = k.to_string();
+        if !obj.has_property_by_name(&key) {
+            continue;
         }
+        let val = get_object_property_with_accessors(obj, receiver, &key, state, ctx, runtime)?;
+        if !found_initial {
+            accumulator = val;
+            found_initial = true;
+            continue;
+        }
+        let idx_val = JsValue::new_int(k);
+        accumulator = call_js_function(
+            callback,
+            &[accumulator, val, idx_val, receiver],
+            state,
+            ctx,
+            runtime,
+        )?;
     }
 
     if !found_initial {
@@ -9940,9 +10798,9 @@ fn dispatch_array_reduce_right(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let callback = require_callable_callback(args)?;
     let obj = receiver_as_object(receiver)?;
-    let (_len, elements) = collect_sparse_array_elements(obj, receiver, state, ctx, runtime)?;
+    let len = get_array_length_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let callback = require_callable_callback(args)?;
 
     let has_initial = args.len() >= 2;
     let mut accumulator = if has_initial {
@@ -9952,23 +10810,25 @@ fn dispatch_array_reduce_right(
     };
     let mut found_initial = has_initial;
 
-    for i in (0..elements.len()).rev() {
-        if let Some(val) = elements[i] {
-            if !found_initial {
-                accumulator = val;
-                found_initial = true;
-                continue;
-            }
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let idx_val = JsValue::new_int(i as i32);
-            accumulator = call_js_function(
-                callback,
-                &[accumulator, val, idx_val, receiver],
-                state,
-                ctx,
-                runtime,
-            )?;
+    for k in (0..len).rev() {
+        let key = k.to_string();
+        if !obj.has_property_by_name(&key) {
+            continue;
         }
+        let val = get_object_property_with_accessors(obj, receiver, &key, state, ctx, runtime)?;
+        if !found_initial {
+            accumulator = val;
+            found_initial = true;
+            continue;
+        }
+        let idx_val = JsValue::new_int(k);
+        accumulator = call_js_function(
+            callback,
+            &[accumulator, val, idx_val, receiver],
+            state,
+            ctx,
+            runtime,
+        )?;
     }
 
     if !found_initial {
@@ -9979,13 +10839,31 @@ fn dispatch_array_reduce_right(
     Ok(accumulator)
 }
 
-fn dispatch_array_fill(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_array_fill(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object_mut(receiver)?;
     let len = get_array_length(obj);
 
-    let start_raw = opt_number(args.get(1).copied(), 0.0);
-    let end_raw = opt_number(args.get(2).copied(), f64::from(len));
+    // Spec §23.1.3.7 steps 3–6: `start` and `end` are coerced via
+    // `ToIntegerOrInfinity(? ToNumber(…))` before any write, so abrupt
+    // completions from user `valueOf` / `Symbol.toPrimitive` surface
+    // before the array is mutated.
+    let start_raw = match args.get(1).copied() {
+        None => 0.0,
+        Some(v) if v.is_undefined() => 0.0,
+        Some(v) => js_to_number(v, state, ctx, runtime)?,
+    };
+    let end_raw = match args.get(2).copied() {
+        None => f64::from(len),
+        Some(v) if v.is_undefined() => f64::from(len),
+        Some(v) => js_to_number(v, state, ctx, runtime)?,
+    };
 
     let start = normalize_array_index(start_raw, len);
     let end = normalize_array_index(end_raw, len);
@@ -9996,14 +10874,35 @@ fn dispatch_array_fill(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, J
     Ok(receiver)
 }
 
-fn dispatch_array_copy_within(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_array_copy_within(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let obj = receiver_as_object_mut(receiver)?;
     let len = get_array_length(obj);
     let elements = collect_array_elements(obj);
 
-    let target_raw = opt_number(args.first().copied(), 0.0);
-    let start_raw = opt_number(args.get(1).copied(), 0.0);
-    let end_raw = opt_number(args.get(2).copied(), f64::from(len));
+    // Spec §23.1.3.4 coerces `target`, `start`, `end` via
+    // `ToIntegerOrInfinity(? ToNumber(…))` before the copy, so abrupt
+    // completions from user `valueOf`/`Symbol.toPrimitive` run first.
+    let coerce_idx = |arg: Option<JsValue>,
+                      default_val: f64,
+                      state: &mut VmState<'_>,
+                      ctx: &mut JsContext,
+                      runtime: &mut JsRuntime|
+     -> Result<f64, JsError> {
+        match arg {
+            None => Ok(default_val),
+            Some(v) if v.is_undefined() => Ok(default_val),
+            Some(v) => js_to_number(v, state, ctx, runtime),
+        }
+    };
+    let target_raw = coerce_idx(args.first().copied(), 0.0, state, ctx, runtime)?;
+    let start_raw = coerce_idx(args.get(1).copied(), 0.0, state, ctx, runtime)?;
+    let end_raw = coerce_idx(args.get(2).copied(), f64::from(len), state, ctx, runtime)?;
 
     let target = normalize_array_index(target_raw, len);
     let start = normalize_array_index(start_raw, len);
@@ -10041,7 +10940,7 @@ fn dispatch_array_last_index_of(
     }
     let len = raw_len.max(0);
     let from = if args.len() >= 2 {
-        let raw = value_to_number(args[1]);
+        let raw = js_to_number(args[1], state, ctx, runtime)?;
         if raw.is_nan() {
             return Ok(JsValue::new_int(-1));
         }
@@ -10095,10 +10994,10 @@ fn dispatch_array_find(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let callback = require_callable_callback(args)?;
-    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
     let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let callback = require_callable_callback(args)?;
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
 
     for (i, elem) in elements.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -10125,10 +11024,10 @@ fn dispatch_array_find_index(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let callback = require_callable_callback(args)?;
-    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
     let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let callback = require_callable_callback(args)?;
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
 
     for (i, elem) in elements.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -10156,10 +11055,10 @@ fn dispatch_array_find_last(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let callback = require_callable_callback(args)?;
-    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
     let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let callback = require_callable_callback(args)?;
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
 
     for i in (0..elements.len()).rev() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -10186,10 +11085,10 @@ fn dispatch_array_find_last_index(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let callback = require_callable_callback(args)?;
-    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let obj = receiver_as_object(receiver)?;
     let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let callback = require_callable_callback(args)?;
+    let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
 
     for i in (0..elements.len()).rev() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -10326,8 +11225,16 @@ fn dispatch_array_flat(
     runtime: &mut JsRuntime,
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
-    let depth_raw = args.first().copied().map_or(1.0, value_to_number);
+    let depth_raw = if let Some(v) = args.first().copied()
+        && !v.is_undefined()
+    {
+        js_to_number(v, state, ctx, runtime)?
+    } else {
+        1.0
+    };
     #[allow(clippy::cast_possible_truncation)]
     let depth = if depth_raw.is_nan() || depth_raw < 0.0 {
         0_usize
@@ -10335,29 +11242,77 @@ fn dispatch_array_flat(
         depth_raw as usize
     };
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements(obj);
+    let source_len = array_species_length_checked(obj, receiver, state, ctx, runtime)?;
 
-    let mut result = Vec::new();
-    flatten_array_elements(&elements, depth, &mut result);
-    Ok(build_array_from_vec(runtime, &result))
+    let result = array_species_create(receiver, 0, state, ctx, runtime)?;
+    let mut counter: i64 = 0;
+    flatten_into_target(
+        obj,
+        receiver,
+        source_len,
+        result,
+        &mut counter,
+        depth,
+        state,
+        ctx,
+        runtime,
+    )?;
+    set_array_length_property(result, counter)?;
+    Ok(result)
 }
 
-/// Recursively flatten array elements to a given depth.
-fn flatten_array_elements(elements: &[JsValue], depth: usize, result: &mut Vec<JsValue>) {
-    for elem in elements {
+/// Spec §23.1.3.10.1 FlattenIntoArray (mapperFunction absent variant). Writes
+/// into `target` at successive indices starting from `*counter`.
+#[allow(clippy::too_many_arguments)]
+fn flatten_into_target(
+    source: &JsObject,
+    source_val: JsValue,
+    source_len: i32,
+    target: JsValue,
+    counter: &mut i64,
+    depth: usize,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    for k in 0..source_len {
+        let key = k.to_string();
+        if !source.has_property_by_name(&key) {
+            continue;
+        }
+        let elem =
+            get_object_property_with_accessors(source, source_val, &key, state, ctx, runtime)?;
+        let mut should_flatten = false;
         if depth > 0
             && elem.is_object()
             && let Some(ptr) = elem.as_ptr()
         {
-            let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-            if obj.class_id() == rjs_core::CLASS_ARRAY {
-                let inner = collect_array_elements(obj);
-                flatten_array_elements(&inner, depth - 1, result);
-                continue;
+            let sub: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+            if sub.class_id() == rjs_core::CLASS_ARRAY {
+                should_flatten = true;
             }
         }
-        result.push(*elem);
+        if should_flatten {
+            let Some(ptr) = elem.as_ptr() else { continue };
+            let sub: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+            let sub_len = get_array_length_with_accessors(sub, elem, state, ctx, runtime)?;
+            flatten_into_target(
+                sub,
+                elem,
+                sub_len,
+                target,
+                counter,
+                depth - 1,
+                state,
+                ctx,
+                runtime,
+            )?;
+        } else {
+            set_indexed_property(target, *counter, elem)?;
+            *counter += 1;
+        }
     }
+    Ok(())
 }
 
 fn dispatch_array_flat_map(
@@ -10367,46 +11322,81 @@ fn dispatch_array_flat_map(
     state: &mut VmState<'_>,
     ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
+    let obj = receiver_as_object(receiver)?;
+    let len = array_species_length_checked(obj, receiver, state, ctx, runtime)?;
     let callback = require_callable_callback(args)?;
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements(obj);
 
-    let mut result = Vec::new();
-    for (i, elem) in elements.iter().enumerate() {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let idx_val = JsValue::new_int(i as i32);
+    let result = array_species_create(receiver, 0, state, ctx, runtime)?;
+    let mut counter: i64 = 0;
+    for k in 0..len {
+        let key = k.to_string();
+        if !obj.has_property_by_name(&key) {
+            continue;
+        }
+        let elem = get_object_property_with_accessors(obj, receiver, &key, state, ctx, runtime)?;
+        let idx_val = JsValue::new_int(k);
         let mapped = call_js_function_with_this(
             callback,
             this_arg,
-            &[*elem, idx_val, receiver],
+            &[elem, idx_val, receiver],
             state,
             ctx,
             runtime,
         )?;
-        // Flatten one level
+        // Flatten one level.
+        let mut flattened = false;
         if mapped.is_object()
             && let Some(mp) = mapped.as_ptr()
         {
             let mapped_obj: &JsObject = unsafe { &*mp.cast::<JsObject>() };
             if mapped_obj.class_id() == rjs_core::CLASS_ARRAY {
-                let inner = collect_array_elements(mapped_obj);
-                result.extend_from_slice(&inner);
-                continue;
+                let sub_len =
+                    get_array_length_with_accessors(mapped_obj, mapped, state, ctx, runtime)?;
+                for j in 0..sub_len {
+                    let sub_key = j.to_string();
+                    if mapped_obj.has_property_by_name(&sub_key) {
+                        let v = get_object_property_with_accessors(
+                            mapped_obj, mapped, &sub_key, state, ctx, runtime,
+                        )?;
+                        set_indexed_property(result, counter, v)?;
+                        counter += 1;
+                    }
+                }
+                flattened = true;
             }
         }
-        result.push(mapped);
+        if !flattened {
+            set_indexed_property(result, counter, mapped)?;
+            counter += 1;
+        }
     }
-    Ok(build_array_from_vec(runtime, &result))
+    set_array_length_property(result, counter)?;
+    Ok(result)
 }
 
-fn dispatch_array_at(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_array_at(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Spec §23.1.3.1 Array.prototype.at(index):
+    //   1. Let O be ? ToObject(this value).
+    //   2. Let len be ? LengthOfArrayLike(O).
+    //   3. Let relativeIndex be ? ToIntegerOrInfinity(index).
+    // Steps 1–3 run *before* any out-of-range check, so abrupt
+    // completions from user `valueOf` / `Symbol.toPrimitive` surface
+    // even if the final index would be out of range.
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements(obj);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let len = elements.len() as i32;
+    let len = get_array_length_with_accessors(obj, receiver, state, ctx, runtime)?;
 
-    let index_raw = args.first().copied().map_or(0.0, value_to_number);
+    let index_raw = match args.first().copied() {
+        None => 0.0,
+        Some(v) if v.is_undefined() => 0.0,
+        Some(v) => js_to_number(v, state, ctx, runtime)?,
+    };
     #[allow(clippy::cast_possible_truncation)]
     let mut index = index_raw as i32;
     if index < 0 {
@@ -10415,7 +11405,8 @@ fn dispatch_array_at(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsE
     if index < 0 || index >= len {
         return Ok(JsValue::UNDEFINED);
     }
-    Ok(elements[index as usize])
+    let name = index.to_string();
+    get_object_property_with_accessors(obj, receiver, &name, state, ctx, runtime)
 }
 
 fn dispatch_array_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
@@ -12175,25 +13166,29 @@ fn define_properties_from(
     let target_ptr = target
         .as_ptr()
         .ok_or_else(|| JsError::Type("not an object".into()))?;
-    let target_obj: &mut JsObject = unsafe { &mut *target_ptr.cast::<JsObject>() };
     let props_ptr = props_val
         .as_ptr()
         .ok_or_else(|| JsError::Type("not an object".into()))?;
     let props_obj: &JsObject = unsafe { &*props_ptr.cast::<JsObject>() };
     // Collect keys first so the mutable target borrow is disjoint.
     let keys: Vec<String> = props_obj.own_enumerable_keys();
+    // Spec §19.1.2.4 (ObjectDefineProperties) step 3b: for each enumerable own
+    // property key, invoke [[Get]] to resolve the descriptor so accessor
+    // descriptors on the Properties object are honored.
     for key in keys {
-        if let Some(desc) = props_obj.get_own_property_by_name(&key) {
-            // Materialize FunctionBytecode descriptors and resolve accessor
-            // properties on the descriptor, just like defineProperty does.
-            let desc = if desc.tag() == JsTag::FunctionBytecode as i32 {
-                materialize_func_as_object(desc, state.globals, runtime)
-            } else {
-                desc
-            };
-            let desc = resolve_descriptor_accessors(desc, state, ctx, runtime)?;
-            apply_property_descriptor(target_obj, &key, desc, runtime)?;
+        let desc_raw =
+            get_object_property_with_accessors(props_obj, props_val, &key, state, ctx, runtime)?;
+        if desc_raw.is_undefined() {
+            continue;
         }
+        let desc = if desc_raw.tag() == JsTag::FunctionBytecode as i32 {
+            materialize_func_as_object(desc_raw, state.globals, runtime)
+        } else {
+            desc_raw
+        };
+        let desc = resolve_descriptor_accessors(desc, state, ctx, runtime)?;
+        let target_obj: &mut JsObject = unsafe { &mut *target_ptr.cast::<JsObject>() };
+        apply_property_descriptor(target_obj, &key, desc, runtime)?;
     }
     Ok(())
 }
@@ -12367,28 +13362,49 @@ fn materialize_func_as_object(
         obj.set_property_by_name(name, val);
     }
 
-    // Add built-in properties (length, name) if not already set by user
+    // Per spec: `length` and `name` on function objects are
+    // { writable: false, enumerable: false, configurable: true }.
+    let len_name_flags = PropertyFlags::from_raw(PropertyFlags::CONFIGURABLE.bits());
+    // `prototype` on ordinary functions is
+    // { writable: true, enumerable: false, configurable: false }.
+    // On builtin constructors it is non-writable + non-configurable.
+    let ordinary_proto_flags = PropertyFlags::from_raw(PropertyFlags::WRITABLE.bits());
+    let builtin_proto_flags = PropertyFlags::from_raw(0);
+
     if !obj.has_own_property_by_name("length") {
-        if func_idx >= CLOSURE_PTR_THRESHOLD {
+        let (len_val, flags) = if func_idx >= CLOSURE_PTR_THRESHOLD {
             let func = unsafe { resolve_closure_func(func_idx) };
             #[allow(clippy::cast_possible_wrap)]
-            obj.set_property_by_name("length".to_owned(), JsValue::new_int(func.fn_length as i32));
+            (JsValue::new_int(func.fn_length as i32), len_name_flags)
         } else if func_idx >= BUILTIN_FN_MARKER {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
-            obj.set_property_by_name("length".to_owned(), builtin_constructor_length(builtin_id));
-        }
+            (builtin_constructor_length(builtin_id), len_name_flags)
+        } else if let Some(mid) = extract_method_id_from_idx(func_idx) {
+            // Bound built-in method (e.g. Object.prototype.valueOf).
+            let (_, len) = methods::method_info(mid);
+            (JsValue::new_int(i32::from(len)), len_name_flags)
+        } else {
+            (JsValue::new_int(0), len_name_flags)
+        };
+        obj.set_property_with_flags("length".to_owned(), len_val, flags);
     }
     if !obj.has_own_property_by_name("name") {
-        if func_idx >= CLOSURE_PTR_THRESHOLD {
+        let (name_val, flags) = if func_idx >= CLOSURE_PTR_THRESHOLD {
             let func = unsafe { resolve_closure_func(func_idx) };
-            obj.set_property_by_name("name".to_owned(), make_string_value(&func.name));
+            (make_string_value(&func.name), len_name_flags)
         } else if func_idx >= BUILTIN_FN_MARKER {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
-            obj.set_property_by_name(
-                "name".to_owned(),
+            (
                 make_string_value(builtin_constructor_name(builtin_id)),
-            );
-        }
+                len_name_flags,
+            )
+        } else if let Some(mid) = extract_method_id_from_idx(func_idx) {
+            let (name, _) = methods::method_info(mid);
+            (make_string_value(name), len_name_flags)
+        } else {
+            (make_string_value(""), len_name_flags)
+        };
+        obj.set_property_with_flags("name".to_owned(), name_val, flags);
     }
 
     // Add "prototype" property for constructors (both user-defined and builtin).
@@ -12398,12 +13414,12 @@ fn materialize_func_as_object(
             let proto_key = format!("$$func_prop:{func_idx}:prototype");
             let g = unsafe { &*globals };
             if let Some(&proto) = g.get(&proto_key) {
-                obj.set_property_by_name("prototype".to_owned(), proto);
+                obj.set_property_with_flags("prototype".to_owned(), proto, ordinary_proto_flags);
             }
         } else if func_idx >= BUILTIN_FN_MARKER {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             if let Some(proto) = make_builtin_prototype_proxy(builtin_id, runtime) {
-                obj.set_property_by_name("prototype".to_owned(), proto);
+                obj.set_property_with_flags("prototype".to_owned(), proto, builtin_proto_flags);
             }
         }
     }
@@ -12412,6 +13428,29 @@ fn materialize_func_as_object(
     if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
         let builtin_id = func_idx - BUILTIN_FN_MARKER;
         populate_builtin_static_props(&mut obj, builtin_id);
+    }
+
+    // Set the materialized object's [[Prototype]] to Function.prototype so
+    // that `Function.prototype.x` is visible through the materialized object.
+    // Built-in namespaces (Math, JSON, Reflect) instead inherit from
+    // Object.prototype, but since they don't have a `prototype` property the
+    // Function.prototype chain is harmless for them.
+    set_builtin_proto(&mut obj, BuiltinFn::Function as usize, runtime);
+
+    // Namespace objects (Math, JSON, Reflect) should report their toStringTag
+    // so `Object.prototype.toString.call(Math)` yields `"[object Math]"` even
+    // after materialization.
+    if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
+        let builtin_id = func_idx - BUILTIN_FN_MARKER;
+        let tag = builtin_to_string_tag(builtin_id);
+        if tag != "Function"
+            && !obj.has_own_property_by_name(&format!("@@symbol_{SYM_TO_STRING_TAG}"))
+        {
+            obj.set_property_by_name(
+                format!("@@symbol_{SYM_TO_STRING_TAG}"),
+                make_string_value(tag),
+            );
+        }
     }
 
     leak_object(runtime, obj)
@@ -12752,8 +13791,124 @@ fn apply_property_descriptor(
         }
     }
 
+    // ArraySetLength: when defining an array-index property on an Array whose
+    // index is >= current length, bump length to (index + 1). Per spec
+    // 9.4.2.1 (Array exotic [[DefineOwnProperty]]).
+    if obj.class_id() == rjs_core::CLASS_ARRAY
+        && let Some(idx) = array_index_from_key(prop_name)
+    {
+        let cur_len = methods::get_array_length(obj);
+        if (idx as i64) >= cur_len as i64 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let new_len = (idx + 1) as i32;
+            if let rjs_core::ObjectData::Array { length } = obj.data_mut() {
+                *length = new_len as u32;
+            }
+            obj.set_property_by_name("length".to_owned(), JsValue::new_int(new_len));
+        }
+    }
+
     let _ = runtime;
     Ok(())
+}
+
+/// Implement `ArraySetLength(A, Desc)` from spec §10.4.2.4. `new_len_val`
+/// is the numeric value the user is trying to assign to `length`. When it
+/// is smaller than the current length, every indexed property `i` with
+/// `i >= new_len` is deleted; a non-configurable index aborts the shrink
+/// (length is set to `i + 1` and, in strict mode, a `TypeError` is
+/// raised). When `new_len_val` doesn't round-trip through `ToUint32` a
+/// `RangeError` is thrown.
+fn array_set_length(
+    obj: &mut JsObject,
+    new_len_val: JsValue,
+    is_strict: bool,
+) -> Result<(), JsError> {
+    let n = if let Some(i) = new_len_val.as_int() {
+        f64::from(i)
+    } else if let Some(f) = new_len_val.as_float64() {
+        f
+    } else if let Some(b) = new_len_val.as_bool() {
+        f64::from(u8::from(b))
+    } else if new_len_val.is_null() {
+        0.0
+    } else if new_len_val.is_string() {
+        let s = methods::js_value_to_rust_string(new_len_val);
+        s.parse::<f64>().unwrap_or(f64::NAN)
+    } else {
+        f64::NAN
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let uint_val = if n.is_finite() && n >= 0.0 && n <= f64::from(u32::MAX) {
+        n as u32
+    } else {
+        return Err(JsError::Range("Invalid array length".into()));
+    };
+    if f64::from(uint_val) != n {
+        return Err(JsError::Range("Invalid array length".into()));
+    }
+    let cur_len = methods::get_array_length(obj) as i64;
+    let new_len = i64::from(uint_val);
+    if new_len < cur_len {
+        // Walk from cur_len - 1 down to new_len, deleting each index.
+        // Per spec, hitting a non-configurable index stops the shrink
+        // at that point; we set length to i + 1 and fail in strict mode.
+        let mut i = cur_len - 1;
+        let mut aborted_at: Option<i64> = None;
+        while i >= new_len {
+            let key = i.to_string();
+            if obj.has_own_property_by_name(&key) {
+                let flags = obj.get_property_flags(&key);
+                if !flags.contains(PropertyFlags::CONFIGURABLE) {
+                    aborted_at = Some(i);
+                    break;
+                }
+                obj.delete_property_by_name(&key);
+            }
+            i -= 1;
+        }
+        let final_len = aborted_at.map_or(new_len, |stop| stop + 1);
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            clippy::cast_sign_loss
+        )]
+        if let rjs_core::ObjectData::Array { length } = obj.data_mut() {
+            *length = final_len as u32;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        obj.set_property_by_name("length".to_owned(), JsValue::new_int(final_len as i32));
+        if aborted_at.is_some() && is_strict {
+            return Err(JsError::Type(
+                "Cannot delete non-configurable property while shrinking array".into(),
+            ));
+        }
+        return Ok(());
+    }
+    // Grow or equal: just update length.
+    if let rjs_core::ObjectData::Array { length } = obj.data_mut() {
+        *length = uint_val;
+    }
+    #[allow(clippy::cast_possible_wrap)]
+    obj.set_property_by_name("length".to_owned(), JsValue::new_int(uint_val as i32));
+    Ok(())
+}
+
+/// Return the canonical array index if `key` is a valid array-index string.
+/// A valid array index is a string of ASCII digits that equals its canonical
+/// `to_string()` form (no leading zeros except "0") and is less than 2^32-1.
+fn array_index_from_key(key: &str) -> Option<u32> {
+    if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if key.len() > 1 && key.starts_with('0') {
+        return None;
+    }
+    let idx: u32 = key.parse().ok()?;
+    if idx == u32::MAX {
+        return None;
+    }
+    Some(idx)
 }
 
 fn dispatch_object_define_properties(
@@ -12861,6 +14016,21 @@ fn dispatch_object_get_own_property_descriptor(
         None => return Ok(JsValue::UNDEFINED),
     };
     let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+
+    // Built-in prototype-proxy objects (e.g. `Array.prototype`,
+    // `String.prototype`) dispatch methods via the method table rather than
+    // carrying real own properties. Synthesise a data descriptor when the
+    // requested property resolves to a prototype method so that
+    // `Object.getOwnPropertyDescriptor(Array.prototype, "map")` returns a
+    // usable descriptor.
+    if !obj.has_own_property_by_name(&prop_name)
+        && obj.get_own_accessor(&prop_name).is_none()
+        && let Some(method_val) = methods::resolve_object_method(obj, &prop_name)
+    {
+        // Method descriptors are writable, non-enumerable, configurable per
+        // spec (17 ECMAScript Standard Built-in Objects).
+        return Ok(make_data_descriptor(method_val, true, false, true, runtime));
+    }
 
     if !obj.has_own_property_by_name(&prop_name) {
         return Ok(JsValue::UNDEFINED);
@@ -13610,39 +14780,83 @@ fn dispatch_object_is_extensible(
 fn dispatch_object_from_entries(
     runtime: &mut JsRuntime,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
     let iter_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-
-    let shape = rjs_core::Shape::new(None);
-    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
-
-    // fromEntries expects an iterable of [key, value] pairs
-    // In our engine, handle the common case of an array of arrays
-    if iter_val.is_object()
-        && let Some(ptr) = iter_val.as_ptr()
-    {
-        let arr: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-        if arr.class_id() == rjs_core::CLASS_ARRAY {
-            let len = get_array_length(arr);
-            for i in 0..len {
-                if let Some(entry_val) = arr.get_own_property_by_name(&i.to_string())
-                    && entry_val.is_object()
-                    && let Some(entry_ptr) = entry_val.as_ptr()
-                {
-                    let entry: &JsObject = unsafe { &*entry_ptr.cast::<JsObject>() };
-                    let key = entry
-                        .get_own_property_by_name("0")
-                        .map_or_else(|| "undefined".to_owned(), value_to_string);
-                    let value = entry
-                        .get_own_property_by_name("1")
-                        .unwrap_or(JsValue::UNDEFINED);
-                    obj.set_property_by_name(key, value);
-                }
-            }
-        }
+    if iter_val.is_null_or_undefined() {
+        return Err(JsError::Type(
+            "Object.fromEntries requires an iterable argument".into(),
+        ));
     }
 
-    Ok(leak_object(runtime, obj))
+    let shape = rjs_core::Shape::new(None);
+    let obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    let target = leak_object(runtime, obj);
+
+    let iter = get_iterator(iter_val, state, ctx, runtime)?;
+    loop {
+        let result = iterator_next(iter, state, ctx, runtime)?;
+        let result_obj = match obj_ref(result) {
+            Some(o) => o,
+            None => {
+                let _ = call_iterator_return(iter, state, ctx, runtime);
+                return Err(JsError::Type("iterator result is not an object".into()));
+            }
+        };
+        let done = result_obj
+            .get_own_property_by_name("done")
+            .map(is_truthy)
+            .unwrap_or(false);
+        if done {
+            break;
+        }
+        let entry = result_obj
+            .get_own_property_by_name("value")
+            .unwrap_or(JsValue::UNDEFINED);
+        // Spec: entry must be an object; otherwise throw TypeError + close.
+        let entry_obj = match obj_ref(entry) {
+            Some(o) => o,
+            None => {
+                let _ = call_iterator_return(iter, state, ctx, runtime);
+                return Err(JsError::Type(
+                    "iterator value is not an entry object".into(),
+                ));
+            }
+        };
+        let key_v =
+            match get_object_property_with_accessors(entry_obj, entry, "0", state, ctx, runtime) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = call_iterator_return(iter, state, ctx, runtime);
+                    return Err(e);
+                }
+            };
+        let value_v =
+            match get_object_property_with_accessors(entry_obj, entry, "1", state, ctx, runtime) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = call_iterator_return(iter, state, ctx, runtime);
+                    return Err(e);
+                }
+            };
+        // ToPropertyKey on key — may call user toString via ToPrimitive.
+        let key = match to_property_key(key_v, state, ctx, runtime) {
+            Ok(k) => k,
+            Err(e) => {
+                let _ = call_iterator_return(iter, state, ctx, runtime);
+                return Err(e);
+            }
+        };
+        // CreateDataPropertyOrThrow on target.
+        let target_ptr = match target.as_ptr() {
+            Some(p) => p,
+            None => continue,
+        };
+        let target_obj: &mut JsObject = unsafe { &mut *target_ptr.cast::<JsObject>() };
+        target_obj.set_property_by_name(key, value_v);
+    }
+    Ok(target)
 }
 
 fn dispatch_property_is_enumerable(
@@ -13668,20 +14882,48 @@ fn dispatch_property_is_enumerable(
 
 fn dispatch_is_prototype_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
     let target = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if !target.is_object() || !receiver.is_object() {
+    // Receiver (Object.prototype.isPrototypeOf's `this`) must be coercible.
+    if !receiver.is_object() {
         return Ok(JsValue::FALSE);
     }
-    let receiver_ptr = receiver.as_ptr().map(|p| p.cast::<JsObject>());
-    if receiver_ptr.is_none() {
+    let Some(receiver_ptr) = receiver.as_ptr() else {
+        return Ok(JsValue::FALSE);
+    };
+    let receiver_ptr = receiver_ptr.cast::<JsObject>();
+
+    // Treat FunctionBytecode values as objects whose [[Prototype]] is
+    // `Function.prototype` (with Error/TypedArray special-cased to their
+    // intrinsic bases) — matching the synthesized chain used by
+    // `Object.getPrototypeOf` for builtins.
+    if target.tag() == JsTag::FunctionBytecode as i32 {
+        // Check receiver == Function.prototype first (the common case).
+        if let Some(fn_proto) = function_prototype_ptr(receiver_ptr) {
+            if std::ptr::eq(receiver_ptr, fn_proto) {
+                return Ok(JsValue::TRUE);
+            }
+            // Walk from Function.prototype up via its [[Prototype]] chain.
+            let mut current: &JsObject = unsafe { &*fn_proto };
+            loop {
+                match current.get_proto() {
+                    Some(proto_ptr) if proto_ptr == receiver_ptr => {
+                        return Ok(JsValue::TRUE);
+                    }
+                    Some(proto_ptr) => current = unsafe { &*proto_ptr },
+                    None => return Ok(JsValue::FALSE),
+                }
+            }
+        }
         return Ok(JsValue::FALSE);
     }
-    let receiver_ptr = receiver_ptr.ok_or_else(|| JsError::Type("not an object".into()))?;
-    let target_ptr = target
-        .as_ptr()
-        .ok_or_else(|| JsError::Type("not an object".into()))?;
+
+    if !target.is_object() {
+        return Ok(JsValue::FALSE);
+    }
+    let Some(target_ptr) = target.as_ptr() else {
+        return Ok(JsValue::FALSE);
+    };
     let mut current: &JsObject = unsafe { &*target_ptr.cast::<JsObject>() };
 
-    // Walk the prototype chain of `target` looking for `receiver`
     loop {
         match current.get_proto() {
             Some(proto_ptr) if proto_ptr == receiver_ptr => return Ok(JsValue::TRUE),
@@ -13689,6 +14931,133 @@ fn dispatch_is_prototype_of(receiver: JsValue, args: &[JsValue]) -> Result<JsVal
             None => return Ok(JsValue::FALSE),
         }
     }
+}
+
+/// Annex B §B.2.2.2 / B.2.2.3 — `Object.prototype.__defineGetter__` and
+/// `Object.prototype.__defineSetter__`. Installs `fn` as a getter (or
+/// setter) on the receiver under `key`; throws `TypeError` if `fn` is not
+/// callable. The descriptor is enumerable and configurable per spec.
+fn dispatch_object_define_accessor(
+    receiver: JsValue,
+    args: &[JsValue],
+    is_getter: bool,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    if receiver.is_null_or_undefined() {
+        return Err(JsError::Type(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let fn_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    if !is_callable(fn_val) {
+        return Err(JsError::Type(format!(
+            "Object.prototype.{}: Expecting function",
+            if is_getter {
+                "__defineGetter__"
+            } else {
+                "__defineSetter__"
+            }
+        )));
+    }
+    let key_raw = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let key = to_property_key(key_raw, state, ctx, runtime)?;
+    // Build a descriptor object { get|set: fn, enumerable: true,
+    // configurable: true } and route through the standard
+    // `Object.defineProperty` machinery so proxy traps, arrays, etc. all
+    // behave correctly.
+    let desc_shape = rjs_core::Shape::new(None);
+    let mut desc = JsObject::new(desc_shape, rjs_core::CLASS_OBJECT);
+    desc.set_property_by_name(if is_getter { "get" } else { "set" }.to_owned(), fn_val);
+    desc.set_property_by_name("enumerable".to_owned(), JsValue::TRUE);
+    desc.set_property_by_name("configurable".to_owned(), JsValue::TRUE);
+    let desc_val = leak_object(runtime, desc);
+    let target = if receiver.is_object() {
+        receiver
+    } else {
+        to_object_value(runtime, receiver)?
+    };
+    if let Some(target_ptr) = target.as_ptr() {
+        let target_obj: &mut JsObject = unsafe { &mut *target_ptr.cast::<JsObject>() };
+        apply_property_descriptor(target_obj, &key, desc_val, runtime)?;
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+/// Annex B §B.2.2.4 / B.2.2.5 — `Object.prototype.__lookupGetter__` and
+/// `Object.prototype.__lookupSetter__`. Walks the `[[Prototype]]` chain of
+/// the receiver and returns the getter (or setter) of the first accessor
+/// property with the given key, or `undefined` if none found / the
+/// property is a data property.
+fn dispatch_object_lookup_accessor(
+    receiver: JsValue,
+    args: &[JsValue],
+    is_getter: bool,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    if receiver.is_null_or_undefined() {
+        return Err(JsError::Type(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let key_raw = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let key = to_property_key(key_raw, state, ctx, runtime)?;
+    let target = if receiver.is_object() {
+        receiver
+    } else {
+        to_object_value(runtime, receiver)?
+    };
+    let Some(ptr) = target.as_ptr() else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    let mut current: *mut JsObject = ptr.cast::<JsObject>();
+    for _ in 0..1024 {
+        let obj: &JsObject = unsafe { &*current };
+        if obj.has_own_property_by_name(&key) {
+            // Own data property — spec returns undefined for a mismatch.
+            if obj.get_own_accessor(&key).is_none() {
+                return Ok(JsValue::UNDEFINED);
+            }
+        }
+        if let Some((getter, setter)) = obj.get_own_accessor(&key) {
+            let pick = if is_getter { getter } else { setter };
+            if pick.is_undefined() {
+                return Ok(JsValue::UNDEFINED);
+            }
+            return Ok(pick);
+        }
+        match obj.get_proto() {
+            Some(p) => current = p,
+            None => return Ok(JsValue::UNDEFINED),
+        }
+    }
+    Ok(JsValue::UNDEFINED)
+}
+
+/// Return the raw pointer to `%Function.prototype%` if it has been
+/// materialized (used by IsPrototypeOf to resolve the synthetic prototype
+/// chain of `FunctionBytecode` values).
+fn function_prototype_ptr(_receiver_ptr: *mut JsObject) -> Option<*mut JsObject> {
+    // Look up the runtime's cached Function.prototype proxy. We don't have
+    // direct access to `runtime` here, so we fall back to walking any
+    // prototype chain of the receiver to find a Function.prototype marker.
+    // SAFETY: receiver_ptr came from a JsObject.
+    let mut current: *mut JsObject = _receiver_ptr;
+    for _ in 0..16 {
+        // SAFETY: current is either receiver_ptr or a live proto pointer.
+        let cur_obj: &JsObject = unsafe { &*current };
+        if cur_obj.has_own_property_by_name("$$function_proto_proxy") {
+            return Some(current);
+        }
+        match cur_obj.get_proto() {
+            Some(p) => current = p,
+            None => break,
+        }
+    }
+    None
 }
 
 fn dispatch_object_get_prototype_of(
@@ -13702,18 +15071,26 @@ fn dispatch_object_get_prototype_of(
         return proxy_get_prototype_of(obj_val, state, ctx, runtime);
     }
     // Functions (FunctionBytecode tag) are objects per spec — their
-    // [[Prototype]] is Function.prototype.
+    // [[Prototype]] is Function.prototype for user functions, or a specific
+    // intrinsic for subclassing chains (e.g., NativeError constructors
+    // inherit from %Error%).
     if obj_val.tag() == JsTag::FunctionBytecode as i32 {
         let idx = obj_val.as_ptr().map_or(0, |p| p as usize);
-        // Built-in namespace objects (Math, JSON, etc.) have their
-        // [[Prototype]] as Object.prototype.
-        let is_builtin_namespace = (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&idx);
-        let builtin_id = if is_builtin_namespace {
-            BuiltinFn::Object as usize
-        } else {
-            BuiltinFn::Function as usize
-        };
-        return Ok(make_builtin_prototype_proxy(builtin_id, runtime).unwrap_or(JsValue::NULL));
+        if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&idx) {
+            let builtin_id = idx - BUILTIN_FN_MARKER;
+            // NativeError constructors inherit from %Error%.
+            if is_error_builtin(builtin_id) && builtin_id != BuiltinFn::Error as usize {
+                return Ok(make_builtin_fn_value(BuiltinFn::Error));
+            }
+            // Typed-array concrete constructors inherit from %TypedArray%.
+            if TypedArrayKind::from_builtin(builtin_id).is_some() {
+                return Ok(make_builtin_fn_value(BuiltinFn::TypedArray));
+            }
+        }
+        return Ok(
+            make_builtin_prototype_proxy(BuiltinFn::Function as usize, runtime)
+                .unwrap_or(JsValue::NULL),
+        );
     }
     // Per spec: "Let obj be ? ToObject(O)." — null/undefined throw TypeError,
     // primitives return their corresponding prototype.
@@ -13746,8 +15123,16 @@ fn dispatch_object_get_prototype_of(
         );
     }
     if obj_val.is_symbol() {
-        // Symbol.prototype — we don't have a Symbol builtin prototype proxy yet
-        return Ok(JsValue::NULL);
+        return Ok(
+            make_builtin_prototype_proxy(BuiltinFn::Symbol as usize, runtime)
+                .unwrap_or(JsValue::NULL),
+        );
+    }
+    if obj_val.tag() == JsTag::BigInt as i32 || obj_val.tag() == JsTag::ShortBigInt as i32 {
+        return Ok(
+            make_builtin_prototype_proxy(BuiltinFn::BigInt as usize, runtime)
+                .unwrap_or(JsValue::NULL),
+        );
     }
     if !obj_val.is_object() {
         return Ok(JsValue::NULL);
@@ -14065,10 +15450,20 @@ fn dispatch_number_is_safe_integer(args: &[JsValue]) -> Result<JsValue, JsError>
 }
 
 /// `Number.prototype.toFixed(digits)` — format with fixed decimal places.
-fn dispatch_number_to_fixed(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_number_to_fixed(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let num = get_number_value(receiver);
     let digits_arg = args.first().copied().unwrap_or(JsValue::new_int(0));
-    let digits_f = to_number(digits_arg);
+    // Spec §21.1.3.3 step 2: `fractionDigits` is coerced via
+    // `ToIntegerOrInfinity(? ToNumber(…))`, which invokes user
+    // `valueOf` / `Symbol.toPrimitive` on object arguments. Abrupt
+    // completions propagate before the receiver is inspected.
+    let digits_f = js_to_number(digits_arg, state, ctx, runtime)?;
     // ToInteger(NaN) → 0, ToInteger(+/-0) → 0
     #[allow(clippy::cast_possible_truncation)]
     let digits_i = if digits_f.is_nan() {
@@ -14093,12 +15488,22 @@ fn dispatch_number_to_fixed(receiver: JsValue, args: &[JsValue]) -> Result<JsVal
             Ok(make_string_value("-Infinity"))
         };
     }
+    // Normalize `-0` → `+0` so `.toFixed(n)` produces `"0.000..."`
+    // rather than `"-0.000..."` (spec §21.1.3.3 derives the sign from
+    // `x < 0`, which is `false` for `-0`).
+    let num = if num == 0.0 { 0.0 } else { num };
     let result = format!("{num:.digits$}");
     Ok(make_string_value(&result))
 }
 
 /// `Number.prototype.toExponential(fractionDigits)` — exponential notation.
-fn dispatch_number_to_exponential(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_number_to_exponential(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let num = get_number_value(receiver);
     if num.is_nan() {
         return Ok(make_string_value("NaN"));
@@ -14110,6 +15515,10 @@ fn dispatch_number_to_exponential(receiver: JsValue, args: &[JsValue]) -> Result
             Ok(make_string_value("-Infinity"))
         };
     }
+    // Spec §21.1.3.2 steps 5–6: the sign is derived from `x < 0`, so `-0`
+    // takes the empty sign. Normalize the Rust-level `-0.0` representation
+    // to `+0.0` before formatting to avoid a stray leading `-`.
+    let num = if num == 0.0 { 0.0 } else { num };
     let frac_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if frac_arg.is_undefined() {
         // No argument: let Rust determine the minimum digits
@@ -14127,7 +15536,7 @@ fn dispatch_number_to_exponential(receiver: JsValue, args: &[JsValue]) -> Result
         };
         Ok(make_string_value(&result))
     } else {
-        let frac_f = to_number(frac_arg);
+        let frac_f = js_to_number(frac_arg, state, ctx, runtime)?;
         if !(0.0..=100.0).contains(&frac_f) {
             return Err(JsError::Range(
                 "toExponential() argument must be between 0 and 100".into(),
@@ -14256,12 +15665,38 @@ fn number_to_display_string(val: f64) -> String {
 }
 
 /// `Number.prototype.toPrecision(precision)`.
-fn dispatch_number_to_precision(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_number_to_precision(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let num = get_number_value(receiver);
     if args.is_empty() || args[0].is_undefined() {
         return Ok(make_string_value(&number_to_display_string(num)));
     }
-    let prec_f = to_number(args[0]);
+    // Spec §21.1.3.5 orders ToNumber(precision) *before* the NaN/Inf
+    // short-circuit, so coerce the argument first (user `valueOf` /
+    // `Symbol.toPrimitive` runs here and may throw).
+    let prec_f = js_to_number(args[0], state, ctx, runtime)?;
+    // Steps 4–7: NaN returns "NaN" and ±Infinity returns
+    // "Infinity" / "-Infinity" BEFORE the precision bounds check, so
+    // `Infinity.toPrecision(1000)` must not throw RangeError.
+    if num.is_nan() {
+        return Ok(make_string_value("NaN"));
+    }
+    if num.is_infinite() {
+        return Ok(make_string_value(if num > 0.0 {
+            "Infinity"
+        } else {
+            "-Infinity"
+        }));
+    }
+    // Normalize -0 → +0 so `Number.prototype.toPrecision` produces
+    // `"0.000"` rather than `"-0.000"` (spec derives the sign from
+    // `x < 0`, which is `false` for `-0`).
+    let num = if num == 0.0 { 0.0 } else { num };
     // ToIntegerOrInfinity: NaN → 0
     #[allow(clippy::cast_possible_truncation)]
     let prec_i = if prec_f.is_nan() { 0 } else { prec_f as i64 };
@@ -14272,16 +15707,6 @@ fn dispatch_number_to_precision(receiver: JsValue, args: &[JsValue]) -> Result<J
     }
     #[allow(clippy::cast_sign_loss)]
     let prec = prec_i as usize;
-    if num.is_nan() {
-        return Ok(make_string_value("NaN"));
-    }
-    if num.is_infinite() {
-        return if num > 0.0 {
-            Ok(make_string_value("Infinity"))
-        } else {
-            Ok(make_string_value("-Infinity"))
-        };
-    }
     let result = format!("{num:.*}", prec.saturating_sub(1));
     Ok(make_string_value(&result))
 }
@@ -14323,17 +15748,6 @@ fn dispatch_string_from_char_code(args: &[JsValue]) -> Result<JsValue, JsError> 
 // -- Helpers --
 
 /// Normalize an array/string index (supports negative indices).
-/// Coerce an optional argument to a number, using `default_val` when the
-/// argument is missing OR explicitly `undefined`. Matches JS spec semantics
-/// where e.g. `arr.slice(3, undefined)` is equivalent to `arr.slice(3)`.
-fn opt_number(arg: Option<JsValue>, default_val: f64) -> f64 {
-    match arg {
-        None => default_val,
-        Some(v) if v.is_undefined() => default_val,
-        Some(v) => value_to_number(v),
-    }
-}
-
 fn normalize_array_index(raw: f64, len: i32) -> usize {
     if raw.is_nan() {
         return 0;
@@ -14350,20 +15764,6 @@ fn normalize_array_index(raw: f64, len: i32) -> usize {
     }
 }
 
-/// Build an array `JsValue` from a slice of elements (range).
-fn build_array_from_slice(
-    runtime: &mut JsRuntime,
-    elements: &[JsValue],
-    start: usize,
-    end: usize,
-) -> Result<JsValue, JsError> {
-    if start >= end || start >= elements.len() {
-        return Ok(build_array_from_vec(runtime, &[]));
-    }
-    let actual_end = end.min(elements.len());
-    Ok(build_array_from_vec(runtime, &elements[start..actual_end]))
-}
-
 /// Build an array `JsValue` from a Vec of elements.
 fn build_array_from_vec(runtime: &mut JsRuntime, elements: &[JsValue]) -> JsValue {
     let shape = rjs_core::Shape::new(None);
@@ -14375,14 +15775,132 @@ fn build_array_from_vec(runtime: &mut JsRuntime, elements: &[JsValue]) -> JsValu
     for (i, elem) in elements.iter().enumerate() {
         obj.set_property_by_name(i.to_string(), *elem);
     }
+    // Per spec §23.1.1.1 (Array), the `length` property is writable but
+    // non-enumerable and non-configurable.
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    obj.set_property_by_name("length".to_owned(), JsValue::new_int(elements.len() as i32));
-    // Set __proto__ to the cached Array.prototype proxy so that
-    // `get_property_by_name` walking the prototype chain can find
-    // Array.prototype methods (e.g. when a non-array inherits from this
-    // array via `Foo.prototype = [...]`).
+    obj.set_property_with_flags(
+        "length".to_owned(),
+        JsValue::new_int(elements.len() as i32),
+        PropertyFlags::WRITABLE,
+    );
     set_array_proto(&mut obj, runtime);
     leak_object(runtime, obj)
+}
+
+/// Spec §23.1.3.2.3 `ArrayCreate(length)` — create a fresh Array exotic object
+/// with `length` set (no backing elements).
+fn array_create_of_length(runtime: &mut JsRuntime, length: i32) -> JsValue {
+    let len = length.max(0);
+    let shape = rjs_core::Shape::new(None);
+    #[allow(clippy::cast_sign_loss)]
+    let data = rjs_core::ObjectData::Array { length: len as u32 };
+    let mut obj = rjs_core::JsObject::with_data(shape, rjs_core::CLASS_ARRAY, data);
+    // Array length: writable, non-enumerable, non-configurable (spec 23.1.1.1).
+    obj.set_property_with_flags(
+        "length".to_owned(),
+        JsValue::new_int(len),
+        PropertyFlags::WRITABLE,
+    );
+    set_array_proto(&mut obj, runtime);
+    leak_object(runtime, obj)
+}
+
+/// Spec §23.1.3.2.3 `ArraySpeciesCreate(originalArray, length)` — consult the
+/// `constructor`/`@@species` chain on `originalArray` and invoke the species
+/// constructor with `length` as sole argument. Falls back to `ArrayCreate`
+/// when no species override is in effect.
+fn array_species_create(
+    original: JsValue,
+    length: i32,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Step 1–2: if not an Array exotic object, produce a plain Array of the
+    // requested length.
+    let is_array = if let Some(ptr) = original.as_ptr() {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        obj.class_id() == rjs_core::CLASS_ARRAY
+    } else {
+        false
+    };
+    if !is_array {
+        return Ok(array_create_of_length(runtime, length));
+    }
+
+    // Step 3: Let C be ? Get(originalArray, "constructor").
+    let mut c = get_own_or_inherited_prop(original, "constructor", state, ctx, runtime)?;
+
+    // Step 5: If C is an Object, then
+    //   a. Set C to ? Get(C, @@species).
+    //   b. If C is null, set C to undefined.
+    if c.is_object() {
+        let sp_key = format!("@@symbol_{SYM_SPECIES}");
+        let sp = get_own_or_inherited_prop(c, &sp_key, state, ctx, runtime)?;
+        c = if sp.is_null() { JsValue::UNDEFINED } else { sp };
+    }
+
+    // Step 6: If C is undefined, return ? ArrayCreate(length).
+    if c.is_undefined() {
+        return Ok(array_create_of_length(runtime, length));
+    }
+
+    // Fast path — default %Array% constructor: same as ArrayCreate, but
+    // avoids running a Construct cycle on the built-in.
+    if c.tag() == JsTag::FunctionBytecode as i32 {
+        let idx = c.as_ptr().map_or(0, |p| p as usize);
+        if idx == BUILTIN_FN_MARKER + BuiltinFn::Array as usize {
+            return Ok(array_create_of_length(runtime, length));
+        }
+    }
+
+    // Step 7: If IsConstructor(C) is false, throw a TypeError.
+    if !is_constructor(c) {
+        return Err(JsError::Type(
+            "Array species constructor is not a constructor".into(),
+        ));
+    }
+
+    // Step 8: Return ? Construct(C, « 𝔽(length) »).
+    let len_val = JsValue::new_int(length.max(0));
+    construct_value(c, &[len_val], c, state, ctx, runtime)
+}
+
+/// Set a numeric indexed property on the result of `ArraySpeciesCreate` as
+/// a data property. Equivalent to `CreateDataPropertyOrThrow(A, ToString(k),
+/// value)` for the common case where `A` is a plain object produced by the
+/// engine.
+fn set_indexed_property(result: JsValue, index: i64, value: JsValue) -> Result<(), JsError> {
+    let Some(ptr) = result.as_ptr() else {
+        return Err(JsError::Type(
+            "ArraySpeciesCreate returned a non-object".into(),
+        ));
+    };
+    let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+    obj.set_property_by_name(index.to_string(), value);
+    Ok(())
+}
+
+/// Set `A.length = n` after populating the species-created array.
+fn set_array_length_property(result: JsValue, length: i64) -> Result<(), JsError> {
+    let Some(ptr) = result.as_ptr() else {
+        return Err(JsError::Type(
+            "ArraySpeciesCreate returned a non-object".into(),
+        ));
+    };
+    let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+    let len_i32 = if length >= i64::from(i32::MAX) {
+        i32::MAX
+    } else if length < 0 {
+        0
+    } else {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            length as i32
+        }
+    };
+    obj.set_property_by_name("length".to_owned(), JsValue::new_int(len_i32));
+    Ok(())
 }
 
 /// Set the `__proto__` of an object to the cached builtin prototype proxy
@@ -14502,8 +16020,14 @@ fn call_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<
             Ok(create_error_object(runtime, id, args))
         }
         id if id == BuiltinFn::Symbol as usize => {
+            // Spec §20.4.1.1 step 2: `description` is `ToString`-coerced,
+            // which means `Symbol(aSymbol)` throws `TypeError`.
             let desc = if arg0.is_undefined() {
                 None
+            } else if arg0.tag() == JsTag::Symbol as i32 {
+                return Err(JsError::Type(
+                    "Cannot convert a Symbol value to a string".into(),
+                ));
             } else {
                 Some(to_string(arg0))
             };
@@ -14797,8 +16321,17 @@ fn create_regexp_object(
         );
     }
 
-    // Store source and flags as string properties.
-    obj.set_property_by_name("source".to_owned(), make_string_value(source));
+    // Per §22.2.3.2.4, RegExp instances record `source` as the
+    // *escaped* representation of the original pattern so that
+    // `eval('/' + regex.source + '/' + regex.flags)` reproduces the
+    // same matcher. Empty source → `"(?:)"`; unescaped `/` and line
+    // terminators get escaped here at construction time so downstream
+    // consumers (including the prototype accessor fast-path) see the
+    // spec-correct value with no extra work.
+    obj.set_property_by_name(
+        "source".to_owned(),
+        make_string_value(&escape_regexp_pattern(source)),
+    );
     obj.set_property_by_name("flags".to_owned(), make_string_value(flags_str));
 
     // Individual flag properties.
@@ -14833,6 +16366,10 @@ fn create_regexp_object(
 
     // lastIndex is a writable data property, initialized to 0.
     obj.set_property_by_name("lastIndex".to_owned(), JsValue::new_int(0));
+
+    // Set [[Prototype]] to RegExp.prototype so that user-defined properties
+    // on RegExp.prototype are visible to instances.
+    set_builtin_proto(&mut obj, BuiltinFn::RegExp as usize, runtime);
 
     Ok(leak_object(runtime, obj))
 }
@@ -15152,6 +16689,10 @@ fn construct_array_buffer(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<J
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         obj.set_property_by_name("maxByteLength".to_owned(), JsValue::new_int(len as i32));
     }
+    // Set [[Prototype]] to ArrayBuffer.prototype so instances inherit
+    // `Symbol.toStringTag`, instance methods resolved via the proto proxy
+    // tag, and user-defined patches on the prototype.
+    set_builtin_proto(&mut obj, BuiltinFn::ArrayBuffer as usize, runtime);
     Ok(leak_object(runtime, obj))
 }
 
@@ -15217,6 +16758,7 @@ fn construct_data_view(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsVa
     if auto_length {
         obj.set_property_by_name("$$auto_length".to_owned(), JsValue::TRUE);
     }
+    set_builtin_proto(&mut obj, BuiltinFn::DataView as usize, runtime);
     Ok(leak_object(runtime, obj))
 }
 
@@ -17576,7 +19118,11 @@ fn construct_array(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue,
             let data = rjs_core::ObjectData::Array { length: len };
             let mut obj = rjs_core::JsObject::with_data(shape, rjs_core::CLASS_ARRAY, data);
             #[allow(clippy::cast_possible_wrap)]
-            obj.set_property_by_name("length".to_owned(), JsValue::new_int(len as i32));
+            obj.set_property_with_flags(
+                "length".to_owned(),
+                JsValue::new_int(len as i32),
+                PropertyFlags::WRITABLE,
+            );
             set_array_proto(&mut obj, runtime);
             return Ok(leak_object(runtime, obj));
         }
@@ -17592,7 +19138,11 @@ fn create_empty_array(runtime: &mut JsRuntime) -> JsValue {
     let shape = rjs_core::Shape::new(None);
     let data = rjs_core::ObjectData::Array { length: 0 };
     let mut obj = rjs_core::JsObject::with_data(shape, rjs_core::CLASS_ARRAY, data);
-    obj.set_property_by_name("length".to_owned(), JsValue::new_int(0));
+    obj.set_property_with_flags(
+        "length".to_owned(),
+        JsValue::new_int(0),
+        PropertyFlags::WRITABLE,
+    );
     set_array_proto(&mut obj, runtime);
     leak_object(runtime, obj)
 }
@@ -17626,6 +19176,10 @@ pub(crate) fn create_arguments_object(
         obj.set_property_by_name("callee".to_owned(), callee);
         obj.set_property_flags("callee".to_owned(), wc_flags);
     }
+    // Per spec the arguments exotic object has `%Object.prototype%` as its
+    // [[Prototype]]. Without this, inherited data properties from Object.prototype
+    // (e.g., `hasOwnProperty`, or user-added `Object.prototype.foo`) are invisible.
+    set_builtin_proto(&mut obj, BuiltinFn::Object as usize, runtime);
     leak_object(runtime, obj)
 }
 
@@ -17801,6 +19355,19 @@ fn exec_call_new(
         return Ok(());
     }
 
+    // `new %Function.prototype%` throws TypeError — Function.prototype is
+    // callable but has no [[Construct]] internal method (spec §20.2.3).
+    if constructor.is_object()
+        && let Some(ptr) = constructor.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if obj.has_own_property_by_name("$$function_proto_proxy") {
+            return Err(JsError::Type(
+                "Function.prototype is not a constructor".into(),
+            ));
+        }
+    }
+
     // Check for class constructor object
     if constructor.is_object()
         && let Some(ptr) = constructor.as_ptr()
@@ -17926,6 +19493,13 @@ fn exec_call_new(
             return Ok(());
         }
 
+        // Bound method values (e.g. `Array.prototype.map`, RegExp flag
+        // getters, etc.) carry a marker in the [BOUND_METHOD_MARKER,
+        // BUILTIN_FN_MARKER) range. They are *not* constructors —
+        // calling `new someMethod()` throws `TypeError` per spec.
+        if extract_method_id_from_idx(func_idx).is_some() {
+            return Err(JsError::Type("built-in method is not a constructor".into()));
+        }
         if func_idx >= state.functions.len() {
             return Err(JsError::Internal(format!(
                 "function index {func_idx} out of bounds (len {})",
@@ -18161,6 +19735,10 @@ fn exec_call_new_spread(
             let result = new_builtin(runtime, builtin_id, &args)?;
             state.stack.push(result);
             return Ok(());
+        }
+        // Bound built-in method values are not constructors.
+        if extract_method_id_from_idx(func_idx).is_some() {
+            return Err(JsError::Type("built-in method is not a constructor".into()));
         }
         if func_idx >= state.functions.len() {
             return Err(JsError::Internal(format!(
@@ -18489,22 +20067,31 @@ fn exec_new_array(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result<()
     for (i, elem) in elements.into_iter().enumerate() {
         obj.set_property_by_name(i.to_string(), elem);
     }
+    // Array `length` per spec §23.1.1.1: writable, non-enumerable, non-configurable.
     #[allow(clippy::cast_possible_truncation)]
-    obj.set_property_by_name("length".to_owned(), JsValue::new_int(count as i32));
+    obj.set_property_with_flags(
+        "length".to_owned(),
+        JsValue::new_int(count as i32),
+        PropertyFlags::WRITABLE,
+    );
     set_array_proto(&mut obj, runtime);
 
     state.stack.push(leak_object(runtime, obj));
     Ok(())
 }
 
-fn exec_define_property(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_define_property(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     // Stack: ... obj key value -> ... obj
     let value = stack_pop(&mut state.stack)?;
     let key = stack_pop(&mut state.stack)?;
     let obj_val = stack_peek(&state.stack)?;
 
     if obj_val.is_object() {
-        let name = js_value_to_property_key(key);
+        let name = to_property_key(key, state, ctx, runtime)?;
         let obj_ptr = obj_val
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
@@ -18536,13 +20123,17 @@ fn exec_define_property(state: &mut VmState<'_>) -> Result<(), JsError> {
 
 /// Define a getter on an object.
 /// Stack: ... obj key closure -> ... obj
-fn exec_define_getter(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_define_getter(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let closure = stack_pop(&mut state.stack)?;
     let key = stack_pop(&mut state.stack)?;
     let obj_val = stack_peek(&state.stack)?;
 
     if obj_val.is_object() {
-        let name = js_value_to_property_key(key);
+        let name = to_property_key(key, state, ctx, runtime)?;
         let obj_ptr = obj_val
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
@@ -18555,13 +20146,17 @@ fn exec_define_getter(state: &mut VmState<'_>) -> Result<(), JsError> {
 
 /// Define a setter on an object.
 /// Stack: ... obj key closure -> ... obj
-fn exec_define_setter(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_define_setter(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let closure = stack_pop(&mut state.stack)?;
     let key = stack_pop(&mut state.stack)?;
     let obj_val = stack_peek(&state.stack)?;
 
     if obj_val.is_object() {
-        let name = js_value_to_property_key(key);
+        let name = to_property_key(key, state, ctx, runtime)?;
         let obj_ptr = obj_val
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
@@ -18583,7 +20178,7 @@ fn exec_delete_prop(
     let obj_val = stack_pop(&mut state.stack)?;
 
     if obj_val.is_object() {
-        let name = js_value_to_property_key(key);
+        let name = to_property_key(key, state, ctx, runtime)?;
         let obj_ptr = obj_val
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
@@ -18611,10 +20206,23 @@ fn exec_delete_prop(
         }
         state.stack.push(JsValue::new_bool(result));
     } else if let Some(builtin_id) = extract_builtin_id(obj_val) {
-        // Builtin namespace objects (Math, JSON, etc.) — check if the
-        // property is a non-configurable constant.
-        let name = js_value_to_property_key(key);
-        let result = !is_builtin_constant(builtin_id, &name);
+        // Builtin constructors and namespaces. Per §17, their
+        // `length`, `name`, and `prototype` properties are all
+        // non-configurable, and specific constants on namespaces
+        // (Math.PI, Number.MAX_VALUE, …) are too. User-set overrides
+        // stored in the globals side channel *are* configurable, so
+        // check for those first.
+        let name = to_property_key(key, state, ctx, runtime)?;
+        let func_idx = obj_val.as_ptr().map_or(0, |p| p as usize);
+        let override_key = format!("$$func_prop:{func_idx}:{name}");
+        let globals = unsafe { &mut *state.globals };
+        if globals.remove(&override_key).is_some() {
+            state.stack.push(JsValue::TRUE);
+            return Ok(());
+        }
+        let is_non_configurable = is_builtin_constant(builtin_id, &name)
+            || matches!(name.as_str(), "length" | "name" | "prototype");
+        let result = !is_non_configurable;
         if !result && state.is_strict {
             return Err(JsError::Type(format!(
                 "Cannot delete property '{name}' of object"
@@ -18624,14 +20232,42 @@ fn exec_delete_prop(
     } else if obj_val.tag() == JsTag::FunctionBytecode as i32 {
         // Delete properties from function objects stored via the globals
         // side channel (e.g., `delete MyFunction.prop`).
-        let name = js_value_to_property_key(key);
+        let name = to_property_key(key, state, ctx, runtime)?;
         let func_idx = obj_val.as_ptr().map_or(0, |p| p as usize);
+        // Built-in constructors' `length`, `name`, `prototype` are
+        // non-configurable per spec (§17 Standard Built-in Objects), so
+        // `delete Array.prototype` / `delete Math.PI` etc. returns
+        // `false` (and in strict mode throws `TypeError`). Same for
+        // bound methods' synthetic descriptors.
+        if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx)
+            && matches!(name.as_str(), "length" | "name" | "prototype")
+        {
+            let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            // User-set override lives in the globals side channel and
+            // IS configurable; let that path fall through to the remove
+            // below.
+            let override_key = format!("$$func_prop:{func_idx}:{name}");
+            let globals = unsafe { &mut *state.globals };
+            if globals.get(&override_key).is_some() {
+                globals.remove(&override_key);
+                state.stack.push(JsValue::TRUE);
+                return Ok(());
+            }
+            let _ = builtin_id;
+            if state.is_strict {
+                return Err(JsError::Type(format!(
+                    "Cannot delete property '{name}' of built-in function"
+                )));
+            }
+            state.stack.push(JsValue::FALSE);
+            return Ok(());
+        }
         let prop_key = format!("$$func_prop:{func_idx}:{name}");
         let globals = unsafe { &mut *state.globals };
         globals.remove(&prop_key);
         state.stack.push(JsValue::TRUE);
     } else if obj_val.is_null_or_undefined() {
-        let name = js_value_to_property_key(key);
+        let name = to_property_key(key, state, ctx, runtime)?;
         return Err(JsError::Type(format!(
             "Cannot delete property '{name}' of {}",
             if obj_val.is_null() {
@@ -19010,6 +20646,19 @@ fn is_callable(val: JsValue) -> bool {
         return true;
     }
     if val.tag() == JsTag::FunctionBytecode as i32 {
+        // Built-in namespaces (Math, JSON, Reflect) share the same tag as
+        // callable function values but are not themselves callable.
+        if let Some(idx) = val.as_ptr().map(|p| p as usize)
+            && (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&idx)
+        {
+            let builtin_id = idx - BUILTIN_FN_MARKER;
+            if builtin_id == BuiltinFn::Math as usize
+                || builtin_id == BuiltinFn::Json as usize
+                || builtin_id == BuiltinFn::Reflect as usize
+            {
+                return false;
+            }
+        }
         return true;
     }
     // Resolver objects and bound functions are callable.
@@ -19045,6 +20694,12 @@ fn is_callable(val: JsValue) -> bool {
         }
         // Combinator handler objects for Promise.all/race/etc. are callable.
         if obj.has_own_property_by_name("$$comb_handler_coord") {
+            return true;
+        }
+        // `%Function.prototype%` itself is a built-in function object that
+        // returns `undefined` when called. The prototype proxy carries the
+        // `$$function_proto_proxy` marker to signal this.
+        if obj.has_own_property_by_name("$$function_proto_proxy") {
             return true;
         }
         // Promise capability executor objects are callable.
@@ -19315,6 +20970,10 @@ fn invoke_callable(
             let (target, bound_this, full_args) =
                 resolve_bound_callable(func, this_val, args, runtime)?;
             return invoke_callable(target, bound_this, &full_args, state, ctx, runtime);
+        }
+        // `%Function.prototype%` itself returns `undefined` for any call.
+        if obj.has_own_property_by_name("$$function_proto_proxy") {
+            return Ok(JsValue::UNDEFINED);
         }
     }
     if let Some(result) = try_call_resolver(func, args, runtime) {
@@ -19937,6 +21596,11 @@ fn get_own_or_inherited_prop(
         return invoke_callable(getter, obj, &[], state, ctx, runtime);
     }
     if let Some(val) = obj_ref_val.get_property_by_name(name) {
+        return Ok(val);
+    }
+    // Fallback: built-in prototype proxies dispatch methods through
+    // `resolve_object_method` by marker.
+    if let Some(val) = methods::resolve_object_method(obj_ref_val, name) {
         return Ok(val);
     }
     Ok(JsValue::UNDEFINED)
@@ -20619,6 +22283,12 @@ fn dispatch_iterator_helper(
     runtime: &mut JsRuntime,
     kind: IterHelperKind,
 ) -> Result<JsValue, JsError> {
+    // Spec: `GetIteratorDirect(this value)` — `this` must be an Object.
+    if !receiver.is_object() {
+        return Err(JsError::Type(
+            "Iterator.prototype helpers require an object receiver".into(),
+        ));
+    }
     let func = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     match kind {
         IterHelperKind::Take | IterHelperKind::Drop => {
@@ -20658,6 +22328,11 @@ fn dispatch_iterator_reduce(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    if !receiver.is_object() {
+        return Err(JsError::Type(
+            "Iterator.prototype.reduce requires an object receiver".into(),
+        ));
+    }
     let func = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !is_callable(func) {
         return Err(JsError::Type("is not a function".into()));
@@ -20704,6 +22379,11 @@ fn dispatch_iterator_to_array(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    if !receiver.is_object() {
+        return Err(JsError::Type(
+            "Iterator.prototype.toArray requires an object receiver".into(),
+        ));
+    }
     let mut elements = Vec::new();
     loop {
         let (val, done) = iterator_step(receiver, state, ctx, runtime)?;
@@ -20724,6 +22404,11 @@ fn dispatch_iterator_eager(
     runtime: &mut JsRuntime,
     kind: IterEagerKind,
 ) -> Result<JsValue, JsError> {
+    if !receiver.is_object() {
+        return Err(JsError::Type(
+            "Iterator.prototype method requires an object receiver".into(),
+        ));
+    }
     let func = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !is_callable(func) {
         return Err(JsError::Type("is not a function".into()));
@@ -21145,7 +22830,7 @@ fn iterator_next(
         && let Some(kind_v) = obj.get_own_property_by_name("$$iter_kind")
         && let Some(kind) = kind_v.as_int()
     {
-        return Ok(builtin_iter_next(runtime, iter, kind));
+        return builtin_iter_next(runtime, iter, kind, state, ctx);
     }
     // Iterator helper objects: dispatch through the helper next handler.
     if let Some(obj) = obj_ref(iter)
@@ -21170,10 +22855,16 @@ fn iterator_next(
 }
 
 /// Built-in iterator next: handles arrays, strings, maps, sets.
-fn builtin_iter_next(runtime: &mut JsRuntime, iter: JsValue, kind: i32) -> JsValue {
+fn builtin_iter_next(
+    runtime: &mut JsRuntime,
+    iter: JsValue,
+    kind: i32,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+) -> Result<JsValue, JsError> {
     let obj = match obj_mut(iter) {
         Some(o) => o,
-        None => return make_iter_result(runtime, JsValue::UNDEFINED, true),
+        None => return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true)),
     };
     let target = obj
         .get_own_property_by_name("$$iter_target")
@@ -21186,45 +22877,61 @@ fn builtin_iter_next(runtime: &mut JsRuntime, iter: JsValue, kind: i32) -> JsVal
         ITER_KIND_ARRAY => {
             let target_obj = match obj_ref(target) {
                 Some(o) => o,
-                None => return make_iter_result(runtime, JsValue::UNDEFINED, true),
+                None => return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true)),
             };
-            let len = get_array_length(target_obj);
+            let len = get_array_length_with_accessors(target_obj, target, state, ctx, runtime)?;
             if index >= len {
-                return make_iter_result(runtime, JsValue::UNDEFINED, true);
+                return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true));
             }
-            let v = target_obj
-                .get_own_property_by_name(&index.to_string())
-                .unwrap_or(JsValue::UNDEFINED);
-            obj.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(index + 1));
-            make_iter_result(runtime, v, false)
+            let v = get_object_property_with_accessors(
+                target_obj,
+                target,
+                &index.to_string(),
+                state,
+                ctx,
+                runtime,
+            )?;
+            if let Some(o) = obj_mut(iter) {
+                o.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(index + 1));
+            }
+            Ok(make_iter_result(runtime, v, false))
         }
         ITER_KIND_ARRAY_KEYS => {
             let target_obj = match obj_ref(target) {
                 Some(o) => o,
-                None => return make_iter_result(runtime, JsValue::UNDEFINED, true),
+                None => return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true)),
             };
-            let len = get_array_length(target_obj);
+            let len = get_array_length_with_accessors(target_obj, target, state, ctx, runtime)?;
             if index >= len {
-                return make_iter_result(runtime, JsValue::UNDEFINED, true);
+                return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true));
             }
-            obj.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(index + 1));
-            make_iter_result(runtime, JsValue::new_int(index), false)
+            if let Some(o) = obj_mut(iter) {
+                o.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(index + 1));
+            }
+            Ok(make_iter_result(runtime, JsValue::new_int(index), false))
         }
         ITER_KIND_ARRAY_ENTRIES => {
             let target_obj = match obj_ref(target) {
                 Some(o) => o,
-                None => return make_iter_result(runtime, JsValue::UNDEFINED, true),
+                None => return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true)),
             };
-            let len = get_array_length(target_obj);
+            let len = get_array_length_with_accessors(target_obj, target, state, ctx, runtime)?;
             if index >= len {
-                return make_iter_result(runtime, JsValue::UNDEFINED, true);
+                return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true));
             }
-            let v = target_obj
-                .get_own_property_by_name(&index.to_string())
-                .unwrap_or(JsValue::UNDEFINED);
-            obj.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(index + 1));
+            let v = get_object_property_with_accessors(
+                target_obj,
+                target,
+                &index.to_string(),
+                state,
+                ctx,
+                runtime,
+            )?;
+            if let Some(o) = obj_mut(iter) {
+                o.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(index + 1));
+            }
             let pair = build_array_from_vec(runtime, &[JsValue::new_int(index), v]);
-            make_iter_result(runtime, pair, false)
+            Ok(make_iter_result(runtime, pair, false))
         }
         ITER_KIND_STRING => {
             let s = if target.is_string() {
@@ -21237,30 +22944,28 @@ fn builtin_iter_next(runtime: &mut JsRuntime, iter: JsValue, kind: i32) -> JsVal
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             let len = chars.len() as i32;
             if index >= len {
-                return make_iter_result(runtime, JsValue::UNDEFINED, true);
+                return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true));
             }
             let ch = chars[index as usize].to_string();
             let v = methods::make_string_value(&ch);
             obj.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(index + 1));
-            make_iter_result(runtime, v, false)
+            Ok(make_iter_result(runtime, v, false))
         }
         ITER_KIND_MAP_KEYS | ITER_KIND_MAP_VALUES | ITER_KIND_MAP_ENTRIES => {
             let entries = match obj_ref(target) {
                 Some(o) => o
                     .get_own_property_by_name("$$map_data")
                     .unwrap_or(JsValue::UNDEFINED),
-                None => return make_iter_result(runtime, JsValue::UNDEFINED, true),
+                None => return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true)),
             };
             let entries_obj = match obj_ref(entries) {
                 Some(o) => o,
-                None => return make_iter_result(runtime, JsValue::UNDEFINED, true),
+                None => return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true)),
             };
-            // entries layout: pairs at indices 2*i, 2*i+1 (key, value), `length` is total slot
-            // count
             let len = get_array_length(entries_obj);
             let pair_idx = index;
             if pair_idx * 2 >= len {
-                return make_iter_result(runtime, JsValue::UNDEFINED, true);
+                return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true));
             }
             let k = entries_obj
                 .get_own_property_by_name(&(pair_idx * 2).to_string())
@@ -21274,22 +22979,22 @@ fn builtin_iter_next(runtime: &mut JsRuntime, iter: JsValue, kind: i32) -> JsVal
                 ITER_KIND_MAP_VALUES => v,
                 _ => create_array_from_values(runtime, &[k, v]),
             };
-            make_iter_result(runtime, result_val, false)
+            Ok(make_iter_result(runtime, result_val, false))
         }
         ITER_KIND_SET_VALUES | ITER_KIND_SET_ENTRIES => {
             let entries = match obj_ref(target) {
                 Some(o) => o
                     .get_own_property_by_name("$$set_data")
                     .unwrap_or(JsValue::UNDEFINED),
-                None => return make_iter_result(runtime, JsValue::UNDEFINED, true),
+                None => return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true)),
             };
             let entries_obj = match obj_ref(entries) {
                 Some(o) => o,
-                None => return make_iter_result(runtime, JsValue::UNDEFINED, true),
+                None => return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true)),
             };
             let len = get_array_length(entries_obj);
             if index >= len {
-                return make_iter_result(runtime, JsValue::UNDEFINED, true);
+                return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true));
             }
             let v = entries_obj
                 .get_own_property_by_name(&index.to_string())
@@ -21300,22 +23005,22 @@ fn builtin_iter_next(runtime: &mut JsRuntime, iter: JsValue, kind: i32) -> JsVal
             } else {
                 v
             };
-            make_iter_result(runtime, result_val, false)
+            Ok(make_iter_result(runtime, result_val, false))
         }
         ITER_KIND_TYPED_ARRAY_VALUES
         | ITER_KIND_TYPED_ARRAY_KEYS
         | ITER_KIND_TYPED_ARRAY_ENTRIES => {
             let target_obj = match obj_ref(target) {
                 Some(o) => o,
-                None => return make_iter_result(runtime, JsValue::UNDEFINED, true),
+                None => return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true)),
             };
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             let len = typed_array_effective_length(target_obj) as i32;
             if index >= len {
-                return make_iter_result(runtime, JsValue::UNDEFINED, true);
+                return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true));
             }
             obj.set_property_by_name("$$iter_index".to_owned(), JsValue::new_int(index + 1));
-            match kind {
+            Ok(match kind {
                 ITER_KIND_TYPED_ARRAY_KEYS => {
                     make_iter_result(runtime, JsValue::new_int(index), false)
                 }
@@ -21325,15 +23030,14 @@ fn builtin_iter_next(runtime: &mut JsRuntime, iter: JsValue, kind: i32) -> JsVal
                     make_iter_result(runtime, v, false)
                 }
                 _ => {
-                    // entries
                     let v = read_typed_array_element(target_obj, index as usize)
                         .unwrap_or(JsValue::UNDEFINED);
                     let pair = create_array_from_values(runtime, &[JsValue::new_int(index), v]);
                     make_iter_result(runtime, pair, false)
                 }
-            }
+            })
         }
-        _ => make_iter_result(runtime, JsValue::UNDEFINED, true),
+        _ => Ok(make_iter_result(runtime, JsValue::UNDEFINED, true)),
     }
 }
 
@@ -21347,7 +23051,7 @@ fn dispatch_iterator_next(
         && let Some(kind_v) = obj.get_own_property_by_name("$$iter_kind")
         && let Some(kind) = kind_v.as_int()
     {
-        return Ok(builtin_iter_next(runtime, receiver, kind));
+        return builtin_iter_next(runtime, receiver, kind, state, ctx);
     }
     // Iterator helper next()
     if let Some(obj) = obj_ref(receiver)
@@ -21581,34 +23285,62 @@ fn construct_map(
     if arg0.is_null_or_undefined() {
         return Ok(map);
     }
+    // Spec: Get(map, "set"); must be callable.
+    let adder = get_own_or_inherited_prop(map, "set", state, ctx, runtime)?;
+    if !is_callable(adder) {
+        return Err(JsError::Type("Map.prototype.set is not callable".into()));
+    }
     let iter = get_iterator(arg0, state, ctx, runtime)?;
     loop {
         let result = iterator_next(iter, state, ctx, runtime)?;
         let result_obj = match obj_ref(result) {
             Some(o) => o,
-            None => break,
+            None => {
+                let _ = call_iterator_return(iter, state, ctx, runtime);
+                return Err(JsError::Type("Iterator result is not an object".into()));
+            }
         };
         let done = result_obj
             .get_own_property_by_name("done")
             .map(is_truthy)
-            .unwrap_or(true);
+            .unwrap_or(false);
         if done {
             break;
         }
         let entry = result_obj
             .get_own_property_by_name("value")
             .unwrap_or(JsValue::UNDEFINED);
+        // Spec: entry must be an object; otherwise throw TypeError + close.
         let entry_obj = match obj_ref(entry) {
             Some(o) => o,
-            None => continue,
+            None => {
+                let _ = call_iterator_return(iter, state, ctx, runtime);
+                return Err(JsError::Type(
+                    "iterator value is not an entry object".into(),
+                ));
+            }
         };
-        let key = entry_obj
-            .get_own_property_by_name("0")
-            .unwrap_or(JsValue::UNDEFINED);
-        let value = entry_obj
-            .get_own_property_by_name("1")
-            .unwrap_or(JsValue::UNDEFINED);
-        dispatch_map_set(map, &[key, value])?;
+        // Spec: Get(entry, "0") and Get(entry, "1"); abrupt → IteratorClose.
+        let key =
+            match get_object_property_with_accessors(entry_obj, entry, "0", state, ctx, runtime) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = call_iterator_return(iter, state, ctx, runtime);
+                    return Err(e);
+                }
+            };
+        let value =
+            match get_object_property_with_accessors(entry_obj, entry, "1", state, ctx, runtime) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = call_iterator_return(iter, state, ctx, runtime);
+                    return Err(e);
+                }
+            };
+        if let Err(e) = invoke_callable(adder, map, &[key, value], state, ctx, runtime) {
+            let _ = call_iterator_return(iter, state, ctx, runtime);
+            return Err(e);
+        }
     }
     Ok(map)
 }
@@ -21624,24 +23356,35 @@ fn construct_set(
     if arg0.is_null_or_undefined() {
         return Ok(set);
     }
+    // Spec: Get(set, "add"); must be callable.
+    let adder = get_own_or_inherited_prop(set, "add", state, ctx, runtime)?;
+    if !is_callable(adder) {
+        return Err(JsError::Type("Set.prototype.add is not callable".into()));
+    }
     let iter = get_iterator(arg0, state, ctx, runtime)?;
     loop {
         let result = iterator_next(iter, state, ctx, runtime)?;
         let result_obj = match obj_ref(result) {
             Some(o) => o,
-            None => break,
+            None => {
+                let _ = call_iterator_return(iter, state, ctx, runtime);
+                return Err(JsError::Type("Iterator result is not an object".into()));
+            }
         };
         let done = result_obj
             .get_own_property_by_name("done")
             .map(is_truthy)
-            .unwrap_or(true);
+            .unwrap_or(false);
         if done {
             break;
         }
         let value = result_obj
             .get_own_property_by_name("value")
             .unwrap_or(JsValue::UNDEFINED);
-        dispatch_set_add(set, &[value])?;
+        if let Err(e) = invoke_callable(adder, set, &[value], state, ctx, runtime) {
+            let _ = call_iterator_return(iter, state, ctx, runtime);
+            return Err(e);
+        }
     }
     Ok(set)
 }
@@ -22183,10 +23926,12 @@ fn dispatch_reflect_apply(
             "Reflect.apply: target is not callable".into(),
         ));
     }
-    let call_args = match obj_ref(args_list) {
-        Some(arr) => collect_array_elements(arr),
-        None => Vec::new(),
-    };
+    // Spec §26.1.1 step 3: `args be ? CreateListFromArrayLike(argumentsList)`.
+    // This routes through the same abstract operation as
+    // `Function.prototype.apply`, so non-object args throw TypeError and
+    // accessor getters on `length` / indexed slots propagate abrupt
+    // completions.
+    let call_args = create_list_from_array_like(args_list, state, ctx, runtime)?;
     invoke_callable(target, this_arg, &call_args, state, ctx, runtime)
 }
 
@@ -22209,10 +23954,8 @@ fn dispatch_reflect_construct(
             "Reflect.construct: newTarget is not a constructor".into(),
         ));
     }
-    let call_args = match obj_ref(args_list) {
-        Some(arr) => collect_array_elements(arr),
-        None => Vec::new(),
-    };
+    // Per spec §26.1.2: `args be ? CreateListFromArrayLike(argumentsList)`.
+    let call_args = create_list_from_array_like(args_list, state, ctx, runtime)?;
     // Create a new object, call the constructor with it as `this`.
     let shape = rjs_core::Shape::new(None);
     let obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
@@ -22297,7 +24040,7 @@ fn dispatch_reflect_define_property(
             "Reflect.defineProperty: target is not an object".into(),
         ));
     }
-    let prop_name = js_value_to_property_key_string(key);
+    let prop_name = to_property_key(key, state, ctx, runtime)?;
     if is_proxy(target) {
         return Ok(JsValue::new_bool(proxy_define_property(
             target, &prop_name, desc_val, state, ctx, runtime,
@@ -22324,7 +24067,7 @@ fn dispatch_reflect_delete_property(
         ));
     }
     let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let name = js_value_to_property_key_string(key);
+    let name = to_property_key(key, state, ctx, runtime)?;
     if is_proxy(target) {
         return Ok(JsValue::new_bool(proxy_delete(
             target, &name, state, ctx, runtime,
@@ -22354,7 +24097,7 @@ fn dispatch_reflect_get(
     }
     let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let receiver = args.get(2).copied().unwrap_or(target);
-    let name = js_value_to_property_key_string(key);
+    let name = to_property_key(key, state, ctx, runtime)?;
     if is_proxy(target) {
         return proxy_get(target, &name, receiver, state, ctx, runtime);
     }
@@ -22374,19 +24117,6 @@ fn dispatch_reflect_get(
         .unwrap_or(JsValue::UNDEFINED))
 }
 
-/// Convert a `JsValue` used as a property key into a Rust string. Symbols
-/// keep their `@@symbol_N` legacy representation so that the same lookups
-/// used by the rest of the engine succeed.
-fn js_value_to_property_key_string(key: JsValue) -> String {
-    if key.tag() == JsTag::Symbol as i32
-        && let Some(ptr) = key.as_ptr()
-    {
-        let sym: &JsSymbol = unsafe { &*ptr.cast::<JsSymbol>() };
-        return sym.property_key();
-    }
-    to_string(key)
-}
-
 fn dispatch_reflect_get_own_property_descriptor(
     args: &[JsValue],
     state: &mut VmState<'_>,
@@ -22400,7 +24130,7 @@ fn dispatch_reflect_get_own_property_descriptor(
         ));
     }
     let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let name = js_value_to_property_key_string(key);
+    let name = to_property_key(key, state, ctx, runtime)?;
     if is_proxy(target) {
         return proxy_get_own_property_descriptor(target, &name, state, ctx, runtime);
     }
@@ -22483,7 +24213,7 @@ fn dispatch_reflect_has(
         return Err(JsError::Type("Reflect.has called on non-object".into()));
     }
     let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let name = js_value_to_property_key_string(key);
+    let name = to_property_key(key, state, ctx, runtime)?;
     if is_proxy(target) {
         return Ok(JsValue::new_bool(proxy_has(
             target, &name, state, ctx, runtime,
@@ -22590,7 +24320,7 @@ fn dispatch_reflect_set(
     let key = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let value = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
     let receiver = args.get(3).copied().unwrap_or(target);
-    let name = js_value_to_property_key_string(key);
+    let name = to_property_key(key, state, ctx, runtime)?;
     if is_proxy(target) {
         return Ok(JsValue::new_bool(proxy_set(
             target, &name, value, receiver, state, ctx, runtime,
@@ -24257,6 +25987,7 @@ fn construct_weak_ref(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsVal
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
     obj.set_property_by_name("$$weakref_target".to_owned(), target);
+    set_builtin_proto(&mut obj, BuiltinFn::WeakRef as usize, runtime);
     Ok(leak_object(runtime, obj))
 }
 
@@ -24275,6 +26006,7 @@ fn construct_finalization_registry(
     obj.set_property_by_name("$$finreg_callback".to_owned(), callback);
     let entries = create_array_from_values(runtime, &[]);
     obj.set_property_by_name("$$finreg_entries".to_owned(), entries);
+    set_builtin_proto(&mut obj, BuiltinFn::FinalizationRegistry as usize, runtime);
     Ok(leak_object(runtime, obj))
 }
 
@@ -24756,13 +26488,17 @@ fn exec_class_setup(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result<
 /// Stack: ... obj key closure -> ... obj
 ///
 /// kind: 0=method, 1=getter, 2=setter, 3=static method, 4=static getter, 5=static setter
-fn exec_define_class_method(state: &mut VmState<'_>) -> Result<(), JsError> {
+fn exec_define_class_method(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
     let kind = read_u8(state)?;
     let closure_val = stack_pop(&mut state.stack)?;
     let key_val = stack_pop(&mut state.stack)?;
     let obj_val = stack_peek(&state.stack)?;
 
-    let name = js_value_to_property_key(key_val);
+    let name = to_property_key(key_val, state, ctx, runtime)?;
     let closure_val = reify_func_value(closure_val, state);
 
     if let Some(ptr) = obj_val.as_ptr() {

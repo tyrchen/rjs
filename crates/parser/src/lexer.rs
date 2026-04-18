@@ -19,6 +19,8 @@ pub struct LexerPos {
     line: u32,
     col: u32,
     had_newline: bool,
+    token_start: usize,
+    token_end: usize,
 }
 
 /// A JavaScript lexer that produces tokens from UTF-8 source bytes.
@@ -40,11 +42,40 @@ pub struct Lexer<'src> {
     line: u32,
     col: u32,
     had_newline: bool,
+    /// Byte offset where the most recently scanned token began (after any
+    /// leading whitespace/comments). Used by the parser to capture source
+    /// ranges for `Function.prototype.toString`.
+    pub token_start: usize,
+    /// Byte offset immediately after the most recently scanned token, prior
+    /// to any trailing whitespace/comments consumed by the next scan. The
+    /// parser uses this to compute function source ranges that stop at the
+    /// closing brace without swallowing trailing comments/newlines.
+    pub token_end: usize,
     /// Whether the lexer is operating in strict mode (affects octal escapes, etc.).
     pub strict_mode: bool,
+    /// Whether the most recently scanned string literal contained a legacy
+    /// octal escape (`\0` followed by digits, or `\1`–`\7`, `\8`, `\9`). The
+    /// parser uses this to retroactively reject strings that are part of a
+    /// directive prologue ending in `"use strict"`.
+    pub last_string_had_legacy_escape: bool,
 }
 
 impl<'src> Lexer<'src> {
+    /// Return the current byte offset in the source. Used by the parser to
+    /// capture source ranges for `Function.prototype.toString`.
+    #[inline]
+    #[must_use]
+    pub fn offset(&self) -> usize {
+        self.pos
+    }
+
+    /// Return the underlying source bytes.
+    #[inline]
+    #[must_use]
+    pub fn source(&self) -> &'src [u8] {
+        self.source
+    }
+
     /// Create a new lexer for the given UTF-8 source bytes.
     pub fn new(source: &'src [u8]) -> Self {
         let mut lexer = Self {
@@ -53,7 +84,10 @@ impl<'src> Lexer<'src> {
             line: 1,
             col: 1,
             had_newline: false,
+            token_start: 0,
+            token_end: 0,
             strict_mode: false,
+            last_string_had_legacy_escape: false,
         };
         // Skip hashbang comment (#!) at the start of the source.
         if source.len() >= 2 && source[0] == b'#' && source[1] == b'!' {
@@ -118,6 +152,8 @@ impl<'src> Lexer<'src> {
             line: self.line,
             col: self.col,
             had_newline: self.had_newline,
+            token_start: self.token_start,
+            token_end: self.token_end,
         }
     }
 
@@ -130,6 +166,8 @@ impl<'src> Lexer<'src> {
         self.line = saved.line;
         self.col = saved.col;
         self.had_newline = saved.had_newline;
+        self.token_start = saved.token_start;
+        self.token_end = saved.token_end;
     }
 
     /// Scan and return the next token.
@@ -140,12 +178,17 @@ impl<'src> Lexer<'src> {
     /// or malformed numeric literals.
     pub fn next_token(&mut self) -> Result<Token, LexError> {
         self.had_newline = false;
+        // Record the end of the previous token before consuming leading
+        // whitespace/comments for the next one.
+        self.token_end = self.pos;
         self.skip_whitespace_and_comments()?;
 
         if self.pos >= self.source.len() {
+            self.token_start = self.pos;
             return Ok(Token::Eof);
         }
 
+        self.token_start = self.pos;
         let ch = self.source[self.pos];
         match ch {
             b'0'..=b'9' => self.scan_number(),
@@ -679,6 +722,7 @@ impl<'src> Lexer<'src> {
         self.col += 1;
 
         let mut value = String::new();
+        self.last_string_had_legacy_escape = false;
         loop {
             if self.pos >= self.source.len() {
                 return Err(LexError::Syntax {
@@ -701,6 +745,24 @@ impl<'src> Lexer<'src> {
                 });
             }
             if ch == b'\\' {
+                // Peek for legacy-escape sequences before calling the scanner
+                // (which may accept them in sloppy mode). Flag for retroactive
+                // strict-mode checking.
+                if self.pos + 1 < self.source.len() {
+                    let next = self.source[self.pos + 1];
+                    if next == b'8' || next == b'9' {
+                        self.last_string_had_legacy_escape = true;
+                    } else if next == b'0' {
+                        // `\0` followed by a digit is a legacy octal escape.
+                        if self.pos + 2 < self.source.len()
+                            && self.source[self.pos + 2].is_ascii_digit()
+                        {
+                            self.last_string_had_legacy_escape = true;
+                        }
+                    } else if (b'1'..=b'7').contains(&next) {
+                        self.last_string_had_legacy_escape = true;
+                    }
+                }
                 let esc = self.scan_escape_sequence()?;
                 value.push_str(&esc);
             } else if ch >= 0x80 {
