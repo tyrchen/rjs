@@ -5,10 +5,10 @@ test:
 	@cargo nextest run --all-features
 
 run:
-	@cargo run --package rjs-cli -- $(ARGS)
+	@cargo run --package rjs -- $(ARGS)
 
 repl:
-	@cargo run --package rjs-cli
+	@cargo run --package rjs
 
 fmt:
 	@cargo +nightly fmt

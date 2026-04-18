@@ -1,5 +1,5 @@
 [package]
-name = "rjs-cli"
+name = "rjs"
 description = "Command-line JavaScript interpreter"
 categories = ["development-tools"]
 keywords = ["javascript", "interpreter", "cli"]
