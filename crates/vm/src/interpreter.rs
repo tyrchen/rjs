@@ -2703,6 +2703,8 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
     //   Object.prototype → null
     //   Error.prototype → Object.prototype
     //   NativeError.prototype (TypeError/RangeError/…) → Error.prototype
+    //   Int8Array.prototype & co. → %TypedArray.prototype%
+    //   %TypedArray.prototype% → Object.prototype
     //   everything else → Object.prototype
     let parent_builtin_id = if builtin_id == BuiltinFn::Object as usize {
         None
@@ -2710,6 +2712,8 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
         Some(BuiltinFn::Object as usize)
     } else if is_error_builtin(builtin_id) {
         Some(BuiltinFn::Error as usize)
+    } else if TypedArrayKind::from_builtin(builtin_id).is_some() {
+        Some(BuiltinFn::TypedArray as usize)
     } else {
         Some(BuiltinFn::Object as usize)
     };
@@ -6853,32 +6857,45 @@ fn dispatch_method(
         MethodId::FinRegRegister => Ok(dispatch_finreg_register(receiver, args)),
         MethodId::FinRegUnregister => Ok(dispatch_finreg_unregister(receiver, args)),
         // TypedArray instance methods
-        MethodId::TypedArraySet => dispatch_ta_set(receiver, args),
-        MethodId::TypedArraySubarray => dispatch_ta_subarray(runtime, receiver, args),
-        MethodId::TypedArraySlice => dispatch_ta_slice(runtime, receiver, args),
-        MethodId::TypedArrayFill => dispatch_ta_fill(receiver, args),
-        MethodId::TypedArrayCopyWithin => dispatch_ta_copy_within(receiver, args),
-        MethodId::TypedArrayIndexOf => dispatch_ta_index_of(receiver, args),
-        MethodId::TypedArrayLastIndexOf => dispatch_ta_last_index_of(receiver, args),
-        MethodId::TypedArrayIncludes => dispatch_ta_includes(receiver, args),
+        MethodId::TypedArraySet => dispatch_ta_set(receiver, args, state, ctx, runtime),
+        MethodId::TypedArraySubarray => dispatch_ta_subarray(receiver, args, state, ctx, runtime),
+        MethodId::TypedArraySlice => dispatch_ta_slice(receiver, args, state, ctx, runtime),
+        MethodId::TypedArrayFill => dispatch_ta_fill(receiver, args, state, ctx, runtime),
+        MethodId::TypedArrayCopyWithin => {
+            dispatch_ta_copy_within(receiver, args, state, ctx, runtime)
+        }
+        MethodId::TypedArrayIndexOf => dispatch_ta_index_of(receiver, args, state, ctx, runtime),
+        MethodId::TypedArrayLastIndexOf => {
+            dispatch_ta_last_index_of(receiver, args, state, ctx, runtime)
+        }
+        MethodId::TypedArrayIncludes => dispatch_ta_includes(receiver, args, state, ctx, runtime),
         MethodId::TypedArrayJoin => dispatch_ta_join(receiver, args),
         MethodId::TypedArrayReverse => dispatch_ta_reverse(receiver),
         MethodId::TypedArrayForEach => dispatch_ta_for_each(receiver, args, state, ctx, runtime),
-        MethodId::TypedArrayKeys => Ok(make_iterator_object(
-            runtime,
-            ITER_KIND_TYPED_ARRAY_KEYS,
-            receiver,
-        )),
-        MethodId::TypedArrayValues => Ok(make_iterator_object(
-            runtime,
-            ITER_KIND_TYPED_ARRAY_VALUES,
-            receiver,
-        )),
-        MethodId::TypedArrayEntries => Ok(make_iterator_object(
-            runtime,
-            ITER_KIND_TYPED_ARRAY_ENTRIES,
-            receiver,
-        )),
+        MethodId::TypedArrayKeys => {
+            let _ = ta_info_strict(receiver)?;
+            Ok(make_iterator_object(
+                runtime,
+                ITER_KIND_TYPED_ARRAY_KEYS,
+                receiver,
+            ))
+        }
+        MethodId::TypedArrayValues => {
+            let _ = ta_info_strict(receiver)?;
+            Ok(make_iterator_object(
+                runtime,
+                ITER_KIND_TYPED_ARRAY_VALUES,
+                receiver,
+            ))
+        }
+        MethodId::TypedArrayEntries => {
+            let _ = ta_info_strict(receiver)?;
+            Ok(make_iterator_object(
+                runtime,
+                ITER_KIND_TYPED_ARRAY_ENTRIES,
+                receiver,
+            ))
+        }
         MethodId::TypedArrayMap => dispatch_ta_map(runtime, receiver, args, state, ctx),
         MethodId::TypedArrayFilter => dispatch_ta_filter(runtime, receiver, args, state, ctx),
         MethodId::TypedArrayReduce => dispatch_ta_reduce(receiver, args, state, ctx, runtime),
@@ -6896,12 +6913,14 @@ fn dispatch_method(
             dispatch_ta_find_last_index(receiver, args, state, ctx, runtime)
         }
         MethodId::TypedArraySort => dispatch_ta_sort(receiver, args, state, ctx, runtime),
-        MethodId::TypedArrayToSorted => dispatch_ta_to_sorted(runtime, receiver, args, state, ctx),
-        MethodId::TypedArrayToReversed => dispatch_ta_to_reversed(runtime, receiver),
-        MethodId::TypedArrayWith => dispatch_ta_with(runtime, receiver, args),
-        MethodId::TypedArrayAt => dispatch_ta_at(receiver, args),
+        MethodId::TypedArrayToSorted => dispatch_ta_to_sorted(receiver, args, state, ctx, runtime),
+        MethodId::TypedArrayToReversed => dispatch_ta_to_reversed(receiver, state, ctx, runtime),
+        MethodId::TypedArrayWith => dispatch_ta_with(receiver, args, state, ctx, runtime),
+        MethodId::TypedArrayAt => dispatch_ta_at(receiver, args, state, ctx, runtime),
         MethodId::TypedArrayToString => dispatch_ta_to_string(receiver),
-        MethodId::TypedArrayToLocaleString => dispatch_ta_to_string(receiver),
+        MethodId::TypedArrayToLocaleString => {
+            dispatch_ta_to_locale_string(receiver, state, ctx, runtime)
+        }
         // TypedArray static methods
         MethodId::TypedArrayFrom => dispatch_ta_from(runtime, receiver, args, state, ctx),
         MethodId::TypedArrayOf => dispatch_ta_of(runtime, receiver, args),
@@ -17869,15 +17888,32 @@ fn write_typed_array_element(view_val: JsValue, idx: usize, value: JsValue) {
     clippy::cast_possible_wrap
 )]
 fn write_element(bytes: &mut [u8], o: usize, kind: TypedArrayKind, value: JsValue) {
+    // Spec `ToInt32(x)` / `ToUint32(x)` / `ToInt{8,16}`:
+    //   NaN, ±0, ±Infinity → 0
+    //   otherwise truncate toward zero, then wrap modulo 2^N.
+    // Casting `f64 as i32` in Rust saturates on ±Infinity, so we must
+    // pre-clamp NaN/±Infinity to 0 before the cast. For all integer kinds
+    // the final cast chain is: f64 → truncated_int_via_mod → signed/unsigned
+    // of the target width.
+    fn to_int_bits(n: f64) -> i64 {
+        if n.is_nan() || n.is_infinite() {
+            0
+        } else {
+            // Modular reduction to i64 — see spec §7.1.6 ToUint32 step 4.
+            #[allow(clippy::cast_possible_truncation)]
+            let int64 = n.trunc() as i64;
+            int64
+        }
+    }
     match kind {
         TypedArrayKind::Int8 => {
             let n = to_number(value);
-            let v = if n.is_nan() { 0 } else { n as i64 as i8 };
+            let v = to_int_bits(n) as i8;
             bytes[o] = v as u8;
         }
         TypedArrayKind::Uint8 => {
             let n = to_number(value);
-            let v = if n.is_nan() { 0 } else { n as i64 as u8 };
+            let v = to_int_bits(n) as u8;
             bytes[o] = v;
         }
         TypedArrayKind::Uint8Clamped => {
@@ -17893,22 +17929,22 @@ fn write_element(bytes: &mut [u8], o: usize, kind: TypedArrayKind, value: JsValu
         }
         TypedArrayKind::Int16 => {
             let n = to_number(value);
-            let v = if n.is_nan() { 0i16 } else { n as i64 as i16 };
+            let v = to_int_bits(n) as i16;
             bytes[o..o + 2].copy_from_slice(&v.to_le_bytes());
         }
         TypedArrayKind::Uint16 => {
             let n = to_number(value);
-            let v = if n.is_nan() { 0u16 } else { n as i64 as u16 };
+            let v = to_int_bits(n) as u16;
             bytes[o..o + 2].copy_from_slice(&v.to_le_bytes());
         }
         TypedArrayKind::Int32 => {
             let n = to_number(value);
-            let v = if n.is_nan() { 0i32 } else { n as i64 as i32 };
+            let v = to_int_bits(n) as i32;
             bytes[o..o + 4].copy_from_slice(&v.to_le_bytes());
         }
         TypedArrayKind::Uint32 => {
             let n = to_number(value);
-            let v = if n.is_nan() { 0u32 } else { n as i64 as u32 };
+            let v = to_int_bits(n) as u32;
             bytes[o..o + 4].copy_from_slice(&v.to_le_bytes());
         }
         TypedArrayKind::Float32 => {
@@ -17957,65 +17993,354 @@ fn ta_info(receiver: JsValue) -> Result<(&'static JsObject, TypedArrayKind, usiz
     Ok((obj, kind, length))
 }
 
-/// Resolve a relative index that can be negative.
-fn ta_resolve_index(arg: JsValue, length: usize) -> usize {
-    let n = to_number(arg);
-    if n.is_nan() {
-        return 0;
+/// Spec `ValidateTypedArray(O)` — throws TypeError when the view's backing
+/// buffer is detached or the fixed-length view is out-of-bounds relative to
+/// the buffer's current byte length. Returns the buffer for convenience.
+fn validate_typed_array_view(view: &JsObject) -> Result<&'static JsObject, JsError> {
+    let buffer_val = view
+        .get_own_property_by_name("$$buffer")
+        .ok_or_else(|| JsError::Type("not a typed array".into()))?;
+    let buf = obj_ref(buffer_val)
+        .ok_or_else(|| JsError::Type("TypedArray backing buffer is missing".into()))?;
+    if arraybuffer_is_detached(buf) {
+        return Err(JsError::Type(
+            "TypedArray backing buffer is detached".into(),
+        ));
     }
-    #[allow(clippy::cast_possible_truncation)]
-    let n = n as i64;
-    if n < 0 {
-        let adjusted = length as i64 + n;
-        if adjusted < 0 { 0 } else { adjusted as usize }
-    } else if (n as usize) > length {
-        length
+    let byte_offset = view
+        .get_own_property_by_name("$$byte_offset")
+        .and_then(|v| v.as_int())
+        .unwrap_or(0) as usize;
+    let total = buf.buffer_data().map_or(0, <[u8]>::len);
+    if view_is_out_of_bounds(view, total, byte_offset) {
+        return Err(JsError::Type("TypedArray is out of bounds".into()));
+    }
+    Ok(buf)
+}
+
+/// Variant of [`ta_info`] that additionally runs `ValidateTypedArray(O)`.
+fn ta_info_strict(
+    receiver: JsValue,
+) -> Result<(&'static JsObject, TypedArrayKind, usize), JsError> {
+    let (obj, kind, length) = ta_info(receiver)?;
+    validate_typed_array_view(obj)?;
+    Ok((obj, kind, length))
+}
+
+/// Spec `ToIntegerOrInfinity(value)` — trunc(ToNumber(value)), with NaN → 0
+/// and ±Infinity preserved. Throws if `value` is a Symbol or an object whose
+/// `Symbol.toPrimitive` / `valueOf` / `toString` throws.
+fn ta_to_integer_or_infinity(
+    arg: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<f64, JsError> {
+    let n = js_to_number(arg, state, ctx, runtime)?;
+    if n.is_nan() || n == 0.0 {
+        Ok(0.0)
+    } else if n.is_infinite() {
+        Ok(n)
     } else {
-        n as usize
+        Ok(n.trunc())
+    }
+}
+
+/// Resolve an index that can be negative-relative (like the `start`/`end`
+/// arguments to `slice`, `copyWithin`, `fill`, `indexOf`). Returns the clamped
+/// position in `[0, length]` after applying `ToIntegerOrInfinity`.
+fn ta_relative_index_clamped(
+    arg: JsValue,
+    length: usize,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<usize, JsError> {
+    let n = ta_to_integer_or_infinity(arg, state, ctx, runtime)?;
+    if n == f64::NEG_INFINITY {
+        return Ok(0);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let len_f = length as f64;
+    let result = if n < 0.0 {
+        (len_f + n).max(0.0)
+    } else if n == f64::INFINITY {
+        len_f
+    } else {
+        n.min(len_f)
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Ok(result as usize)
+}
+
+/// Lookup the default TypedArray constructor `BuiltinFn` for a kind.
+fn ta_default_ctor(kind: TypedArrayKind) -> BuiltinFn {
+    match kind {
+        TypedArrayKind::Int8 => BuiltinFn::Int8Array,
+        TypedArrayKind::Uint8 => BuiltinFn::Uint8Array,
+        TypedArrayKind::Uint8Clamped => BuiltinFn::Uint8ClampedArray,
+        TypedArrayKind::Int16 => BuiltinFn::Int16Array,
+        TypedArrayKind::Uint16 => BuiltinFn::Uint16Array,
+        TypedArrayKind::Int32 => BuiltinFn::Int32Array,
+        TypedArrayKind::Uint32 => BuiltinFn::Uint32Array,
+        TypedArrayKind::Float32 => BuiltinFn::Float32Array,
+        TypedArrayKind::Float64 => BuiltinFn::Float64Array,
+        TypedArrayKind::BigInt64 => BuiltinFn::BigInt64Array,
+        TypedArrayKind::BigUint64 => BuiltinFn::BigUint64Array,
+    }
+}
+
+/// True for BigInt{64,Uint64} typed-array kinds (spec `[[ContentType]]`
+/// = `BigInt`).
+fn ta_kind_is_bigint(kind: TypedArrayKind) -> bool {
+    matches!(kind, TypedArrayKind::BigInt64 | TypedArrayKind::BigUint64)
+}
+
+/// Spec `TypedArrayCreateSameType(exemplar, argumentList)` — constructs a new
+/// TypedArray using the *default* constructor for the exemplar's kind,
+/// bypassing `@@species`. Used by `toSorted`, `toReversed`, and `with` per
+/// spec §23.2.3.35 / §23.2.3.34 / §23.2.3.37. Validates that the result is
+/// attached and of sufficient length.
+fn typed_array_create_same_type(
+    exemplar: JsValue,
+    length: usize,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let (_, kind, _) = ta_info_strict(exemplar)?;
+    let default_ctor = ta_default_ctor(kind);
+    let ctor_val = make_builtin_fn_value(default_ctor);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let len_val = JsValue::new_int(length as i32);
+    let result = construct_value(ctor_val, &[len_val], ctor_val, state, ctx, runtime)?;
+    let result_obj = obj_ref(result)
+        .ok_or_else(|| JsError::Type("TypedArrayCreate failed to return a TypedArray".into()))?;
+    if !result_obj.has_own_property_by_name("$$is_typed_array") {
+        return Err(JsError::Type(
+            "TypedArrayCreate failed to return a TypedArray".into(),
+        ));
+    }
+    validate_typed_array_view(result_obj)?;
+    if typed_array_effective_length(result_obj) < length {
+        return Err(JsError::Type(
+            "TypedArrayCreate returned an array smaller than requested".into(),
+        ));
+    }
+    Ok(result)
+}
+
+/// Spec §23.2.4.1 `TypedArraySpeciesCreate(exemplar, argumentList)` with a
+/// single numeric argument (the requested length). Consults
+/// `exemplar.constructor[@@species]`, falls back to the default constructor
+/// for `exemplar`'s kind, and validates the result (non-detached, large
+/// enough, and same `[[ContentType]]`).
+fn typed_array_species_create(
+    exemplar: JsValue,
+    length: usize,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let (_, exemplar_kind, _) = ta_info_strict(exemplar)?;
+    let default_ctor = ta_default_ctor(exemplar_kind);
+    let ctor = species_constructor(exemplar, default_ctor, state, ctx, runtime)?;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let len_val = JsValue::new_int(length as i32);
+    let result = construct_value(ctor, &[len_val], ctor, state, ctx, runtime)?;
+    let result_obj = obj_ref(result)
+        .ok_or_else(|| JsError::Type("TypedArray species did not return a TypedArray".into()))?;
+    if !result_obj.has_own_property_by_name("$$is_typed_array") {
+        return Err(JsError::Type(
+            "TypedArray species did not return a TypedArray".into(),
+        ));
+    }
+    validate_typed_array_view(result_obj)?;
+    let result_kind_raw = result_obj
+        .get_own_property_by_name("$$kind")
+        .and_then(|v| v.as_int())
+        .unwrap_or(0);
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let result_kind = TypedArrayKind::from_u8(result_kind_raw as u8)
+        .ok_or_else(|| JsError::Type("TypedArray species has invalid kind".into()))?;
+    if ta_kind_is_bigint(exemplar_kind) != ta_kind_is_bigint(result_kind) {
+        return Err(JsError::Type(
+            "TypedArray species content type mismatch".into(),
+        ));
+    }
+    if typed_array_effective_length(result_obj) < length {
+        return Err(JsError::Type(
+            "TypedArray species returned an array smaller than requested".into(),
+        ));
+    }
+    Ok(result)
+}
+
+/// Write an element into a typed array after performing the spec-mandated
+/// numeric conversion (`ToBigInt` for BigInt arrays, `ToNumber` otherwise),
+/// observing and propagating side effects of user-land coercion. Silently
+/// drops out-of-range indexes (per `IsValidIntegerIndex`).
+fn ta_write_element_strict(
+    view_val: JsValue,
+    idx: usize,
+    value: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let Some(view) = obj_ref(view_val) else {
+        return Ok(());
+    };
+    let kind_raw = match view
+        .get_own_property_by_name("$$kind")
+        .and_then(|v| v.as_int())
+    {
+        Some(v) => v,
+        None => return Ok(()),
+    };
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let Some(kind) = TypedArrayKind::from_u8(kind_raw as u8) else {
+        return Ok(());
+    };
+    // Coerce the incoming value first — spec requires ToNumber/ToBigInt with
+    // full side effects before the element is written. ToNumber throws for
+    // BigInt per §7.1.4; the reverse (Number → ToBigInt on a BigInt array)
+    // throws per §7.1.13. A subsequent detach during coercion must still
+    // leave us well-defined: we simply become a no-op below once the buffer
+    // is gone.
+    let coerced = if ta_kind_is_bigint(kind) {
+        let v = js_to_bigint(value, state, ctx, runtime)?;
+        make_bigint_value(v)
+    } else {
+        // Reject BigInt values explicitly — `value_to_number` silently
+        // returns NaN, but the spec requires a TypeError (§7.1.4 step 1.h).
+        if get_bigint_value(value).is_some() {
+            return Err(JsError::Type(
+                "Cannot convert a BigInt value to a Number".into(),
+            ));
+        }
+        let n = js_to_number(value, state, ctx, runtime)?;
+        JsValue::new_float64(n)
+    };
+    write_typed_array_element(view_val, idx, coerced);
+    Ok(())
+}
+
+/// Spec `ToBigInt(value)` — throws TypeError for Numbers, Symbols, undefined,
+/// null, and objects that don't coerce through `valueOf`/`toString` to a
+/// BigInt-accepting primitive.
+fn js_to_bigint(
+    value: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<i128, JsError> {
+    let prim = if value.is_object() {
+        to_primitive_hint(value, "number", state, ctx, runtime)?
+    } else {
+        value
+    };
+    if let Some(v) = get_bigint_value(prim) {
+        return Ok(v);
+    }
+    match prim.tag() {
+        t if t == JsTag::Bool as i32 => Ok(i128::from(i32::from(prim.as_bool().unwrap_or(false)))),
+        t if t == JsTag::String as i32 || t == JsTag::StringRope as i32 => {
+            let s = to_string(prim);
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(0);
+            }
+            trimmed
+                .parse::<i128>()
+                .map_err(|_| JsError::Syntax(format!("Cannot convert {trimmed} to a BigInt")))
+        }
+        t if t == JsTag::Int as i32 || t == JsTag::Float64 as i32 => Err(JsError::Type(
+            "Cannot convert a Number value to a BigInt".into(),
+        )),
+        t if t == JsTag::Null as i32 => {
+            Err(JsError::Type("Cannot convert null to a BigInt".into()))
+        }
+        t if t == JsTag::Undefined as i32 => {
+            Err(JsError::Type("Cannot convert undefined to a BigInt".into()))
+        }
+        t if t == JsTag::Symbol as i32 => Err(JsError::Type(
+            "Cannot convert a Symbol value to a BigInt".into(),
+        )),
+        _ => Err(JsError::Type("Cannot convert value to a BigInt".into())),
     }
 }
 
 // ---------------------------------------------------------------------------
 // TypedArray.prototype.set(source, offset?)
 // ---------------------------------------------------------------------------
-fn dispatch_ta_set(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
-    let (_obj, _kind, length) = ta_info(receiver)?;
-    let source = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let offset_arg = args.get(1).copied().unwrap_or(JsValue::new_int(0));
-    let offset = to_number(offset_arg);
-    if offset < 0.0 || offset.is_nan() {
+fn dispatch_ta_set(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Step 1: ValidateTypedArray happens after reading offset per spec; we
+    // instead validate here and re-validate via ta_info_strict after
+    // observables so that detachments triggered by ToInteger propagate.
+    let (_, _, _) = ta_info(receiver)?;
+    let offset_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let offset_f = ta_to_integer_or_infinity(offset_arg, state, ctx, runtime)?;
+    if offset_f < 0.0 {
         return Err(JsError::Range("offset is out of bounds".into()));
     }
+    // Re-run validate after possible ToInteger side effects (detaching).
+    let (_, _, dst_len) = ta_info_strict(receiver)?;
+    let source = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let offset = offset as usize;
+    let offset = offset_f as usize;
 
-    if let Some(src_obj) = obj_ref(source) {
-        if src_obj.has_own_property_by_name("$$is_typed_array") {
-            // Source is a typed array
-            let src_len = typed_array_effective_length(src_obj);
-            if offset + src_len > length {
-                return Err(JsError::Range("source is too large".into()));
+    // ToObject(source) — throws for null/undefined per spec step 10.
+    let src_obj = match obj_ref(source) {
+        Some(o) => o,
+        None => {
+            if source.is_null_or_undefined() {
+                return Err(JsError::Type("TypedArray.set: source is nullish".into()));
             }
-            for i in 0..src_len {
-                let v = read_typed_array_element(src_obj, i).unwrap_or(JsValue::UNDEFINED);
-                write_typed_array_element(receiver, offset + i, v);
-            }
-        } else {
-            // Array-like source
-            #[allow(clippy::cast_sign_loss)]
-            let src_len = src_obj
-                .get_property_by_name("length")
-                .map(to_number)
-                .unwrap_or(0.0) as usize;
-            if offset + src_len > length {
-                return Err(JsError::Range("source is too large".into()));
-            }
-            for i in 0..src_len {
-                let v = src_obj
-                    .get_property_by_name(&i.to_string())
-                    .unwrap_or(JsValue::UNDEFINED);
-                write_typed_array_element(receiver, offset + i, v);
-            }
+            // Primitives boxed transiently; treat as array-like with length 0.
+            return Ok(JsValue::UNDEFINED);
+        }
+    };
+
+    if src_obj.has_own_property_by_name("$$is_typed_array") {
+        // Source is a typed array — validate it is not detached/OOB.
+        validate_typed_array_view(src_obj)?;
+        let src_len = typed_array_effective_length(src_obj);
+        if offset > dst_len || src_len > dst_len - offset {
+            return Err(JsError::Range("source is too large".into()));
+        }
+        // Read first, write second — same buffer aliasing is thus handled.
+        let mut tmp = Vec::with_capacity(src_len);
+        for i in 0..src_len {
+            tmp.push(read_typed_array_element(src_obj, i).unwrap_or(JsValue::UNDEFINED));
+        }
+        for (i, v) in tmp.into_iter().enumerate() {
+            ta_write_element_strict(receiver, offset + i, v, state, ctx, runtime)?;
+        }
+    } else {
+        // Array-like source. Spec step 16.b: read length first.
+        let src_len_f = length_of_array_like_f64(src_obj, source, state, ctx, runtime)?;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let src_len = src_len_f as usize;
+        if offset > dst_len || src_len > dst_len - offset {
+            return Err(JsError::Range("source is too large".into()));
+        }
+        for i in 0..src_len {
+            let v = get_object_property_with_accessors(
+                src_obj,
+                source,
+                &i.to_string(),
+                state,
+                ctx,
+                runtime,
+            )?;
+            ta_write_element_strict(receiver, offset + i, v, state, ctx, runtime)?;
         }
     }
     Ok(JsValue::UNDEFINED)
@@ -18025,23 +18350,24 @@ fn dispatch_ta_set(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsErr
 // TypedArray.prototype.subarray(begin?, end?)
 // ---------------------------------------------------------------------------
 fn dispatch_ta_subarray(
-    runtime: &mut JsRuntime,
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    // subarray does NOT require the view to currently be in-bounds — it
+    // produces a new view that shares the buffer. But it does need the view
+    // to have a valid internal slot; ta_info handles that.
     let (obj, kind, length) = ta_info(receiver)?;
-    let begin = args
-        .first()
-        .copied()
-        .map_or(0, |v| ta_resolve_index(v, length));
-    let end = args.get(1).copied().map_or(length, |v| {
-        if v.is_undefined() {
-            length
-        } else {
-            ta_resolve_index(v, length)
-        }
-    });
-    let end = if end > length { length } else { end };
+    let begin_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let begin = ta_relative_index_clamped(begin_arg, length, state, ctx, runtime)?;
+    let end_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let end = if end_arg.is_undefined() {
+        length
+    } else {
+        ta_relative_index_clamped(end_arg, length, state, ctx, runtime)?
+    };
     let new_len = end.saturating_sub(begin);
     let buffer = obj
         .get_own_property_by_name("$$buffer")
@@ -18052,44 +18378,88 @@ fn dispatch_ta_subarray(
         .and_then(|v| v.as_int())
         .unwrap_or(0) as usize;
     let new_byte_offset = base_offset + begin * kind.element_size();
-    Ok(make_typed_array_view(
+
+    // Spec calls TypedArraySpeciesCreate(O, [buffer, newByteOffset, newLength])
+    // — consult Symbol.species for a non-default constructor.
+    let default_ctor = ta_default_ctor(kind);
+    let ctor = species_constructor(receiver, default_ctor, state, ctx, runtime)?;
+    // Fast path: default constructor — build the view directly.
+    if ctor.tag() == JsTag::FunctionBytecode as i32 {
+        let idx = ctor.as_ptr().map_or(0, |p| p as usize);
+        if idx == BUILTIN_FN_MARKER + default_ctor as usize {
+            return Ok(make_typed_array_view(
+                runtime,
+                buffer,
+                new_byte_offset,
+                new_len,
+                kind,
+            ));
+        }
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let new_byte_offset_val = JsValue::new_int(new_byte_offset as i32);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let new_len_val = JsValue::new_int(new_len as i32);
+    let result = construct_value(
+        ctor,
+        &[buffer, new_byte_offset_val, new_len_val],
+        ctor,
+        state,
+        ctx,
         runtime,
-        buffer,
-        new_byte_offset,
-        new_len,
-        kind,
-    ))
+    )?;
+    let result_obj = obj_ref(result)
+        .ok_or_else(|| JsError::Type("TypedArray species did not return a TypedArray".into()))?;
+    if !result_obj.has_own_property_by_name("$$is_typed_array") {
+        return Err(JsError::Type(
+            "TypedArray species did not return a TypedArray".into(),
+        ));
+    }
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
 // TypedArray.prototype.slice(begin?, end?)
 // ---------------------------------------------------------------------------
 fn dispatch_ta_slice(
-    runtime: &mut JsRuntime,
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let (obj, kind, length) = ta_info(receiver)?;
-    let begin = args
-        .first()
-        .copied()
-        .map_or(0, |v| ta_resolve_index(v, length));
-    let end = args.get(1).copied().map_or(length, |v| {
-        if v.is_undefined() {
-            length
-        } else {
-            ta_resolve_index(v, length)
-        }
-    });
-    let end = if end > length { length } else { end };
+    let (_, kind, length) = ta_info_strict(receiver)?;
+    let begin_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let begin = ta_relative_index_clamped(begin_arg, length, state, ctx, runtime)?;
+    let end_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let end = if end_arg.is_undefined() {
+        length
+    } else {
+        ta_relative_index_clamped(end_arg, length, state, ctx, runtime)?
+    };
     let new_len = end.saturating_sub(begin);
-    let byte_len = new_len * kind.element_size();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let new_buffer = construct_array_buffer(runtime, &[JsValue::new_int(byte_len as i32)])?;
-    let result = make_typed_array_view(runtime, new_buffer, 0, new_len, kind);
+
+    // Re-fetch receiver's view in case user-code via ToInteger detached the
+    // buffer; ta_info_strict at slice-start passed, but the index coercions
+    // can detach between here and writing.
+    let result = typed_array_species_create(receiver, new_len, state, ctx, runtime)?;
+    let (obj_after, _, _) = ta_info(receiver)?;
+    // If the source view is now OOB or the buffer detached, copying nothing
+    // leaves the freshly-zeroed result alone per spec.
+    if validate_typed_array_view(obj_after).is_err() {
+        return Ok(result);
+    }
+    let result_kind_raw = obj_ref(result)
+        .and_then(|o| o.get_own_property_by_name("$$kind"))
+        .and_then(|v| v.as_int())
+        .unwrap_or(0);
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let result_kind = TypedArrayKind::from_u8(result_kind_raw as u8).unwrap_or(kind);
     for i in 0..new_len {
-        let v = read_typed_array_element(obj, begin + i).unwrap_or(JsValue::UNDEFINED);
-        write_typed_array_element(result, i, v);
+        let v = read_typed_array_element(obj_after, begin + i).unwrap_or(JsValue::UNDEFINED);
+        if ta_kind_is_bigint(kind) == ta_kind_is_bigint(result_kind) {
+            write_typed_array_element(result, i, v);
+        }
     }
     Ok(result)
 }
@@ -18097,23 +18467,35 @@ fn dispatch_ta_slice(
 // ---------------------------------------------------------------------------
 // TypedArray.prototype.fill(value, start?, end?)
 // ---------------------------------------------------------------------------
-fn dispatch_ta_fill(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
-    let (_obj, _kind, length) = ta_info(receiver)?;
+fn dispatch_ta_fill(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let (_, kind, length) = ta_info_strict(receiver)?;
     let value = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let start = args
-        .get(1)
-        .copied()
-        .map_or(0, |v| ta_resolve_index(v, length));
-    let end = args.get(2).copied().map_or(length, |v| {
-        if v.is_undefined() {
-            length
-        } else {
-            ta_resolve_index(v, length)
-        }
-    });
-    let end = if end > length { length } else { end };
+    // Spec: coerce value first (ToBigInt / ToNumber), then ToInteger on start/
+    // end. Both conversions can run user code before any writes.
+    let coerced_value = if ta_kind_is_bigint(kind) {
+        make_bigint_value(js_to_bigint(value, state, ctx, runtime)?)
+    } else {
+        JsValue::new_float64(js_to_number(value, state, ctx, runtime)?)
+    };
+    let start_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let start = ta_relative_index_clamped(start_arg, length, state, ctx, runtime)?;
+    let end_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    let end = if end_arg.is_undefined() {
+        length
+    } else {
+        ta_relative_index_clamped(end_arg, length, state, ctx, runtime)?
+    };
+    // Re-validate after index conversions.
+    let (_, _, cur_len) = ta_info_strict(receiver)?;
+    let end = end.min(cur_len);
     for i in start..end {
-        write_typed_array_element(receiver, i, value);
+        write_typed_array_element(receiver, i, coerced_value);
     }
     Ok(receiver)
 }
@@ -18121,31 +18503,34 @@ fn dispatch_ta_fill(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsEr
 // ---------------------------------------------------------------------------
 // TypedArray.prototype.copyWithin(target, start, end?)
 // ---------------------------------------------------------------------------
-fn dispatch_ta_copy_within(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
-    let (_obj, _kind, length) = ta_info(receiver)?;
-    let target = args
-        .first()
-        .copied()
-        .map_or(0, |v| ta_resolve_index(v, length));
-    let start = args
-        .get(1)
-        .copied()
-        .map_or(0, |v| ta_resolve_index(v, length));
-    let end = args.get(2).copied().map_or(length, |v| {
-        if v.is_undefined() {
-            length
-        } else {
-            ta_resolve_index(v, length)
-        }
-    });
-    let end = if end > length { length } else { end };
-    let count = std::cmp::min(end.saturating_sub(start), length.saturating_sub(target));
+fn dispatch_ta_copy_within(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let (_, _, length) = ta_info_strict(receiver)?;
+    let target_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let target = ta_relative_index_clamped(target_arg, length, state, ctx, runtime)?;
+    let start_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let start = ta_relative_index_clamped(start_arg, length, state, ctx, runtime)?;
+    let end_arg = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+    let end = if end_arg.is_undefined() {
+        length
+    } else {
+        ta_relative_index_clamped(end_arg, length, state, ctx, runtime)?
+    };
+    // Re-validate; user code during index conversion may have detached.
+    let (obj, _, cur_len) = ta_info_strict(receiver)?;
+    let target = target.min(cur_len);
+    let start = start.min(cur_len);
+    let end = end.min(cur_len);
+    let count = std::cmp::min(end.saturating_sub(start), cur_len.saturating_sub(target));
     if count == 0 {
         return Ok(receiver);
     }
-    // Read elements first to avoid aliasing issues
     let mut tmp = Vec::with_capacity(count);
-    let obj = obj_ref(receiver).ok_or_else(|| JsError::Type("not a typed array".into()))?;
     for i in 0..count {
         tmp.push(read_typed_array_element(obj, start + i).unwrap_or(JsValue::UNDEFINED));
     }
@@ -18158,19 +18543,33 @@ fn dispatch_ta_copy_within(receiver: JsValue, args: &[JsValue]) -> Result<JsValu
 // ---------------------------------------------------------------------------
 // TypedArray.prototype.indexOf(value, fromIndex?)
 // ---------------------------------------------------------------------------
-fn dispatch_ta_index_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
-    let (obj, _kind, length) = ta_info(receiver)?;
+fn dispatch_ta_index_of(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
+    if length == 0 {
+        return Ok(JsValue::new_int(-1));
+    }
     let search = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let from = args.get(1).copied().map_or(0i64, |v| {
-        let n = to_number(v);
-        if n.is_nan() { 0 } else { n as i64 }
-    });
+    let from_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let from_f = ta_to_integer_or_infinity(from_arg, state, ctx, runtime)?;
+    // Per spec: if fromIndex >= length, return -1. +Infinity lands us here.
+    #[allow(clippy::cast_precision_loss)]
+    if from_f >= length as f64 {
+        return Ok(JsValue::new_int(-1));
+    }
     #[allow(clippy::cast_possible_truncation)]
-    let start = if from < 0 {
-        let s = length as i64 + from;
+    let start = if from_f == f64::NEG_INFINITY {
+        0
+    } else if from_f < 0.0 {
+        let s = length as i64 + from_f as i64;
         if s < 0 { 0usize } else { s as usize }
     } else {
-        from as usize
+        from_f as usize
     };
     for i in start..length {
         let elem = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
@@ -18185,27 +18584,39 @@ fn dispatch_ta_index_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, 
 // ---------------------------------------------------------------------------
 // TypedArray.prototype.lastIndexOf(value, fromIndex?)
 // ---------------------------------------------------------------------------
-fn dispatch_ta_last_index_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
-    let (obj, _kind, length) = ta_info(receiver)?;
+fn dispatch_ta_last_index_of(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
     if length == 0 {
         return Ok(JsValue::new_int(-1));
     }
     let search = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let from = args.get(1).copied().map_or(length as i64 - 1, |v| {
-        let n = to_number(v);
-        if n.is_nan() { 0 } else { n as i64 }
-    });
+    // Default fromIndex is length - 1 (spec step 3).
+    #[allow(clippy::cast_precision_loss)]
+    let from_f = if args.len() >= 2 {
+        ta_to_integer_or_infinity(args[1], state, ctx, runtime)?
+    } else {
+        length as f64 - 1.0
+    };
+    if from_f == f64::NEG_INFINITY {
+        return Ok(JsValue::new_int(-1));
+    }
     #[allow(clippy::cast_possible_truncation)]
-    let start = if from < 0 {
-        let s = length as i64 + from;
+    let start = if from_f < 0.0 {
+        let s = length as i64 + from_f as i64;
         if s < 0 {
             return Ok(JsValue::new_int(-1));
         }
         s as usize
-    } else if from as usize >= length {
+    } else if from_f >= length as f64 - 1.0 {
         length - 1
     } else {
-        from as usize
+        from_f as usize
     };
     for i in (0..=start).rev() {
         let elem = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
@@ -18220,19 +18631,32 @@ fn dispatch_ta_last_index_of(receiver: JsValue, args: &[JsValue]) -> Result<JsVa
 // ---------------------------------------------------------------------------
 // TypedArray.prototype.includes(value, fromIndex?)
 // ---------------------------------------------------------------------------
-fn dispatch_ta_includes(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
-    let (obj, _kind, length) = ta_info(receiver)?;
+fn dispatch_ta_includes(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
+    if length == 0 {
+        return Ok(JsValue::new_bool(false));
+    }
     let search = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let from = args.get(1).copied().map_or(0i64, |v| {
-        let n = to_number(v);
-        if n.is_nan() { 0 } else { n as i64 }
-    });
+    let from_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let from_f = ta_to_integer_or_infinity(from_arg, state, ctx, runtime)?;
+    #[allow(clippy::cast_precision_loss)]
+    if from_f >= length as f64 {
+        return Ok(JsValue::new_bool(false));
+    }
     #[allow(clippy::cast_possible_truncation)]
-    let start = if from < 0 {
-        let s = length as i64 + from;
+    let start = if from_f == f64::NEG_INFINITY {
+        0
+    } else if from_f < 0.0 {
+        let s = length as i64 + from_f as i64;
         if s < 0 { 0usize } else { s as usize }
     } else {
-        from as usize
+        from_f as usize
     };
     for i in start..length {
         let elem = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
@@ -18247,18 +18671,23 @@ fn dispatch_ta_includes(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, 
 // TypedArray.prototype.join(separator?)
 // ---------------------------------------------------------------------------
 fn dispatch_ta_join(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
-    let (obj, _kind, length) = ta_info(receiver)?;
-    let sep = args.first().copied().map_or(",".to_owned(), |v| {
-        if v.is_undefined() {
-            ",".to_owned()
-        } else {
-            value_to_string(v)
-        }
-    });
+    // Spec order: ValidateTypedArray(O) first, THEN ToString(separator). Our
+    // ta_info_strict handles both attached and in-bounds checks.
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
+    let sep_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let sep = if sep_arg.is_undefined() {
+        ",".to_owned()
+    } else {
+        value_to_string(sep_arg)
+    };
     let mut parts = Vec::with_capacity(length);
     for i in 0..length {
         let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
-        parts.push(value_to_string(v));
+        if v.is_null_or_undefined() {
+            parts.push(String::new());
+        } else {
+            parts.push(value_to_string(v));
+        }
     }
     Ok(methods::make_string_value(&parts.join(&sep)))
 }
@@ -18267,7 +18696,7 @@ fn dispatch_ta_join(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsEr
 // TypedArray.prototype.reverse()
 // ---------------------------------------------------------------------------
 fn dispatch_ta_reverse(receiver: JsValue) -> Result<JsValue, JsError> {
-    let (obj, _kind, length) = ta_info(receiver)?;
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
     if length <= 1 {
         return Ok(receiver);
     }
@@ -18293,7 +18722,7 @@ fn dispatch_ta_for_each(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let (obj, _kind, length) = ta_info(receiver)?;
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !is_callable(callback) {
         return Err(JsError::Type(
@@ -18320,7 +18749,7 @@ fn dispatch_ta_map(
     state: &mut VmState<'_>,
     ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
-    let (obj, kind, length) = ta_info(receiver)?;
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !is_callable(callback) {
         return Err(JsError::Type(
@@ -18328,16 +18757,13 @@ fn dispatch_ta_map(
         ));
     }
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let byte_len = length * kind.element_size();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let new_buffer = construct_array_buffer(runtime, &[JsValue::new_int(byte_len as i32)])?;
-    let result = make_typed_array_view(runtime, new_buffer, 0, length, kind);
+    let result = typed_array_species_create(receiver, length, state, ctx, runtime)?;
     for i in 0..length {
         let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let idx = JsValue::new_int(i as i32);
         let mapped = invoke_callable(callback, this_arg, &[v, idx, receiver], state, ctx, runtime)?;
-        write_typed_array_element(result, i, mapped);
+        ta_write_element_strict(result, i, mapped, state, ctx, runtime)?;
     }
     Ok(result)
 }
@@ -18352,7 +18778,7 @@ fn dispatch_ta_filter(
     state: &mut VmState<'_>,
     ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
-    let (obj, kind, length) = ta_info(receiver)?;
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !is_callable(callback) {
         return Err(JsError::Type(
@@ -18370,10 +18796,7 @@ fn dispatch_ta_filter(
             kept.push(v);
         }
     }
-    let byte_len = kept.len() * kind.element_size();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let new_buffer = construct_array_buffer(runtime, &[JsValue::new_int(byte_len as i32)])?;
-    let result = make_typed_array_view(runtime, new_buffer, 0, kept.len(), kind);
+    let result = typed_array_species_create(receiver, kept.len(), state, ctx, runtime)?;
     for (i, v) in kept.into_iter().enumerate() {
         write_typed_array_element(result, i, v);
     }
@@ -18390,7 +18813,7 @@ fn dispatch_ta_reduce(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let (obj, _kind, length) = ta_info(receiver)?;
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !is_callable(callback) {
         return Err(JsError::Type(
@@ -18438,7 +18861,7 @@ fn dispatch_ta_reduce_right(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let (obj, _kind, length) = ta_info(receiver)?;
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !is_callable(callback) {
         return Err(JsError::Type(
@@ -18486,7 +18909,7 @@ fn dispatch_ta_every(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let (obj, _kind, length) = ta_info(receiver)?;
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !is_callable(callback) {
         return Err(JsError::Type("callback is not a function".into()));
@@ -18514,7 +18937,7 @@ fn dispatch_ta_some(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let (obj, _kind, length) = ta_info(receiver)?;
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !is_callable(callback) {
         return Err(JsError::Type("callback is not a function".into()));
@@ -18542,7 +18965,7 @@ fn dispatch_ta_find(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let (obj, _kind, length) = ta_info(receiver)?;
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !is_callable(callback) {
         return Err(JsError::Type("callback is not a function".into()));
@@ -18570,7 +18993,7 @@ fn dispatch_ta_find_index(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let (obj, _kind, length) = ta_info(receiver)?;
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !is_callable(callback) {
         return Err(JsError::Type("callback is not a function".into()));
@@ -18598,7 +19021,7 @@ fn dispatch_ta_find_last(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let (obj, _kind, length) = ta_info(receiver)?;
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !is_callable(callback) {
         return Err(JsError::Type("callback is not a function".into()));
@@ -18626,7 +19049,7 @@ fn dispatch_ta_find_last_index(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let (obj, _kind, length) = ta_info(receiver)?;
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !is_callable(callback) {
         return Err(JsError::Type("callback is not a function".into()));
@@ -18655,8 +19078,14 @@ fn dispatch_ta_sort(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let (obj, _kind, length) = ta_info(receiver)?;
+    // Spec step 1: if comparefn is non-undefined and not callable, throw.
     let compare_fn = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !compare_fn.is_undefined() && !is_callable(compare_fn) {
+        return Err(JsError::Type(
+            "TypedArray.prototype.sort comparator is not a function".into(),
+        ));
+    }
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
 
     let mut elems = Vec::with_capacity(length);
     for i in 0..length {
@@ -18669,7 +19098,7 @@ fn dispatch_ta_sort(
         if sort_error.is_some() {
             return std::cmp::Ordering::Equal;
         }
-        if !compare_fn.is_undefined() && !compare_fn.is_null_or_undefined() {
+        if !compare_fn.is_undefined() {
             match invoke_callable(
                 compare_fn,
                 JsValue::UNDEFINED,
@@ -18711,7 +19140,14 @@ fn dispatch_ta_sort(
 /// - NaN sorts after everything
 /// - -0 < +0
 /// - Otherwise numeric comparison
+/// - BigInt vs BigInt: direct integer comparison (no ToNumber loss)
 fn ta_default_compare(a: JsValue, b: JsValue) -> std::cmp::Ordering {
+    // BigInt TypedArrays: read elements stay tagged as BigInt. ToNumber drops
+    // precision (and returns NaN for values outside i54 range). Compare via
+    // the actual integer values instead.
+    if let (Some(ai), Some(bi)) = (get_bigint_value(a), get_bigint_value(b)) {
+        return ai.cmp(&bi);
+    }
     let af = to_number(a);
     let bf = to_number(b);
     // Handle NaN: NaN sorts to end
@@ -18740,17 +19176,21 @@ fn ta_default_compare(a: JsValue, b: JsValue) -> std::cmp::Ordering {
 // TypedArray.prototype.toSorted(compareFn?)
 // ---------------------------------------------------------------------------
 fn dispatch_ta_to_sorted(
-    runtime: &mut JsRuntime,
     receiver: JsValue,
     args: &[JsValue],
     state: &mut VmState<'_>,
     ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let (obj, kind, length) = ta_info(receiver)?;
-    let byte_len = length * kind.element_size();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let new_buffer = construct_array_buffer(runtime, &[JsValue::new_int(byte_len as i32)])?;
-    let result = make_typed_array_view(runtime, new_buffer, 0, length, kind);
+    // Spec requires compareFn check before anything else.
+    let compare_fn = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if !compare_fn.is_undefined() && !is_callable(compare_fn) {
+        return Err(JsError::Type(
+            "TypedArray.prototype.toSorted comparator is not a function".into(),
+        ));
+    }
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
+    let result = typed_array_create_same_type(receiver, length, state, ctx, runtime)?;
     for i in 0..length {
         let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
         write_typed_array_element(result, i, v);
@@ -18762,12 +19202,14 @@ fn dispatch_ta_to_sorted(
 // ---------------------------------------------------------------------------
 // TypedArray.prototype.toReversed()
 // ---------------------------------------------------------------------------
-fn dispatch_ta_to_reversed(runtime: &mut JsRuntime, receiver: JsValue) -> Result<JsValue, JsError> {
-    let (obj, kind, length) = ta_info(receiver)?;
-    let byte_len = length * kind.element_size();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let new_buffer = construct_array_buffer(runtime, &[JsValue::new_int(byte_len as i32)])?;
-    let result = make_typed_array_view(runtime, new_buffer, 0, length, kind);
+fn dispatch_ta_to_reversed(
+    receiver: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
+    let result = typed_array_create_same_type(receiver, length, state, ctx, runtime)?;
     for i in 0..length {
         let v = read_typed_array_element(obj, length - 1 - i).unwrap_or(JsValue::UNDEFINED);
         write_typed_array_element(result, i, v);
@@ -18779,67 +19221,125 @@ fn dispatch_ta_to_reversed(runtime: &mut JsRuntime, receiver: JsValue) -> Result
 // TypedArray.prototype.with(index, value)
 // ---------------------------------------------------------------------------
 fn dispatch_ta_with(
-    runtime: &mut JsRuntime,
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let (obj, kind, length) = ta_info(receiver)?;
+    // Spec §23.2.3.37: captures `len` once up front; the final bounds check
+    // runs after value coercion against the *current* length (via
+    // IsValidIntegerIndex / MakeTypedArrayWithBufferWitnessRecord), while the
+    // result TypedArray and iteration use the captured `len`.
+    let (_, kind, length) = ta_info_strict(receiver)?;
     let idx_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let value = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let n = to_number(idx_arg);
-    #[allow(clippy::cast_possible_truncation)]
-    let idx = if n < 0.0 {
-        let s = length as i64 + n as i64;
-        if s < 0 {
-            return Err(JsError::Range("Invalid index".into()));
-        }
-        s as usize
+    let relative = ta_to_integer_or_infinity(idx_arg, state, ctx, runtime)?;
+    #[allow(clippy::cast_precision_loss)]
+    let len_f = length as f64;
+    let actual_idx = if relative < 0.0 {
+        len_f + relative
     } else {
-        n as usize
+        relative
     };
-    if idx >= length {
-        return Err(JsError::Range("Invalid index".into()));
+    let coerced = if ta_kind_is_bigint(kind) {
+        make_bigint_value(js_to_bigint(value, state, ctx, runtime)?)
+    } else {
+        JsValue::new_float64(js_to_number(value, state, ctx, runtime)?)
+    };
+    // Re-fetch *current* length/validity for IsValidIntegerIndex — the value
+    // coercion may have resized or detached the buffer.
+    let (obj, _, cur_len) = ta_info(receiver)?;
+    validate_typed_array_view(obj)?;
+    #[allow(clippy::cast_precision_loss)]
+    if actual_idx < 0.0 || actual_idx >= cur_len as f64 {
+        return Err(JsError::Range("Invalid TypedArray index".into()));
     }
-    let byte_len = length * kind.element_size();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let new_buffer = construct_array_buffer(runtime, &[JsValue::new_int(byte_len as i32)])?;
-    let result = make_typed_array_view(runtime, new_buffer, 0, length, kind);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let idx = actual_idx as usize;
+    // Result uses the *captured* length from step 4, not cur_len.
+    let result = typed_array_create_same_type(receiver, length, state, ctx, runtime)?;
     for i in 0..length {
-        let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
+        let v = if i == idx {
+            coerced
+        } else {
+            read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED)
+        };
         write_typed_array_element(result, i, v);
     }
-    write_typed_array_element(result, idx, value);
     Ok(result)
 }
 
 // ---------------------------------------------------------------------------
 // TypedArray.prototype.at(index)
 // ---------------------------------------------------------------------------
-fn dispatch_ta_at(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
-    let (obj, _kind, length) = ta_info(receiver)?;
+fn dispatch_ta_at(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
     let idx_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let n = to_number(idx_arg);
-    #[allow(clippy::cast_possible_truncation)]
-    let idx = if n < 0.0 {
-        let s = length as i64 + n as i64;
-        if s < 0 {
-            return Ok(JsValue::UNDEFINED);
-        }
-        s as usize
+    let relative = ta_to_integer_or_infinity(idx_arg, state, ctx, runtime)?;
+    #[allow(clippy::cast_precision_loss)]
+    let len_f = length as f64;
+    let k = if relative < 0.0 {
+        len_f + relative
     } else {
-        n as usize
+        relative
     };
-    if idx >= length {
+    if k < 0.0 || k >= len_f {
         return Ok(JsValue::UNDEFINED);
     }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let idx = k as usize;
     Ok(read_typed_array_element(obj, idx).unwrap_or(JsValue::UNDEFINED))
 }
 
 // ---------------------------------------------------------------------------
-// TypedArray.prototype.toString() / toLocaleString()
+// TypedArray.prototype.toString()
 // ---------------------------------------------------------------------------
 fn dispatch_ta_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
     dispatch_ta_join(receiver, &[])
+}
+
+// ---------------------------------------------------------------------------
+// TypedArray.prototype.toLocaleString([reserved])
+// ---------------------------------------------------------------------------
+///
+/// Per spec §23.2.3.30, `toLocaleString` must:
+/// 1. Perform `ValidateTypedArray(O)` (throws TypeError on detached/OOB).
+/// 2. For each index in `[0, length)`: a. Read element via `Get(O, ToString(k))`. b. If
+///    non-null/undefined, call `Invoke(element, "toLocaleString")`. c. Coerce result to string.
+/// 3. Join with "," (implementation-defined separator; the spec permits any, but tests expect `,`).
+fn dispatch_ta_to_locale_string(
+    receiver: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let (obj, _kind, length) = ta_info_strict(receiver)?;
+    let mut parts = Vec::with_capacity(length);
+    for i in 0..length {
+        let v = read_typed_array_element(obj, i).unwrap_or(JsValue::UNDEFINED);
+        let s = if v.is_null_or_undefined() {
+            String::new()
+        } else {
+            let tls = get_own_or_inherited_prop(v, "toLocaleString", state, ctx, runtime)?;
+            if !is_callable(tls) {
+                // Fall back to ToString; some primitives (Number, BigInt) still
+                // need a string representation even without a callable tls.
+                value_to_string(v)
+            } else {
+                let r = invoke_callable(tls, v, &[], state, ctx, runtime)?;
+                value_to_string(r)
+            }
+        };
+        parts.push(s);
+    }
+    Ok(methods::make_string_value(&parts.join(",")))
 }
 
 // ---------------------------------------------------------------------------
