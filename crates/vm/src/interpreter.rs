@@ -1374,6 +1374,16 @@ fn lookup_global_this(this_val: JsValue, name: &str) -> Option<JsValue> {
     None
 }
 
+/// Retrieve the real globalThis object stored under `$$global_this` in
+/// the globals table. Inside a strict-mode callee, `state.this_val` is
+/// `undefined` — but name-resolution for unqualified global references
+/// must still consult the script-level global `this` object (where
+/// `Object.defineProperty(this, ...)` installs properties).
+fn resolve_global_this(state: &VmState<'_>) -> Option<JsValue> {
+    let globals = unsafe { &*state.globals };
+    globals.get("$$global_this").copied()
+}
+
 /// Resolve a built-in global name to its value.
 fn resolve_builtin_global(name: &str) -> Option<JsValue> {
     match name {
@@ -1734,26 +1744,48 @@ fn exec_get_global(
 
     // Check user-defined globals (so harness overrides take effect)
     let globals = unsafe { &*state.globals };
-    let val = if let Some(v) = globals.get(&name) {
-        *v
-    } else if name == "globalThis" {
-        state.this_val
-    } else if let Some(builtin) = resolve_builtin_global(&name) {
-        builtin
-    } else if is_known_global(&name) {
-        JsValue::UNDEFINED
-    } else if let Some(v) = lookup_global_this(state.this_val, &name) {
-        // Check the global `this` object (for properties set via `this.x = ...`)
-        v
-    } else if state.pc < state.bytecode.len() && state.bytecode[state.pc] == Op::TypeOf as u8 {
+    if let Some(v) = globals.get(&name) {
+        state.stack.push(*v);
+        return Ok(());
+    }
+    if name == "globalThis" {
+        state.stack.push(state.this_val);
+        return Ok(());
+    }
+    if let Some(builtin) = resolve_builtin_global(&name) {
+        state.stack.push(builtin);
+        return Ok(());
+    }
+    if is_known_global(&name) {
+        state.stack.push(JsValue::UNDEFINED);
+        return Ok(());
+    }
+    // Check the global `this` object (for properties set via `this.x = ...`
+    // or `Object.defineProperty(this, ...)`). Accessor getters must be
+    // invoked here so that `x` at script scope reads through a
+    // user-installed getter on the global object. Use the real script
+    // `globalThis` (stored under `$$global_this`) rather than
+    // `state.this_val`, which is `undefined` inside strict callees.
+    if let Some(g) = resolve_global_this(state)
+        && let Some(ptr) = g.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some((getter, _setter)) = obj.get_accessor(&name) {
+            let result = invoke_callable(getter, g, &[], state, ctx, runtime)?;
+            state.stack.push(result);
+            return Ok(());
+        }
+        if let Some(v) = obj.get_property_by_name(&name) {
+            state.stack.push(v);
+            return Ok(());
+        }
+    }
+    if state.pc < state.bytecode.len() && state.bytecode[state.pc] == Op::TypeOf as u8 {
         // typeof undeclaredVar === "undefined" is valid JS
-        JsValue::UNDEFINED
-    } else {
-        return Err(JsError::Reference(format!("{name} is not defined")));
-    };
-
-    state.stack.push(val);
-    Ok(())
+        state.stack.push(JsValue::UNDEFINED);
+        return Ok(());
+    }
+    Err(JsError::Reference(format!("{name} is not defined")))
 }
 
 fn exec_set_global(
@@ -1795,33 +1827,66 @@ fn exec_set_global(
 /// strict-mode functions (ES 8.1.1.4.5).
 fn exec_set_global_strict(
     state: &mut VmState<'_>,
-    _ctx: &mut JsContext,
-    _runtime: &mut JsRuntime,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
 ) -> Result<(), JsError> {
     let atom_idx = read_u32(state)?;
     let val = stack_peek(&state.stack)?;
     let name = get_constant_string_name(state, atom_idx);
 
-    let globals = unsafe { &*state.globals };
-    let exists = globals.contains_key(&name)
-        || resolve_builtin_global(&name).is_some()
-        || is_known_global(&name)
-        || lookup_global_this(state.this_val, &name).is_some();
-    if !exists {
+    let globals_imm = unsafe { &*state.globals };
+    let in_globals = globals_imm.contains_key(&name);
+    let is_builtin = resolve_builtin_global(&name).is_some() || is_known_global(&name);
+    let global_this = resolve_global_this(state);
+    let on_global_this = global_this
+        .and_then(|g| g.as_ptr())
+        .map(|ptr| {
+            let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+            obj.get_accessor(&name).is_some() || obj.get_property_by_name(&name).is_some()
+        })
+        .unwrap_or(false);
+
+    if !(in_globals || is_builtin || on_global_this) {
         return Err(JsError::Reference(format!("{name} is not defined")));
     }
 
-    // Variable exists — delegate to the normal SetGlobal path (rewind pc
-    // is unnecessary because we already consumed the atom operand; just
-    // replicate the store logic inline).
-    let val = reify_func_value(val, state);
-    let globals = unsafe { &mut *state.globals };
-    globals.insert(name.clone(), val);
-    if state.this_val.is_object()
-        && let Some(ptr) = state.this_val.as_ptr()
+    // If globalThis has an accessor setter, invoke it. Per §9.1.1.4.5
+    // this is the binding object's [[Set]] path for a data property;
+    // the global-environment's SetMutableBinding delegates to Set which
+    // honors accessor chains.
+    if let Some(g) = global_this
+        && let Some(ptr) = g.as_ptr()
     {
-        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
-        obj.set_property_by_name(name, val);
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some((_getter, setter)) = obj.get_accessor(&name)
+            && !setter.is_undefined()
+        {
+            invoke_callable(setter, g, &[val], state, ctx, runtime)?;
+            return Ok(());
+        }
+    }
+
+    // Variable exists as a data property — store. If the binding was
+    // installed on `globalThis` (e.g. via `Object.defineProperty`) we
+    // must check that the property itself still exists, because
+    // strict-mode SetMutableBinding raises when the binding was
+    // deleted between resolve and store.
+    if in_globals {
+        let val = reify_func_value(val, state);
+        let globals = unsafe { &mut *state.globals };
+        globals.insert(name.clone(), val);
+        return Ok(());
+    }
+    if let Some(g) = global_this
+        && let Some(ptr) = g.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if !obj.has_own_property_by_name(&name) && obj.get_accessor(&name).is_none() {
+            return Err(JsError::Reference(format!("{name} is not defined")));
+        }
+        let val = reify_func_value(val, state);
+        let obj_mut: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        obj_mut.set_property_by_name(name, val);
     }
     Ok(())
 }
