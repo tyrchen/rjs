@@ -27693,6 +27693,7 @@ fn read_u8(state: &mut VmState<'_>) -> Result<u8, JsError> {
 }
 
 #[cfg(test)]
+#[allow(clippy::approx_constant)]
 mod tests {
     use rjs_parser::Parser;
 

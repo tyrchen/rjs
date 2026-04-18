@@ -904,6 +904,33 @@ pub struct Parser<'src> {
     pending_label: Option<String>,
     /// Nesting depth of function bodies. 0 = top-level script.
     function_depth: u32,
+    /// Nesting depth of *non-arrow* function bodies. Used to validate
+    /// `new.target` per §15.1.1/§15.2.1: inside script or module code,
+    /// `new.target` is a SyntaxError unless the enclosing function chain
+    /// contains at least one non-arrow function (arrow functions inherit
+    /// `[[NewTarget]]` from their caller, so an arrow at the top level has
+    /// no caller to inherit from).
+    non_arrow_function_depth: u32,
+    /// Whether the innermost parsed body is the body of a class
+    /// `static { ... }` initialization block. Enforces the §15.7.1 early
+    /// errors: no `return`, no `yield` (regardless of outer generator
+    /// context), `await` is always treated as the await operator
+    /// (regardless of outer async context), and no `arguments` reference.
+    in_static_init: bool,
+    /// Nesting depth of parameter-default expressions. Per §15.5 and
+    /// §27.3: FormalParameters of a generator or async generator must not
+    /// contain `YieldExpression` / `AwaitExpression` (early error). A
+    /// non-zero value means we are currently inside a default expression
+    /// and must reject yield/await even though the enclosing function is
+    /// a generator/async context.
+    param_default_depth: u32,
+    /// BoundNames of the current function's FormalParameters, tracked
+    /// separately from `block_lexical_scopes` so §10.2.1 "parameter name
+    /// also in LexicallyDeclaredNames of body" is enforced for top-level
+    /// body `let`/`const`/function declarations without blocking body
+    /// `var` redeclarations (which ARE allowed). Saved/restored at
+    /// function entry/exit.
+    current_function_params: Vec<String>,
     /// Whether the current function body being compiled is a generator.
     /// Set by `parse_function_body` when called with `is_generator = true`
     /// and propagated into [`ParsedFunction::is_generator`]. Read by
@@ -1004,6 +1031,10 @@ impl<'src> Parser<'src> {
             loop_stack: Vec::new(),
             pending_label: None,
             function_depth: 0,
+            non_arrow_function_depth: 0,
+            in_static_init: false,
+            param_default_depth: 0,
+            current_function_params: Vec::new(),
             in_generator: false,
             in_async: false,
             in_class_ctor: false,
@@ -1403,8 +1434,21 @@ impl<'src> Parser<'src> {
     }
 
     /// Register a lexically-declared name in the innermost block scope.
-    /// Returns an error if the name duplicates a lexical or var name.
+    /// Returns an error if the name duplicates a lexical or var name, or
+    /// (when we're at the function body's top-level) clashes with a
+    /// FormalParameter name per §10.2.1 early error.
     fn check_block_lexical_name(&mut self, name: &str) -> Result<(), ParseError> {
+        // Only enforce the parameter-clash rule at the function body's
+        // top-level (no inner block has been entered yet). Inner blocks
+        // may shadow params per spec, so we skip the check once block
+        // scopes are nested below the body.
+        if self.block_lexical_scopes.is_empty()
+            && self.current_function_params.iter().any(|n| n == name)
+        {
+            return Err(self.error(&format!(
+                "identifier '{name}' has already been declared as a parameter"
+            )));
+        }
         if let Some(scope) = self.block_lexical_scopes.last_mut() {
             if scope.0.iter().any(|n| n == name) || scope.1.iter().any(|n| n == name) {
                 return Err(self.error(&format!("identifier '{name}' has already been declared")));
@@ -1464,6 +1508,24 @@ impl<'src> Parser<'src> {
             return Err(self.error(&format!(
                 "'{name}' cannot be used as a variable name in strict mode"
             )));
+        }
+        Ok(())
+    }
+
+    /// Reject `yield` as a BindingIdentifier inside a generator (`[+Yield]`
+    /// context) and `await` inside an async function / module
+    /// (`[+Await]`). Applied at destructuring-target and shorthand-property
+    /// sites where an IdentifierReference is expected.
+    fn check_contextual_binding_name(&self, name: &str) -> Result<(), ParseError> {
+        if self.in_generator && name == "yield" {
+            return Err(
+                self.error("'yield' is not a valid binding identifier inside generator functions")
+            );
+        }
+        if self.in_async && name == "await" {
+            return Err(
+                self.error("'await' is not a valid binding identifier inside async functions")
+            );
         }
         Ok(())
     }
@@ -2005,17 +2067,37 @@ impl<'src> Parser<'src> {
         // normal `for-of` since the runtime already awaits in the body;
         // full async-iterator semantics would require iterator-result
         // unwrapping via Promise.resolve at each step.
+        let mut is_for_await = false;
         if self.current == Token::Await {
             if !self.in_async {
                 return Err(self.error("'for await' is only valid inside async functions"));
             }
+            is_for_await = true;
             self.advance()?;
         }
         self.expect(&Token::LParen)?;
 
         // Detect for-in / for-of with a declaration.
+        // Per spec §13.7 (for statements), when the head declares lexical
+        // bindings via `let`/`const`, those names enter a scope that is
+        // the parent of the body's scope. A `var x` in the body (which
+        // hoists out of any block scope) then clashes with the let/const
+        // binding and is an early SyntaxError.
+        let head_is_lexical = self.check(&Token::Let) || self.check(&Token::Const);
+        let for_head_scope_pushed = if head_is_lexical {
+            self.block_lexical_scopes.push((Vec::new(), Vec::new()));
+            true
+        } else {
+            false
+        };
         if self.check(&Token::Var) || self.check(&Token::Let) || self.check(&Token::Const) {
             if let Some(()) = self.try_parse_for_in_of_decl()? {
+                if for_head_scope_pushed
+                    && let Some((_lex, vars)) = self.block_lexical_scopes.pop()
+                    && let Some(parent) = self.block_lexical_scopes.last_mut()
+                {
+                    parent.1.extend(vars);
+                }
                 return Ok(());
             }
             if self.check(&Token::Var) {
@@ -2035,7 +2117,7 @@ impl<'src> Parser<'src> {
             || self.is_contextual_keyword_as_identifier()
         {
             // for (x in obj) or for (x of arr) — bare identifier LHS.
-            if let Some(()) = self.try_parse_for_in_of_bare()? {
+            if let Some(()) = self.try_parse_for_in_of_bare(is_for_await)? {
                 return Ok(());
             }
             self.parse_expression()?;
@@ -2111,6 +2193,12 @@ impl<'src> Parser<'src> {
             // No condition: infinite loop. Still need break label.
             self.patch_label(break_label);
         }
+        if for_head_scope_pushed
+            && let Some((_lex, vars)) = self.block_lexical_scopes.pop()
+            && let Some(parent) = self.block_lexical_scopes.last_mut()
+        {
+            parent.1.extend(vars);
+        }
         Ok(())
     }
 
@@ -2127,6 +2215,7 @@ impl<'src> Parser<'src> {
         let saved_locals_len = self.locals.len();
         let saved_next_local = self.next_local;
 
+        let decl_is_lexical = self.check(&Token::Let) || self.check(&Token::Const);
         self.advance()?; // skip var/let/const
 
         // Check for destructuring pattern: for (let [a,b] of ...) or for (let {x,y} of ...)
@@ -2137,8 +2226,13 @@ impl<'src> Parser<'src> {
                 self.parse_object_pattern()?
             };
             let is_in = self.check(&Token::In);
-            let is_of = matches!(&self.current, Token::Of)
-                || matches!(&self.current, Token::Ident(s) if s == "of");
+            let of_ident = matches!(&self.current, Token::Ident(s) if s == "of");
+            if of_ident && self.lexer.last_ident_had_escape {
+                return Err(self.error(
+                    "the 'of' contextual keyword must not contain unicode escape sequences",
+                ));
+            }
+            let is_of = matches!(&self.current, Token::Of) || of_ident;
             if !is_in && !is_of {
                 // Not a for-in/of: backtrack
                 self.lexer.restore_pos(saved_pos);
@@ -2160,6 +2254,17 @@ impl<'src> Parser<'src> {
                     return Err(self.error(&format!(
                         "duplicate variable name '{n}' in for-in/for-of declaration"
                     )));
+                }
+            }
+            // Register let/const destructuring names as lexical in the
+            // head's block scope so body `var x` triggers the §13.7 early
+            // error. Var-declared destructuring names are registered as
+            // vars instead.
+            for n in &bound_names {
+                if decl_is_lexical {
+                    self.check_block_lexical_name(n)?;
+                } else {
+                    self.check_block_var_name(n)?;
                 }
             }
 
@@ -2200,8 +2305,9 @@ impl<'src> Parser<'src> {
         };
 
         let is_in = self.check(&Token::In);
-        let is_of = matches!(&self.current, Token::Of)
-            || matches!(&self.current, Token::Ident(s) if s == "of");
+        let of_ident = matches!(&self.current, Token::Ident(s) if s == "of");
+        let of_had_escape = of_ident && self.lexer.last_ident_had_escape;
+        let is_of = matches!(&self.current, Token::Of) || of_ident;
         if !is_in && !is_of {
             self.lexer.restore_pos(saved_pos);
             self.current = saved_current;
@@ -2212,7 +2318,25 @@ impl<'src> Parser<'src> {
             self.next_local = saved_next_local;
             return Ok(None);
         }
+        if of_had_escape {
+            return Err(
+                self.error("the 'of' contextual keyword must not contain unicode escape sequences")
+            );
+        }
         self.advance()?; // skip in/of
+
+        // Strict-mode: `for (var eval in ...)` / `for (var arguments of ...)` /
+        // `for (let eval of ...)` etc. are early errors per spec §13.7 /
+        // §14.5 (VariableDeclaration early errors cascade here).
+        self.check_strict_binding_name(&name)?;
+        // Register the loop binding in the head's block scope so a body
+        // `var <name>` (hoisting past the iteration-body block) collides
+        // per §13.7 early errors.
+        if decl_is_lexical {
+            self.check_block_lexical_name(&name)?;
+        } else {
+            self.check_block_var_name(&name)?;
+        }
 
         let loop_idx = self.declare_local(&name);
         if is_of {
@@ -2251,8 +2375,9 @@ impl<'src> Parser<'src> {
         };
 
         let is_in = self.check(&Token::In);
-        let is_of = matches!(&self.current, Token::Of)
-            || matches!(&self.current, Token::Ident(s) if s == "of");
+        let of_ident = matches!(&self.current, Token::Ident(s) if s == "of");
+        let of_had_escape = of_ident && self.lexer.last_ident_had_escape;
+        let is_of = matches!(&self.current, Token::Of) || of_ident;
         if !is_in && !is_of {
             self.lexer.restore_pos(saved_pos);
             self.current = saved_current;
@@ -2263,6 +2388,11 @@ impl<'src> Parser<'src> {
             self.locals.truncate(saved_locals_len);
             self.next_local = saved_next_local;
             return Ok(None);
+        }
+        if of_had_escape {
+            return Err(
+                self.error("the 'of' contextual keyword must not contain unicode escape sequences")
+            );
         }
         self.advance()?; // skip in/of
 
@@ -2282,12 +2412,16 @@ impl<'src> Parser<'src> {
     }
 
     /// Try to parse a for-in / for-of with a bare identifier LHS.
-    fn try_parse_for_in_of_bare(&mut self) -> Result<Option<()>, ParseError> {
+    /// `is_for_await` is true when the enclosing statement is
+    /// `for await (...)`, which allows `async` as the LHS — bare
+    /// `for (async of ...)` is otherwise a SyntaxError per §13.7.
+    fn try_parse_for_in_of_bare(&mut self, is_for_await: bool) -> Result<Option<()>, ParseError> {
         let saved_pos = self.lexer.save_pos();
         let saved_current = self.current.clone();
         let saved_previous = self.previous.clone();
         let saved_had_newline = self.had_newline;
 
+        let was_async_kw = matches!(self.current, Token::Async);
         let name = match &self.current {
             Token::Ident(s) => s.clone(),
             Token::Async => "async".to_owned(),
@@ -2298,14 +2432,27 @@ impl<'src> Parser<'src> {
         };
         self.advance()?;
         let is_in = self.check(&Token::In);
-        let is_of = matches!(&self.current, Token::Of)
-            || matches!(&self.current, Token::Ident(s) if s == "of");
+        let of_ident = matches!(&self.current, Token::Ident(s) if s == "of");
+        let of_had_escape = of_ident && self.lexer.last_ident_had_escape;
+        let is_of = matches!(&self.current, Token::Of) || of_ident;
         if !is_in && !is_of {
             self.lexer.restore_pos(saved_pos);
             self.current = saved_current;
             self.previous = saved_previous;
             self.had_newline = saved_had_newline;
             return Ok(None);
+        }
+        if of_had_escape {
+            return Err(
+                self.error("the 'of' contextual keyword must not contain unicode escape sequences")
+            );
+        }
+        // Per §13.7 / §14.7 (for-in/of head LHS), a bare `async` identifier
+        // followed by `of` is a SyntaxError in a plain `for-of` to avoid
+        // the `async arrow` ambiguity. `for await (async of ...)` is
+        // still allowed because the `await` keyword disambiguates.
+        if was_async_kw && is_of && !is_for_await {
+            return Err(self.error("'async' is not a valid LHS in 'for-of' statement"));
         }
         self.advance()?; // skip in/of
 
@@ -2780,6 +2927,11 @@ impl<'src> Parser<'src> {
     fn parse_return_statement(&mut self) -> Result<(), ParseError> {
         if self.function_depth == 0 {
             return Err(self.error("'return' statement is not allowed outside a function"));
+        }
+        if self.in_static_init {
+            return Err(
+                self.error("'return' is not allowed inside a class static initialization block")
+            );
         }
         self.advance()?; // skip 'return'
 
@@ -3655,6 +3807,19 @@ impl<'src> Parser<'src> {
         } else {
             String::new()
         };
+        // §15.5 / §15.6: a {Async,}GeneratorExpression's BindingIdentifier
+        // is parsed with [+Yield]; an AsyncFunctionExpression / AsyncGenerator
+        // with [+Await]. Reject `yield` / `await` at this position.
+        if is_generator && name == "yield" {
+            return Err(
+                self.error("'yield' is not a valid binding identifier for a generator expression")
+            );
+        }
+        if is_async && name == "await" {
+            return Err(self.error(
+                "'await' is not a valid binding identifier for an async function expression",
+            ));
+        }
 
         let mut func = self.parse_function_body(&name, is_generator, is_async)?;
         // `token_end` points to the byte immediately after the closing `}` was
@@ -3728,6 +3893,7 @@ impl<'src> Parser<'src> {
         let outer_direct_with_depth = self.direct_with_depth;
         let mut outer_closure_vars = std::mem::take(&mut self.current_closure_vars);
         let mut outer_captured_locals = std::mem::take(&mut self.current_captured_locals);
+        let outer_block_lexical_scopes = std::mem::take(&mut self.block_lexical_scopes);
 
         if self.function_depth > 0 {
             self.parent_scopes.push(ParentScope {
@@ -3832,6 +3998,7 @@ impl<'src> Parser<'src> {
         self.direct_with_depth = outer_direct_with_depth;
         self.current_closure_vars = outer_closure_vars;
         self.current_captured_locals = outer_captured_locals;
+        self.block_lexical_scopes = outer_block_lexical_scopes;
 
         let func_idx = outer_functions.len();
         self.functions = outer_functions;
@@ -3892,12 +4059,17 @@ impl<'src> Parser<'src> {
         let outer_functions = std::mem::take(&mut self.functions);
         let outer_loop_stack = std::mem::take(&mut self.loop_stack);
         let outer_function_depth = self.function_depth;
+        let outer_non_arrow_function_depth = self.non_arrow_function_depth;
         let outer_in_generator = self.in_generator;
         let outer_in_async = self.in_async;
         let outer_with_depth = self.with_depth;
         let outer_direct_with_depth = self.direct_with_depth;
         let mut outer_closure_vars = std::mem::take(&mut self.current_closure_vars);
         let mut outer_captured_locals = std::mem::take(&mut self.current_captured_locals);
+        // A function body introduces a fresh lexical environment. Reset
+        // `block_lexical_scopes` so outer block-scope entries do not
+        // leak into body-level `let`/`const`/`var` duplicate checks.
+        let outer_block_lexical_scopes = std::mem::take(&mut self.block_lexical_scopes);
         self.in_generator = is_generator;
         self.in_async = is_async;
 
@@ -3921,6 +4093,7 @@ impl<'src> Parser<'src> {
         self.functions = Vec::new();
         self.loop_stack = Vec::new();
         self.function_depth += 1;
+        self.non_arrow_function_depth += 1;
         self.current_closure_vars = Vec::new();
         self.current_captured_locals = Vec::new();
         let parent_had_with_fn = outer_with_depth > 0;
@@ -4077,9 +4250,21 @@ impl<'src> Parser<'src> {
             self.emit_op(Op::InitialYield);
         }
 
+        // Track parameter names for the §10.2.1 early error: BoundNames of
+        // FormalParameters must not also occur in the top-level
+        // LexicallyDeclaredNames of FunctionBody. Stored separately from
+        // `block_lexical_scopes` so a body `var x` (same name as param)
+        // stays valid — it's only `let`/`const`/function that conflict.
+        // Swap in for the function body and restore on exit.
+        let outer_fn_params = std::mem::replace(
+            &mut self.current_function_params,
+            collect_param_bound_names(&params),
+        );
+
         while self.current != Token::RBrace && self.current != Token::Eof {
             self.parse_statement()?;
         }
+        self.current_function_params = outer_fn_params;
         self.expect(&Token::RBrace)?;
 
         // Implicit undefined return
@@ -4137,6 +4322,7 @@ impl<'src> Parser<'src> {
         self.functions = outer_functions;
         self.loop_stack = outer_loop_stack;
         self.function_depth = outer_function_depth;
+        self.non_arrow_function_depth = outer_non_arrow_function_depth;
         self.with_depth = outer_with_depth;
         self.direct_with_depth = outer_direct_with_depth;
         self.in_generator = outer_in_generator;
@@ -4145,6 +4331,7 @@ impl<'src> Parser<'src> {
         self.lexer.strict_mode = outer_strict;
         self.current_closure_vars = outer_closure_vars;
         self.current_captured_locals = outer_captured_locals;
+        self.block_lexical_scopes = outer_block_lexical_scopes;
 
         Ok(func)
     }
@@ -4217,6 +4404,14 @@ impl<'src> Parser<'src> {
     /// Core class body parsing: handles `extends`, `{` body `}`, and emits all
     /// class setup bytecode. Leaves the constructor on top of the stack.
     fn parse_class_body_and_emit(&mut self, name: &str) -> Result<(), ParseError> {
+        // Per §15.7.1, *all parts* of a ClassDeclaration / ClassExpression
+        // — including the ClassHeritage expression — are strict mode code.
+        // Activate strict mode before parsing `extends <expr>` so that
+        // constructs like `with` are rejected inside the heritage.
+        let outer_strict = self.strict_mode;
+        self.strict_mode = true;
+        self.lexer.strict_mode = true;
+
         // Optional heritage: `extends expr`
         let has_extends = self.eat(&Token::Extends)?;
         if has_extends {
@@ -4225,11 +4420,6 @@ impl<'src> Parser<'src> {
         }
 
         self.expect(&Token::LBrace)?;
-
-        // Class bodies are implicitly strict per ES2024 §15.7.1.
-        let outer_strict = self.strict_mode;
-        self.strict_mode = true;
-        self.lexer.strict_mode = true;
 
         // Push a new private name scope and reference list for this class body
         self.private_name_scopes.push(Vec::new());
@@ -5248,8 +5438,13 @@ impl<'src> Parser<'src> {
         let outer_functions = std::mem::take(&mut self.functions);
         let outer_loop_stack = std::mem::take(&mut self.loop_stack);
         let outer_function_depth = self.function_depth;
+        let outer_non_arrow_function_depth = self.non_arrow_function_depth;
         let outer_with_depth = self.with_depth;
         let outer_direct_with_depth = self.direct_with_depth;
+        let outer_in_generator = self.in_generator;
+        let outer_in_async = self.in_async;
+        let outer_in_static_init = self.in_static_init;
+        let outer_block_lexical_scopes = std::mem::take(&mut self.block_lexical_scopes);
         let mut outer_closure_vars = std::mem::take(&mut self.current_closure_vars);
         let mut outer_captured_locals = std::mem::take(&mut self.current_captured_locals);
 
@@ -5270,15 +5465,28 @@ impl<'src> Parser<'src> {
         self.functions = Vec::new();
         self.loop_stack = Vec::new();
         self.function_depth += 1;
+        self.non_arrow_function_depth += 1;
         self.current_closure_vars = Vec::new();
         self.current_captured_locals = Vec::new();
         self.with_depth = 0;
         self.direct_with_depth = 0;
+        // §15.7 ClassStaticBlockStatementList params are
+        // [~Yield, +Await, ~Return] regardless of the enclosing function's
+        // kind. Treat `yield` as an identifier (which then trips the
+        // strict-mode reserved-word check since class bodies are strict),
+        // treat `await` as the await operator, and reject `return`.
+        self.in_generator = false;
+        self.in_async = true;
+        self.in_static_init = true;
 
         self.expect(&Token::LBrace)?;
+        // Establish the static-block's lexical scope so `let x; let x;`
+        // and `let x; var x;` are caught by check_block_{lexical,var}_name.
+        self.block_lexical_scopes.push((Vec::new(), Vec::new()));
         while self.current != Token::RBrace && self.current != Token::Eof {
             self.parse_statement()?;
         }
+        self.block_lexical_scopes.pop();
         self.expect(&Token::RBrace)?;
 
         self.emit_op(Op::LoadUndefined);
@@ -5327,10 +5535,15 @@ impl<'src> Parser<'src> {
         self.functions = outer_functions;
         self.loop_stack = outer_loop_stack;
         self.function_depth = outer_function_depth;
+        self.non_arrow_function_depth = outer_non_arrow_function_depth;
         self.with_depth = outer_with_depth;
         self.direct_with_depth = outer_direct_with_depth;
+        self.in_generator = outer_in_generator;
+        self.in_async = outer_in_async;
+        self.in_static_init = outer_in_static_init;
         self.current_closure_vars = outer_closure_vars;
         self.current_captured_locals = outer_captured_locals;
+        self.block_lexical_scopes = outer_block_lexical_scopes;
 
         Ok(func)
     }
@@ -5652,7 +5865,10 @@ impl<'src> Parser<'src> {
                         let had_newline = self.had_newline;
                         let lex_after_first = self.lexer.save_pos();
                         let bc_start = self.bytecode.len();
-                        self.parse_assignment_expr()?;
+                        self.param_default_depth += 1;
+                        let result = self.parse_assignment_expr();
+                        self.param_default_depth -= 1;
+                        result?;
                         self.bytecode.truncate(bc_start);
                         params.push(ParamSpec::PatternDefault(
                             pat,
@@ -5672,7 +5888,10 @@ impl<'src> Parser<'src> {
                         let had_newline = self.had_newline;
                         let lex_after_first = self.lexer.save_pos();
                         let bc_start = self.bytecode.len();
-                        self.parse_assignment_expr()?;
+                        self.param_default_depth += 1;
+                        let result = self.parse_assignment_expr();
+                        self.param_default_depth -= 1;
+                        result?;
                         self.bytecode.truncate(bc_start);
                         params.push(ParamSpec::PatternDefault(
                             pat,
@@ -5701,7 +5920,10 @@ impl<'src> Parser<'src> {
                         let had_newline = self.had_newline;
                         let lex_after_first = self.lexer.save_pos();
                         let bc_start = self.bytecode.len();
-                        self.parse_assignment_expr()?;
+                        self.param_default_depth += 1;
+                        let result = self.parse_assignment_expr();
+                        self.param_default_depth -= 1;
+                        result?;
                         // Discard the outer-scope bytecode emitted for the
                         // default; it will be re-emitted inside the inner
                         // function scope so that constant indices match.
@@ -5790,6 +6012,19 @@ impl<'src> Parser<'src> {
         let label_name = self.expect_identifier()?;
         self.expect(&Token::Colon)?;
 
+        // §14.13.1 Early Errors: a LabelledStatement must not contain a
+        // LabelledStatement with a matching LabelIdentifier. Check the
+        // current function's active labels (from loop_stack) for a clash.
+        for ctx in &self.loop_stack {
+            if let Some(existing) = &ctx.name
+                && existing == &label_name
+            {
+                return Err(self.error(&format!(
+                    "duplicate label '{label_name}' in nested labelled statement"
+                )));
+            }
+        }
+
         // For loop/switch statements, the label is picked up via
         // `pending_label`. For non-loop statements (e.g. blocks), we push
         // a LoopContext so that `break label` can resolve the target.
@@ -5847,6 +6082,13 @@ impl<'src> Parser<'src> {
         // normal expression path so tests that would require it fail
         // cleanly rather than silently misbehave.
         if self.in_generator && matches!(self.current, Token::Yield) {
+            // §15.5: FormalParameters of a GeneratorFunction /
+            // AsyncGeneratorFunction must not contain YieldExpression.
+            if self.param_default_depth > 0 {
+                return Err(
+                    self.error("'yield' is not allowed in generator function parameter defaults")
+                );
+            }
             self.advance()?;
             // `yield*` delegation: lower to a `next`-loop that forwards the
             // received value and yields each result until the inner
@@ -6734,6 +6976,21 @@ impl<'src> Parser<'src> {
                 Ok(())
             }
             Token::Await if self.in_async => {
+                // `await` is forbidden in class static blocks per §15.7.1
+                // (ContainsAwait early error) even though they parse with
+                // `+Await`. Reject before emitting the op.
+                if self.in_static_init {
+                    return Err(
+                        self.error("'await' is not allowed in class static initialization blocks")
+                    );
+                }
+                // §15.5: FormalParameters of an AsyncFunction /
+                // AsyncGeneratorFunction must not contain AwaitExpression.
+                if self.param_default_depth > 0 {
+                    return Err(
+                        self.error("'await' is not allowed in async function parameter defaults")
+                    );
+                }
                 self.advance()?;
                 self.parse_unary_expr()?;
                 self.check_no_exponentiation()?;
@@ -7651,6 +7908,7 @@ impl<'src> Parser<'src> {
         let outer_direct_with_depth_gs = self.direct_with_depth;
         let mut outer_closure_vars_gs = std::mem::take(&mut self.current_closure_vars);
         let mut outer_captured_locals_gs = std::mem::take(&mut self.current_captured_locals);
+        let outer_block_lexical_scopes_gs = std::mem::take(&mut self.block_lexical_scopes);
 
         if self.function_depth > 0 {
             self.parent_scopes.push(ParentScope {
@@ -7839,6 +8097,7 @@ impl<'src> Parser<'src> {
         self.direct_with_depth = outer_direct_with_depth_gs;
         self.current_closure_vars = outer_closure_vars_gs;
         self.current_captured_locals = outer_captured_locals_gs;
+        self.block_lexical_scopes = outer_block_lexical_scopes_gs;
 
         let func_idx = outer_functions.len();
         self.functions = outer_functions;
@@ -7854,21 +8113,39 @@ impl<'src> Parser<'src> {
         self.advance()?; // skip {
         self.emit_op(Op::NewObject);
 
+        // Track `__proto__: value` data properties to enforce the §B.3.1
+        // early error: an ObjectLiteral may contain at most one
+        // `PropertyDefinition : PropertyName : AssignmentExpression` whose
+        // PropertyName is the literal `"__proto__"`.
+        let mut proto_data_count: u32 = 0;
+
         if !self.check(&Token::RBrace) {
-            self.parse_property_definition()?;
+            if self.parse_property_definition()? {
+                proto_data_count += 1;
+            }
             while self.eat(&Token::Comma)? {
                 if self.check(&Token::RBrace) {
                     break; // trailing comma
                 }
-                self.parse_property_definition()?;
+                if self.parse_property_definition()? {
+                    proto_data_count += 1;
+                }
             }
+        }
+
+        if proto_data_count > 1 {
+            return Err(self.error("Duplicate __proto__ fields are not allowed in object literals"));
         }
 
         self.expect(&Token::RBrace)?;
         Ok(())
     }
 
-    fn parse_property_definition(&mut self) -> Result<(), ParseError> {
+    /// Parse a single PropertyDefinition. Returns `Ok(true)` if the
+    /// definition was a non-computed `"__proto__": AssignmentExpression`
+    /// data property (used by `parse_object_literal` to enforce the §B.3.1
+    /// duplicate-`__proto__` early error), `Ok(false)` otherwise.
+    fn parse_property_definition(&mut self) -> Result<bool, ParseError> {
         // Capture the byte offset at the beginning of the property so that
         // method definitions (`name() { ... }`, `*name() { ... }`,
         // `async name() { ... }`, `get name() { ... }`, etc.) preserve the
@@ -7892,7 +8169,7 @@ impl<'src> Parser<'src> {
             #[allow(clippy::cast_possible_truncation)]
             self.emit_u32(func_idx as u32);
             self.emit_op(Op::DefineProperty);
-            return Ok(());
+            return Ok(false);
         }
 
         // Handle computed property names: [expr]: value, [expr]() {}, [expr]
@@ -7922,14 +8199,16 @@ impl<'src> Parser<'src> {
                 self.parse_assignment_expr()?;
                 self.emit_op(Op::DefineProperty);
             }
-            return Ok(());
+            // Computed-key `__proto__` does not participate in the §B.3.1
+            // duplicate-`__proto__` rule.
+            return Ok(false);
         }
 
         // Handle spread: {...expr} copies all own enumerable properties
         if self.eat(&Token::DotDotDot)? {
             self.parse_assignment_expr()?;
             self.emit_op(Op::ObjectSpread);
-            return Ok(());
+            return Ok(false);
         }
 
         // Property name (identifier, string, or number)
@@ -7990,7 +8269,8 @@ impl<'src> Parser<'src> {
                     "keyword 'get'/'set' must not contain escape sequences when used as accessor",
                 ));
             }
-            return self.parse_getter_setter_method(&key, property_start);
+            self.parse_getter_setter_method(&key, property_start)?;
+            return Ok(false);
         }
 
         // Check for async method: `async name() { ... }` or `async *name() { ... }`
@@ -8006,9 +8286,11 @@ impl<'src> Parser<'src> {
             if self.current == Token::Star {
                 // async generator method: `async *name() { ... }`
                 self.advance()?;
-                return self.parse_async_method_shorthand(true, property_start);
+                self.parse_async_method_shorthand(true, property_start)?;
+                return Ok(false);
             }
-            return self.parse_async_method_shorthand(false, property_start);
+            self.parse_async_method_shorthand(false, property_start)?;
+            return Ok(false);
         }
 
         // Check for generator method: `*name() { ... }`
@@ -8016,10 +8298,11 @@ impl<'src> Parser<'src> {
 
         // Check for method shorthand: `name() { ... }`
         if self.check(&Token::LParen) {
-            return self.parse_method_shorthand(&key, property_start);
+            self.parse_method_shorthand(&key, property_start)?;
+            return Ok(false);
         }
 
-        if self.eat(&Token::Colon)? {
+        let is_proto_data = if self.eat(&Token::Colon)? {
             // key: value
             let idx = self.add_string_constant(&key);
             self.emit_op(Op::LoadConst);
@@ -8029,6 +8312,8 @@ impl<'src> Parser<'src> {
             self.parse_assignment_expr()?;
             self.try_set_function_name(&key, func_count_before, bc_pos_before);
             self.emit_op(Op::DefineProperty);
+            // `"__proto__": expr` — counted for the §B.3.1 duplicate check.
+            key == "__proto__"
         } else {
             // Shorthand: { x } => { x: x }
             // Only identifier-like tokens are valid as shorthand properties.
@@ -8050,8 +8335,11 @@ impl<'src> Parser<'src> {
             self.emit_u32(idx);
             self.emit_load_name(&key)?;
             self.emit_op(Op::DefineProperty);
-        }
-        Ok(())
+            // Shorthand `__proto__` is an IdentifierReference, not a data
+            // property; it does NOT participate in the duplicate rule.
+            false
+        };
+        Ok(is_proto_data)
     }
 
     /// Check if the current token can start a property name.
@@ -8285,6 +8573,11 @@ impl<'src> Parser<'src> {
         if self.check(&Token::Dot) {
             self.advance()?; // skip '.'
             if matches!(&self.current, Token::Ident(s) if s == "target") {
+                if self.lexer.last_ident_had_escape {
+                    return Err(self.error(
+                        "the 'target' contextual keyword must not contain unicode escape sequences",
+                    ));
+                }
                 self.advance()?; // skip 'target'
                 self.emit_op(Op::LoadNewTarget);
                 return Ok(());
@@ -8729,6 +9022,9 @@ impl<'src> Parser<'src> {
                         "'{key}' is a reserved word and cannot be used as an identifier"
                     )));
                 }
+                self.check_strict_binding_name(&key)?;
+                self.check_strict_reserved_word(&key)?;
+                self.check_contextual_binding_name(&key)?;
                 BindingTarget::Ident(key.clone())
             };
             let default = if self.eat(&Token::Eq)? {
@@ -8771,6 +9067,7 @@ impl<'src> Parser<'src> {
             self.advance()?;
 
             if !self.check(&Token::Dot) && !self.check(&Token::LBracket) {
+                self.check_strict_binding_name(&name)?;
                 return Ok(BindingTarget::Ident(name));
             }
 
@@ -10066,6 +10363,13 @@ impl<'src> Parser<'src> {
         // Class field initializers may not reference `arguments` (ES2024 §15.7).
         if self.in_class_field_init && name == "arguments" {
             return Err(self.error("'arguments' is not allowed in class field initializers"));
+        }
+        // Class `static { ... }` blocks may not reference `arguments`
+        // (ES2024 §15.7.1 — ContainsArguments early error).
+        if self.in_static_init && name == "arguments" {
+            return Err(
+                self.error("'arguments' is not allowed in class static initialization blocks")
+            );
         }
         if let Some(idx) = self.resolve_local(name) {
             self.emit_op(Op::GetLocal);

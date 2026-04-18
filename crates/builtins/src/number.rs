@@ -519,6 +519,7 @@ fn radix_digit(digit: u32) -> char {
 }
 
 #[cfg(test)]
+#[allow(clippy::approx_constant)]
 mod tests {
     use super::*;
 

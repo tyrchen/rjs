@@ -295,6 +295,7 @@ fn same_type(a: &JsValue, b: &JsValue) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::approx_constant)]
 mod tests {
     use super::*;
 

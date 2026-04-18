@@ -446,6 +446,7 @@ pub fn hypot(args: &[f64]) -> f64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::approx_constant)]
 mod tests {
     use super::*;
 

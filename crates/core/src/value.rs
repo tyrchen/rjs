@@ -497,6 +497,7 @@ impl PartialEq for JsValue {
 impl Eq for JsValue {}
 
 #[cfg(test)]
+#[allow(clippy::approx_constant)]
 mod tests {
     use super::*;
 

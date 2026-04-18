@@ -414,6 +414,7 @@ fn escape_json_string(s: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::approx_constant, clippy::bind_instead_of_map)]
 mod tests {
     use super::*;
 

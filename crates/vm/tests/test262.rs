@@ -8,6 +8,12 @@
 //! currently executes a curated set of hand-picked tests that exercise the
 //! engine's core capabilities.
 
+#![allow(
+    clippy::collapsible_if,
+    clippy::collapsible_else_if,
+    clippy::disallowed_methods
+)]
+
 use std::path::{Path, PathBuf};
 
 use rjs_core::{JsContext, JsRuntime};

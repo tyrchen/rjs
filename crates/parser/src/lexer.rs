@@ -58,6 +58,12 @@ pub struct Lexer<'src> {
     /// parser uses this to retroactively reject strings that are part of a
     /// directive prologue ending in `"use strict"`.
     pub last_string_had_legacy_escape: bool,
+    /// Whether the most recently scanned identifier token
+    /// (`Token::Ident` or `Token::EscapedReserved`) contained at least
+    /// one `\uXXXX` / `\u{...}` escape. The parser consults this to
+    /// reject escaped contextual keywords (`\u0061sync`, `o\u0066`,
+    /// etc.) per §12.1.
+    pub last_ident_had_escape: bool,
 }
 
 impl<'src> Lexer<'src> {
@@ -88,6 +94,7 @@ impl<'src> Lexer<'src> {
             token_end: 0,
             strict_mode: false,
             last_string_had_legacy_escape: false,
+            last_ident_had_escape: false,
         };
         // Skip hashbang comment (#!) at the start of the source.
         if source.len() >= 2 && source[0] == b'#' && source[1] == b'!' {
@@ -1362,8 +1369,10 @@ impl<'src> Lexer<'src> {
 
         // When there are no escapes, check for keywords
         if !has_escape && let Some(kw) = lookup_keyword(&decoded) {
+            self.last_ident_had_escape = false;
             return Ok(kw);
         }
+        self.last_ident_had_escape = has_escape;
         // Literal keywords (`true`, `false`, `null`) spelled with unicode
         // escapes are SyntaxErrors per spec. Other reserved words with escapes
         // are valid as property names but not as binding identifiers or
@@ -2014,6 +2023,7 @@ fn is_utf8_id_continue(bytes: &[u8], pos: usize) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::approx_constant)]
 mod tests {
     use super::*;
 
