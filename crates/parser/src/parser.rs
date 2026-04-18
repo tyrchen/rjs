@@ -64,6 +64,9 @@ enum LhsTarget {
     PrivateProperty { obj_end: usize, atom_idx: u32 },
     /// A variable accessed through a `with` scope chain.
     WithVar(u32),
+    /// A local variable read via the with-scope chain (compile-time resolved
+    /// to a local, but a `with(...)` in scope may shadow it at runtime).
+    LocalInWith { atom_idx: u32, local_idx: u16 },
     /// Unknown or unsupported LHS.
     Unknown,
 }
@@ -614,6 +617,48 @@ pub enum Op {
     /// evaluated.
     ToPropertyKey = 179,
 
+    /// Resolve a `with`-scope reference by name and push the base that
+    /// currently owns it (or `undefined` as a sentinel meaning "fell
+    /// through to the global environment"). Does NOT invoke any getter.
+    /// Used by compound assignment inside `with` so read and write share
+    /// the same base, per §13.5.4 (PutValue uses the original reference).
+    /// Operand: atom-pool index of the name.
+    ResolveWithBase = 180,
+    /// Pop a base produced by [`Op::ResolveWithBase`] and read the named
+    /// property. If the base is `undefined`, falls through to the global
+    /// read. Accessor getters on the base are invoked.
+    /// Operand: atom-pool index of the name.
+    GetFromWithBase = 181,
+    /// Pop `(base, value)` off the stack and store `value` using the
+    /// base produced by [`Op::ResolveWithBase`]. If the base is
+    /// `undefined`, falls through to the global write. Accessor setters
+    /// on the base are invoked. Pushes `value` back so the compound
+    /// assignment expression yields the new value.
+    /// Operand: atom-pool index of the name.
+    SetToWithBase = 182,
+
+    /// Pop a base produced by [`Op::ResolveWithBase`] and read the name
+    /// from it, falling back to a function-local slot when the base is
+    /// `undefined` (spec PutValue/GetValue land in the outer environment
+    /// record, which for our purposes is the surrounding function's
+    /// locals). Accessor getters on the base are invoked.
+    /// Operand: `[u32 atom] [u16 local_idx]`.
+    GetFromBaseOrLocal = 183,
+    /// Pop `(base, value)` off the stack and store `value` using the
+    /// base from [`Op::ResolveWithBase`], falling back to the given
+    /// function-local slot when the base is `undefined`. Accessor
+    /// setters on the base are invoked. Pushes `value` back.
+    /// Operand: `[u32 atom] [u16 local_idx]`.
+    SetToBaseOrLocal = 184,
+
+    /// Read a name through the with-scope chain, falling back to the
+    /// given function-local slot if the chain does not claim the name.
+    /// Used inside a `with` block for identifier reads whose compile-
+    /// time resolution points at a local in the enclosing function —
+    /// the with-object may shadow the local at runtime per §13.5.
+    /// Operand: `[u32 atom] [u16 local_idx]`.
+    WithGetLocal = 185,
+
     /// Halt execution (end of script).
     Halt = 255,
 }
@@ -822,8 +867,10 @@ fn adjust_bytecode(bc: &[u8], const_offset: usize, func_offset: usize) -> Vec<u8
             // GetProp, SetProp, SuperGet (124), SuperSet (125),
             // PrivateGet (126), PrivateSet (127), PrivateIn (128),
             // DefinePrivateField (129), WithGetVar (160), WithPutVar (161),
-            // SetGlobalStrict (175)
-            1 | 9 | 10 | 11 | 12 | 124 | 125 | 126 | 127 | 128 | 129 | 160 | 161 | 175 => {
+            // SetGlobalStrict (175), ResolveWithBase (180),
+            // GetFromWithBase (181), SetToWithBase (182)
+            1 | 9 | 10 | 11 | 12 | 124 | 125 | 126 | 127 | 128 | 129 | 160 | 161 | 175 | 180
+            | 181 | 182 => {
                 if pc + 4 <= out.len() {
                     let idx = u32::from_le_bytes([out[pc], out[pc + 1], out[pc + 2], out[pc + 3]]);
                     #[allow(clippy::cast_possible_truncation)]
@@ -831,6 +878,21 @@ fn adjust_bytecode(bc: &[u8], const_offset: usize, func_offset: usize) -> Vec<u8
                     let bytes = new_idx.to_le_bytes();
                     out[pc..pc + 4].copy_from_slice(&bytes);
                     pc += 4;
+                }
+            }
+            // Opcodes with [u32 atom] [u16 local_idx] operand:
+            // WithPutLocal (177), GetFromBaseOrLocal (183),
+            // SetToBaseOrLocal (184), WithGetLocal (185). The u32 is a
+            // constant-pool index that must shift alongside the other
+            // u32-constant entries.
+            177 | 183 | 184 | 185 => {
+                if pc + 6 <= out.len() {
+                    let idx = u32::from_le_bytes([out[pc], out[pc + 1], out[pc + 2], out[pc + 3]]);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let new_idx = idx.wrapping_add(const_offset as u32);
+                    let bytes = new_idx.to_le_bytes();
+                    out[pc..pc + 4].copy_from_slice(&bytes);
+                    pc += 6;
                 }
             }
             // MakeClosure (93) and ClassCreate (120) with u32 func index
@@ -6176,7 +6238,105 @@ impl<'src> Parser<'src> {
             );
 
             match lhs {
+                LhsTarget::LocalInWith {
+                    atom_idx,
+                    local_idx,
+                } => {
+                    // The read was emitted as `WithGetLocal` because a `with`
+                    // is in scope and may shadow the local. For assignment
+                    // we need to route the write through the same chain
+                    // (spec §13.5.4 / PutValue). Drop the read and re-emit
+                    // a cached-base sequence.
+                    self.bytecode.truncate(bc_start);
+                    if op == Token::Eq {
+                        self.emit_op(Op::ResolveWithBase);
+                        self.emit_u32(atom_idx);
+                        self.parse_assignment_expr()?;
+                        // Stack: [base, rhs]
+                        self.emit_op(Op::SetToBaseOrLocal);
+                        self.emit_u32(atom_idx);
+                        self.emit_u16(local_idx);
+                    } else if is_logical_assign {
+                        self.emit_op(Op::ResolveWithBase);
+                        self.emit_u32(atom_idx);
+                        self.emit_op(Op::Dup);
+                        self.emit_op(Op::GetFromBaseOrLocal);
+                        self.emit_u32(atom_idx);
+                        self.emit_u16(local_idx);
+                        let end_label = self.emit_label();
+                        self.emit_op(Op::Dup);
+                        self.emit_logical_assign_jump(&op, end_label);
+                        self.emit_op(Op::Pop);
+                        self.parse_assignment_expr()?;
+                        self.emit_op(Op::SetToBaseOrLocal);
+                        self.emit_u32(atom_idx);
+                        self.emit_u16(local_idx);
+                        let done_label = self.emit_label();
+                        self.emit_op(Op::Jump);
+                        self.emit_jump_placeholder(done_label);
+                        self.patch_label(end_label);
+                        self.emit_op(Op::Swap);
+                        self.emit_op(Op::Pop);
+                        self.patch_label(done_label);
+                    } else {
+                        self.emit_op(Op::ResolveWithBase);
+                        self.emit_u32(atom_idx);
+                        self.emit_op(Op::Dup);
+                        self.emit_op(Op::GetFromBaseOrLocal);
+                        self.emit_u32(atom_idx);
+                        self.emit_u16(local_idx);
+                        self.parse_assignment_expr()?;
+                        self.emit_compound_op(&op);
+                        self.emit_op(Op::SetToBaseOrLocal);
+                        self.emit_u32(atom_idx);
+                        self.emit_u16(local_idx);
+                    }
+                }
                 LhsTarget::Local(idx) => {
+                    // Inside a direct `with` block (in the current function),
+                    // a local name may be shadowed by a with-scope property.
+                    // Compound assignment must resolve the reference once
+                    // (with-scope vs. local) and reuse it for the store, per
+                    // spec §13.5.4 / PutValue semantics. Inherited-with in a
+                    // parent function does not shadow our locals.
+                    if op != Token::Eq && self.direct_with_depth > 0 {
+                        let name_opt = self.local_name_at(idx);
+                        if let Some(name) = name_opt {
+                            let atom = self.add_string_constant(&name);
+                            self.bytecode.truncate(bc_start);
+                            self.emit_op(Op::ResolveWithBase);
+                            self.emit_u32(atom);
+                            self.emit_op(Op::Dup);
+                            self.emit_op(Op::GetFromBaseOrLocal);
+                            self.emit_u32(atom);
+                            self.emit_u16(idx);
+                            // Stack: [base, old_val]
+                            if is_logical_assign {
+                                let end_label = self.emit_label();
+                                self.emit_op(Op::Dup);
+                                self.emit_logical_assign_jump(&op, end_label);
+                                self.emit_op(Op::Pop);
+                                self.parse_assignment_expr()?;
+                                self.emit_op(Op::SetToBaseOrLocal);
+                                self.emit_u32(atom);
+                                self.emit_u16(idx);
+                                let done_label = self.emit_label();
+                                self.emit_op(Op::Jump);
+                                self.emit_jump_placeholder(done_label);
+                                self.patch_label(end_label);
+                                self.emit_op(Op::Swap);
+                                self.emit_op(Op::Pop);
+                                self.patch_label(done_label);
+                            } else {
+                                self.parse_assignment_expr()?;
+                                self.emit_compound_op(&op);
+                                self.emit_op(Op::SetToBaseOrLocal);
+                                self.emit_u32(atom);
+                                self.emit_u16(idx);
+                            }
+                            return Ok(());
+                        }
+                    }
                     if op == Token::Eq {
                         // Simple assignment: discard the GetLocal, emit RHS, then SetLocal.
                         self.bytecode.truncate(bc_start);
@@ -6229,7 +6389,7 @@ impl<'src> Parser<'src> {
                     self.emit_op(Op::SetVarRef);
                     self.emit_u16(idx);
                 }
-                LhsTarget::Global(const_idx) | LhsTarget::WithVar(const_idx) => {
+                LhsTarget::Global(const_idx) => {
                     if op == Token::Eq {
                         self.bytecode.truncate(bc_start);
                         let func_count = self.functions.len();
@@ -6251,6 +6411,68 @@ impl<'src> Parser<'src> {
                         self.emit_compound_op(&op);
                     }
                     self.emit_set_global_idx(const_idx);
+                }
+                LhsTarget::WithVar(const_idx) => {
+                    if op == Token::Eq {
+                        // Simple assignment: discard the GetWithVar read, emit
+                        // RHS, then WithPutVar.
+                        self.bytecode.truncate(bc_start);
+                        let func_count = self.functions.len();
+                        let rhs_start = self.bytecode.len();
+                        self.parse_assignment_expr()?;
+                        let name = self.get_constant_string(const_idx);
+                        self.try_set_function_name(&name, func_count, rhs_start);
+                        self.emit_set_global_idx(const_idx);
+                    } else if is_logical_assign {
+                        // Cache the resolved base so short-circuit read and
+                        // eventual store share the same reference.
+                        self.bytecode.truncate(bc_start);
+                        self.emit_op(Op::ResolveWithBase);
+                        self.emit_u32(const_idx);
+                        self.emit_op(Op::Dup);
+                        self.emit_op(Op::GetFromWithBase);
+                        self.emit_u32(const_idx);
+                        // Stack: [base, old_val]
+                        let end_label = self.emit_label();
+                        self.emit_op(Op::Dup);
+                        self.emit_logical_assign_jump(&op, end_label);
+                        // Condition not met: discard old, eval RHS, store via base.
+                        self.emit_op(Op::Pop);
+                        // Stack: [base]
+                        self.parse_assignment_expr()?;
+                        // Stack: [base, new_val]
+                        self.emit_op(Op::SetToWithBase);
+                        self.emit_u32(const_idx);
+                        let done_label = self.emit_label();
+                        self.emit_op(Op::Jump);
+                        self.emit_jump_placeholder(done_label);
+                        // Short-circuit: stack has [base, old_val]; drop base.
+                        self.patch_label(end_label);
+                        self.emit_op(Op::Swap);
+                        self.emit_op(Op::Pop);
+                        self.patch_label(done_label);
+                        return Ok(());
+                    } else {
+                        // Compound: cache base, read, eval RHS, apply, store.
+                        // Before this point the existing WithGetVar emit has
+                        // already read and pushed old_val. We replace that
+                        // with the cached-base sequence so the store uses
+                        // the same base even if the getter mutates the
+                        // with-scope (spec §13.5.4).
+                        self.bytecode.truncate(bc_start);
+                        self.emit_op(Op::ResolveWithBase);
+                        self.emit_u32(const_idx);
+                        self.emit_op(Op::Dup);
+                        self.emit_op(Op::GetFromWithBase);
+                        self.emit_u32(const_idx);
+                        // Stack: [base, old_val]
+                        self.parse_assignment_expr()?;
+                        // Stack: [base, old_val, rhs]
+                        self.emit_compound_op(&op);
+                        // Stack: [base, new_val]
+                        self.emit_op(Op::SetToWithBase);
+                        self.emit_u32(const_idx);
+                    }
                 }
                 LhsTarget::Property { obj_end, atom_idx } => {
                     // Truncate the trailing GetProp, leaving the object on the stack.
@@ -6388,6 +6610,13 @@ impl<'src> Parser<'src> {
         } else if bc.len() == 5 && bc[0] == Op::GetGlobal as u8 {
             let idx = u32::from_le_bytes([bc[1], bc[2], bc[3], bc[4]]);
             LhsTarget::Global(idx)
+        } else if bc.len() == 7 && bc[0] == Op::WithGetLocal as u8 {
+            let atom_idx = u32::from_le_bytes([bc[1], bc[2], bc[3], bc[4]]);
+            let local_idx = u16::from_le_bytes([bc[5], bc[6]]);
+            LhsTarget::LocalInWith {
+                atom_idx,
+                local_idx,
+            }
         } else if bc.len() >= 5 && bc[bc.len() - 5] == Op::GetProp as u8 {
             let tail = &bc[bc.len() - 4..];
             let atom_idx = u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
@@ -6498,6 +6727,31 @@ impl<'src> Parser<'src> {
                     self.emit_op(Op::Dec);
                 }
                 self.emit_op(Op::SetElem);
+            }
+            LhsTarget::LocalInWith {
+                atom_idx,
+                local_idx,
+            } => {
+                // Stack already has the value from WithGetLocal. Drop it,
+                // redo the resolve/get as a cached-base sequence, update,
+                // and store.
+                self.emit_op(Op::Pop);
+                self.emit_op(Op::ResolveWithBase);
+                self.emit_u32(atom_idx);
+                self.emit_op(Op::Dup);
+                self.emit_op(Op::GetFromBaseOrLocal);
+                self.emit_u32(atom_idx);
+                self.emit_u16(local_idx);
+                if increment {
+                    self.emit_op(Op::Inc);
+                } else {
+                    self.emit_op(Op::Dec);
+                }
+                // Stack: [base, new_val]
+                self.emit_op(Op::SetToBaseOrLocal);
+                self.emit_u32(atom_idx);
+                self.emit_u16(local_idx);
+                // Stack: [new_val]
             }
             LhsTarget::PrivateProperty { .. } | LhsTarget::Unknown => {
                 // Fallback: just emit Inc/Dec without store-back
@@ -10372,8 +10626,20 @@ impl<'src> Parser<'src> {
             );
         }
         if let Some(idx) = self.resolve_local(name) {
-            self.emit_op(Op::GetLocal);
-            self.emit_u16(idx);
+            if self.direct_with_depth > 0 {
+                // A direct `with` in the *current* function wraps this
+                // reference's lookup with an object-env that may shadow
+                // the local. Inherited-with (from an outer function)
+                // does NOT shadow our locals because our function env
+                // is innermost at call time.
+                let atom = self.add_string_constant(name);
+                self.emit_op(Op::WithGetLocal);
+                self.emit_u32(atom);
+                self.emit_u16(idx);
+            } else {
+                self.emit_op(Op::GetLocal);
+                self.emit_u16(idx);
+            }
         } else if self.function_depth > 0 {
             if let Some(cv_idx) = self.resolve_closure_var(name) {
                 self.emit_op(Op::GetVarRef);

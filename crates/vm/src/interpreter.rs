@@ -761,6 +761,12 @@ fn dispatch_op(
         Some(Op::WithPutVar) => exec_with_put_var(state, ctx, runtime)?,
         Some(Op::WithPutLocal) => exec_with_put_local(state, ctx, runtime)?,
         Some(Op::WithDeleteVar) => exec_with_delete_var(state)?,
+        Some(Op::ResolveWithBase) => exec_resolve_with_base(state)?,
+        Some(Op::GetFromWithBase) => exec_get_from_with_base(state, ctx, runtime)?,
+        Some(Op::SetToWithBase) => exec_set_to_with_base(state, ctx, runtime)?,
+        Some(Op::GetFromBaseOrLocal) => exec_get_from_base_or_local(state, ctx, runtime)?,
+        Some(Op::SetToBaseOrLocal) => exec_set_to_base_or_local(state, ctx, runtime)?,
+        Some(Op::WithGetLocal) => exec_with_get_local(state, ctx, runtime)?,
         Some(Op::GetVarRef) => {
             let idx = read_u16(state)? as usize;
             if idx >= state.var_refs.len() {
@@ -950,6 +956,12 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         176 => Some(Op::ToNumeric),
         178 => Some(Op::LoadNewTarget),
         179 => Some(Op::ToPropertyKey),
+        180 => Some(Op::ResolveWithBase),
+        181 => Some(Op::GetFromWithBase),
+        182 => Some(Op::SetToWithBase),
+        183 => Some(Op::GetFromBaseOrLocal),
+        184 => Some(Op::SetToBaseOrLocal),
+        185 => Some(Op::WithGetLocal),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -1947,6 +1959,260 @@ fn exec_with_delete_var(state: &mut VmState<'_>) -> Result<(), JsError> {
 
     // Not found in with-scope chain; push true (sloppy-mode global delete)
     state.stack.push(JsValue::TRUE);
+    Ok(())
+}
+
+/// `ResolveWithBase(atom)` — resolve the name against the with-stack and
+/// push the scope object that currently owns the binding (data property
+/// OR accessor). If no with-scope claims the name, push `undefined` as a
+/// sentinel meaning "fell through to the global environment".
+///
+/// Paired with [`exec_get_from_with_base`] and [`exec_set_to_with_base`]
+/// so compound assignment inside `with` evaluates the reference once and
+/// reuses the same base for read and write, per spec §13.5.4 (PutValue
+/// uses the original reference even if the binding is no longer present
+/// by the time the store runs).
+fn exec_resolve_with_base(state: &mut VmState<'_>) -> Result<(), JsError> {
+    let atom_idx = read_u32(state)?;
+    let name = get_constant_string_name(state, atom_idx);
+    for with_val in state.with_stack.iter().rev() {
+        if with_val.is_object()
+            && let Some(ptr) = with_val.as_ptr()
+        {
+            let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+            if is_unscopable(obj, &name) {
+                continue;
+            }
+            if obj.get_accessor(&name).is_some() || obj.get_property_by_name(&name).is_some() {
+                state.stack.push(*with_val);
+                return Ok(());
+            }
+        }
+    }
+    state.stack.push(JsValue::UNDEFINED);
+    Ok(())
+}
+
+/// `GetFromWithBase(atom)` — pop a base produced by
+/// [`exec_resolve_with_base`] and read the named property. If the base is
+/// `undefined`, fall through to the global read path (same branch as
+/// `WithGetVar`'s fallthrough).
+fn exec_get_from_with_base(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let atom_idx = read_u32(state)?;
+    let base = stack_pop(&mut state.stack)?;
+    let name = get_constant_string_name(state, atom_idx);
+
+    if base.is_object()
+        && let Some(ptr) = base.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some((getter, _setter)) = obj.get_accessor(&name) {
+            let result = invoke_callable(getter, base, &[], state, ctx, runtime)?;
+            state.stack.push(result);
+            return Ok(());
+        }
+        if let Some(val) = obj.get_property_by_name(&name) {
+            state.stack.push(val);
+            return Ok(());
+        }
+        // The binding vanished between resolve and read (e.g. the getter
+        // on a *different* with-scope level deleted this one). Fall
+        // through to the global read so we still yield *something*
+        // consistent with WithGetVar semantics.
+    }
+
+    // Base is undefined (global fallthrough) or the property disappeared.
+    let globals = unsafe { &*state.globals };
+    let val = if let Some(v) = globals.get(&name) {
+        *v
+    } else if name == "globalThis" {
+        state.this_val
+    } else if let Some(builtin) = resolve_builtin_global(&name) {
+        builtin
+    } else if is_known_global(&name) {
+        JsValue::UNDEFINED
+    } else if let Some(v) = lookup_global_this(state.this_val, &name) {
+        v
+    } else if state.pc < state.bytecode.len() && state.bytecode[state.pc] == Op::TypeOf as u8 {
+        JsValue::UNDEFINED
+    } else {
+        return Err(JsError::Reference(format!("{name} is not defined")));
+    };
+    state.stack.push(val);
+    Ok(())
+}
+
+/// `SetToWithBase(atom)` — pop `(base, value)` and write `value` using
+/// the base produced by [`exec_resolve_with_base`]. Accessor setters on
+/// the base are invoked. If the base is `undefined`, fall through to the
+/// global write path. Pushes `value` back so compound assignment
+/// expressions still yield the new value.
+fn exec_set_to_with_base(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let atom_idx = read_u32(state)?;
+    let val = stack_pop(&mut state.stack)?;
+    let base = stack_pop(&mut state.stack)?;
+    let name = get_constant_string_name(state, atom_idx);
+
+    if base.is_object()
+        && let Some(ptr) = base.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some((_getter, setter)) = obj.get_accessor(&name) {
+            invoke_callable(setter, base, &[val], state, ctx, runtime)?;
+            state.stack.push(val);
+            return Ok(());
+        }
+        // No accessor: perform [[Set]] — if the property no longer
+        // exists on the resolved base, create it as a fresh data
+        // property on that same base (matching spec PutValue semantics
+        // for a resolved object-environment reference).
+        let val = reify_func_value(val, state);
+        let obj_mut: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        obj_mut.set_property_by_name(name, val);
+        state.stack.push(val);
+        return Ok(());
+    }
+
+    // Fall through to global assignment.
+    let val = reify_func_value(val, state);
+    let globals = unsafe { &mut *state.globals };
+    globals.insert(name.clone(), val);
+    if state.this_val.is_object()
+        && let Some(ptr) = state.this_val.as_ptr()
+    {
+        let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        obj.set_property_by_name(name, val);
+    }
+    state.stack.push(val);
+    Ok(())
+}
+
+/// `GetFromBaseOrLocal(atom, local_idx)` — pop a base produced by
+/// [`exec_resolve_with_base`] and read the named property, falling back
+/// to the given function-local slot when the base is `undefined`. The
+/// fallback is used inside a `with` block where the name also resolves
+/// to a local in the enclosing function (the with-chain shadows the
+/// local per §13.5, but when the chain doesn't claim the name, we read
+/// the local directly).
+fn exec_get_from_base_or_local(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let atom_idx = read_u32(state)?;
+    let local_idx = read_u16(state)? as usize;
+    let base = stack_pop(&mut state.stack)?;
+    let name = get_constant_string_name(state, atom_idx);
+
+    if base.is_object()
+        && let Some(ptr) = base.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some((getter, _setter)) = obj.get_accessor(&name) {
+            let result = invoke_callable(getter, base, &[], state, ctx, runtime)?;
+            state.stack.push(result);
+            return Ok(());
+        }
+        if let Some(val) = obj.get_property_by_name(&name) {
+            state.stack.push(val);
+            return Ok(());
+        }
+        // Base no longer has the binding (getter removed it). Fall back
+        // to the local slot — this matches "PutValue uses original
+        // reference, but GetValue re-resolves if the environment record
+        // no longer has the binding" in practice.
+    }
+
+    let val = state
+        .locals
+        .get(local_idx)
+        .copied()
+        .unwrap_or(JsValue::UNDEFINED);
+    state.stack.push(val);
+    Ok(())
+}
+
+/// `SetToBaseOrLocal(atom, local_idx)` — pop `(base, value)` and write
+/// `value` using the base from [`exec_resolve_with_base`], falling back
+/// to the given function-local slot when the base is `undefined`.
+/// Accessor setters on the base are invoked. Pushes `value` back.
+fn exec_set_to_base_or_local(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let atom_idx = read_u32(state)?;
+    let local_idx = read_u16(state)? as usize;
+    let val = stack_pop(&mut state.stack)?;
+    let base = stack_pop(&mut state.stack)?;
+    let name = get_constant_string_name(state, atom_idx);
+
+    if base.is_object()
+        && let Some(ptr) = base.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some((_getter, setter)) = obj.get_accessor(&name) {
+            invoke_callable(setter, base, &[val], state, ctx, runtime)?;
+            state.stack.push(val);
+            return Ok(());
+        }
+        let val = reify_func_value(val, state);
+        let obj_mut: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        obj_mut.set_property_by_name(name, val);
+        state.stack.push(val);
+        return Ok(());
+    }
+
+    // Local fallback.
+    if local_idx < state.locals.len() {
+        state.locals[local_idx] = val;
+    }
+    state.stack.push(val);
+    Ok(())
+}
+
+/// `WithGetLocal(atom, local_idx)` — read `name` by checking the
+/// with-scope chain first (invoking a getter if the hit is an accessor),
+/// falling back to `locals[local_idx]` when no scope in the chain claims
+/// the name. Emitted inside a `with` block for identifier reads whose
+/// compile-time resolution points at a local — the runtime with-object
+/// may shadow that local per §13.5 / §9.1 name-resolution semantics.
+fn exec_with_get_local(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let atom_idx = read_u32(state)?;
+    let local_idx = read_u16(state)? as usize;
+    let name = get_constant_string_name(state, atom_idx);
+
+    match lookup_with_stack(&state.with_stack, &name) {
+        WithLookup::Data(val) => {
+            state.stack.push(val);
+            return Ok(());
+        }
+        WithLookup::Accessor(obj_val, getter) => {
+            let result = invoke_callable(getter, obj_val, &[], state, ctx, runtime)?;
+            state.stack.push(result);
+            return Ok(());
+        }
+        WithLookup::NotFound => {}
+    }
+
+    let val = state
+        .locals
+        .get(local_idx)
+        .copied()
+        .unwrap_or(JsValue::UNDEFINED);
+    state.stack.push(val);
     Ok(())
 }
 
