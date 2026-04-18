@@ -1,4 +1,10 @@
 [default.extend-words]
+nd = "nd"
+bre = "bre"
+pn = "pn"
+abd = "abd"
+worl = "worl"
+ba = "ba"
 
 [files]
-extend-exclude = ["CHANGELOG.md"]
+extend-exclude = ["CHANGELOG.md", "vendors"]
