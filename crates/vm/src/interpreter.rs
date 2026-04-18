@@ -2070,6 +2070,15 @@ fn exec_set_to_with_base(
             state.stack.push(val);
             return Ok(());
         }
+        // §9.1.1.2.5 ObjectEnvironmentRecord [[SetMutableBinding]]: if
+        // the binding no longer exists on the with-scope object (e.g.
+        // the getter deleted it), and S (strict) is true, throw a
+        // ReferenceError. Non-strict silently recreates the property.
+        if state.is_strict && !obj.has_own_property_by_name(&name) {
+            return Err(JsError::Reference(format!(
+                "Binding '{name}' of with-scope object no longer exists"
+            )));
+        }
         // No accessor: perform [[Set]] — if the property no longer
         // exists on the resolved base, create it as a fresh data
         // property on that same base (matching spec PutValue semantics
