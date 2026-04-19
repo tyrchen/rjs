@@ -767,6 +767,7 @@ fn dispatch_op(
         Some(Op::GetFromBaseOrLocal) => exec_get_from_base_or_local(state, ctx, runtime)?,
         Some(Op::SetToBaseOrLocal) => exec_set_to_base_or_local(state, ctx, runtime)?,
         Some(Op::WithGetLocal) => exec_with_get_local(state, ctx, runtime)?,
+        Some(Op::DefineOwnProperty) => exec_define_own_property(state, ctx, runtime)?,
         Some(Op::GetVarRef) => {
             let idx = read_u16(state)? as usize;
             if idx >= state.var_refs.len() {
@@ -962,6 +963,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         183 => Some(Op::GetFromBaseOrLocal),
         184 => Some(Op::SetToBaseOrLocal),
         185 => Some(Op::WithGetLocal),
+        186 => Some(Op::DefineOwnProperty),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -20969,6 +20971,31 @@ fn exec_define_property(
         obj.set_property_by_name(name, stored);
     }
     // The object remains on the stack.
+    Ok(())
+}
+
+/// Like `exec_define_property` but without the §B.3.1 `__proto__`
+/// special case. Used for shorthand (`{__proto__}`) and computed
+/// (`{["__proto__"]: v}`) object-literal forms, which always create
+/// an own data property regardless of name.
+fn exec_define_own_property(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    let value = stack_pop(&mut state.stack)?;
+    let key = stack_pop(&mut state.stack)?;
+    let obj_val = stack_peek(&state.stack)?;
+
+    if obj_val.is_object() {
+        let name = to_property_key(key, state, ctx, runtime)?;
+        let obj_ptr = obj_val
+            .as_ptr()
+            .ok_or_else(|| JsError::Type("not an object".into()))?;
+        let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+        let stored = reify_func_value(value, state);
+        obj.set_property_by_name(name, stored);
+    }
     Ok(())
 }
 

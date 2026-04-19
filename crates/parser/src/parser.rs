@@ -659,6 +659,13 @@ pub enum Op {
     /// Operand: `[u32 atom] [u16 local_idx]`.
     WithGetLocal = 185,
 
+    /// Like [`Op::DefineProperty`] but with no `__proto__` special case.
+    /// Used by shorthand (`{__proto__}`) and computed (`{["__proto__"]:
+    /// v}`) object-literal forms, where §B.3.1 creates an own data
+    /// property named `"__proto__"` instead of setting [[Prototype]].
+    /// Stack: ..., obj, key, value -> ..., obj.
+    DefineOwnProperty = 186,
+
     /// Halt execution (end of script).
     Halt = 255,
 }
@@ -8451,11 +8458,15 @@ impl<'src> Parser<'src> {
                 self.emit_op(Op::MakeClosure);
                 #[allow(clippy::cast_possible_truncation)]
                 self.emit_u32(func_idx as u32);
-                self.emit_op(Op::DefineProperty);
+                // Computed property names never trigger the __proto__
+                // special case (§B.3.1 only applies to the colon form
+                // with a literal PropertyName).
+                self.emit_op(Op::DefineOwnProperty);
             } else {
                 self.expect(&Token::Colon)?;
                 self.parse_assignment_expr()?;
-                self.emit_op(Op::DefineProperty);
+                // Same rationale as above for computed `[expr]: v`.
+                self.emit_op(Op::DefineOwnProperty);
             }
             // Computed-key `__proto__` does not participate in the §B.3.1
             // duplicate-`__proto__` rule.
@@ -8592,7 +8603,16 @@ impl<'src> Parser<'src> {
             self.emit_op(Op::LoadConst);
             self.emit_u32(idx);
             self.emit_load_name(&key)?;
-            self.emit_op(Op::DefineProperty);
+            // Shorthand `__proto__` is an IdentifierReference, not a
+            // data property of the colon form — it should create an own
+            // `"__proto__"` property, NOT set [[Prototype]]. Emit the
+            // no-special-case variant so the runtime's __proto__
+            // handling is skipped.
+            if key == "__proto__" {
+                self.emit_op(Op::DefineOwnProperty);
+            } else {
+                self.emit_op(Op::DefineProperty);
+            }
             // Shorthand `__proto__` is an IdentifierReference, not a data
             // property; it does NOT participate in the duplicate rule.
             false
