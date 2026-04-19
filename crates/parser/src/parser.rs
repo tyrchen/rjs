@@ -3390,7 +3390,11 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::EnterWith);
         self.with_depth += 1;
         self.direct_with_depth += 1;
-        self.parse_non_lexical_statement()?;
+        // §14.11 — the body of a `with` statement is a Statement, not a
+        // Declaration. FunctionDeclaration at that position is always a
+        // SyntaxError. Reuse the iteration-body path which already
+        // enforces the same restriction.
+        self.parse_iteration_body()?;
         self.with_depth -= 1;
         self.direct_with_depth -= 1;
         self.emit_op(Op::LeaveWith);
@@ -9006,12 +9010,22 @@ impl<'src> Parser<'src> {
                             } else {
                                 break;
                             }
-                            // Skip to comma or end
+                            // Skip past this declarator's initializer until
+                            // we see a top-level comma (next declarator),
+                            // top-level semicolon (end of statement), or a
+                            // top-level closing bracket (caller-provided
+                            // boundary, e.g. `)` in a for-init). Semicolons
+                            // and braces nested inside a function expression
+                            // initializer must NOT terminate the scan.
                             let mut depth = 0i32;
                             loop {
                                 match self.lexer.next_token() {
                                     Ok(Token::Comma) if depth == 0 => break,
-                                    Ok(Token::Semicolon) | Ok(Token::Eof) | Err(_) => {
+                                    Ok(Token::Semicolon) if depth == 0 => {
+                                        cur = Token::Semicolon;
+                                        break;
+                                    }
+                                    Ok(Token::Eof) | Err(_) => {
                                         cur = Token::Semicolon;
                                         break;
                                     }
