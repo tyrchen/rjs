@@ -1810,11 +1810,16 @@ fn exec_set_global(
     // Reify function values so they survive context switches when called
     // from inside reified closures.
     let val = reify_func_value(val, state);
+    // Mirror to the real script `globalThis` (not the per-frame
+    // `this_val`, which is the constructor's new instance inside `new`
+    // or `undefined` in strict callees). Without this mirror, reads of
+    // `this.x` at script scope would miss assignments made from nested
+    // calls.
+    let global_this = resolve_global_this(state);
     let globals = unsafe { &mut *state.globals };
     globals.insert(name.clone(), val);
-    // Also sync to the global `this` object so `this.x` reflects global changes.
-    if state.this_val.is_object()
-        && let Some(ptr) = state.this_val.as_ptr()
+    if let Some(g) = global_this
+        && let Some(ptr) = g.as_ptr()
     {
         let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
         obj.set_property_by_name(name, val);
@@ -3825,9 +3830,17 @@ fn exec_set_prop(
         // by deleting every indexed property `i` with `i >= new_len`.
         // Non-configurable entries abort the shrink at their index (we
         // already set length to the last successfully-removable + 1).
+        // If the receiver is *the* script global-this object, mirror the
+        // write into the globals HashMap so unqualified reads see it.
+        // `state.this_val` is per-frame (and `undefined` in strict calls),
+        // so compare against `$$global_this` instead — otherwise a
+        // constructor's `this.foo = ...` leaks onto the script global.
+        let is_global_this = resolve_global_this(state)
+            .map(|g| g.as_ptr() == obj_val.as_ptr())
+            .unwrap_or(false);
         if obj.class_id() == rjs_core::CLASS_ARRAY && name == "length" {
             array_set_length(obj, val, state.is_strict)?;
-            if obj_val.as_ptr() == state.this_val.as_ptr() && state.this_val.is_object() {
+            if is_global_this {
                 let globals = unsafe { &mut *state.globals };
                 globals.insert(name, val);
             }
@@ -3835,9 +3848,7 @@ fn exec_set_prop(
             return Ok(());
         }
         obj.set_property_by_name(name.clone(), val);
-        // If setting on the global `this`, also sync to the globals HashMap
-        // so that global variable lookups find the property.
-        if obj_val.as_ptr() == state.this_val.as_ptr() && state.this_val.is_object() {
+        if is_global_this {
             let globals = unsafe { &mut *state.globals };
             globals.insert(name, val);
         }
