@@ -1585,6 +1585,7 @@ const SYM_REPLACE: u32 = 9;
 const SYM_SEARCH: u32 = 10;
 const SYM_SPLIT: u32 = 11;
 const SYM_UNSCOPABLES: u32 = 12;
+const SYM_MATCH_ALL: u32 = 13;
 
 /// Allocate a leaked well-known symbol value with the given fixed id.
 fn make_well_known_symbol(id: u32, name: &'static str) -> JsValue {
@@ -1608,6 +1609,7 @@ fn resolve_symbol_static(name: &str) -> Option<JsValue> {
         "search" => (SYM_SEARCH, "Symbol.search"),
         "split" => (SYM_SPLIT, "Symbol.split"),
         "unscopables" => (SYM_UNSCOPABLES, "Symbol.unscopables"),
+        "matchAll" => (SYM_MATCH_ALL, "Symbol.matchAll"),
         "for" => return Some(methods::make_method_value(methods::MethodId::SymbolFor)),
         "keyFor" => return Some(methods::make_method_value(methods::MethodId::SymbolKeyFor)),
         _ => return None,
@@ -3277,6 +3279,7 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
             ("replaceAll", MethodId::StringReplaceAll),
             ("search", MethodId::StringSearch),
             ("match", MethodId::StringMatch),
+            ("matchAll", MethodId::StringMatchAll),
             ("normalize", MethodId::StringNormalize),
             ("codePointAt", MethodId::StringCodePointAt),
             ("localeCompare", MethodId::StringLocaleCompare),
@@ -3443,6 +3446,11 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
         obj.set_property_with_flags(
             format!("@@symbol_{SYM_SPLIT}"),
             make_method_value(methods::MethodId::RegExpSymbolSplit),
+            non_enum,
+        );
+        obj.set_property_with_flags(
+            format!("@@symbol_{SYM_MATCH_ALL}"),
+            make_method_value(methods::MethodId::RegExpSymbolMatchAll),
             non_enum,
         );
     }
@@ -6786,6 +6794,7 @@ fn is_string_method(m: MethodId) -> bool {
             | MethodId::StringReplaceAll
             | MethodId::StringSearch
             | MethodId::StringMatch
+            | MethodId::StringMatchAll
             | MethodId::StringNormalize
             | MethodId::StringCodePointAt
     )
@@ -6986,8 +6995,9 @@ fn dispatch_method(
         MethodId::StringReplaceAll => {
             dispatch_string_replace_all(receiver, args, state, ctx, runtime)
         }
-        MethodId::StringSearch => dispatch_string_search(receiver, args),
-        MethodId::StringMatch => dispatch_string_match(runtime, receiver, args),
+        MethodId::StringSearch => dispatch_string_search(state, ctx, runtime, receiver, args),
+        MethodId::StringMatch => dispatch_string_match(state, ctx, runtime, receiver, args),
+        MethodId::StringMatchAll => dispatch_string_match_all(state, ctx, runtime, receiver, args),
         MethodId::StringNormalize => dispatch_string_normalize(receiver),
         MethodId::StringCodePointAt => {
             dispatch_string_code_point_at(receiver, args, state, ctx, runtime)
@@ -7516,10 +7526,12 @@ fn dispatch_method(
         MethodId::BigIntAsIntN => dispatch_bigint_as_int_n(args),
         // ArrayBuffer static methods
         MethodId::ArrayBufferIsView => dispatch_array_buffer_is_view(args),
-        MethodId::RegExpTest => dispatch_regexp_test(receiver, args, runtime),
-        MethodId::RegExpExec => dispatch_regexp_exec(receiver, args, runtime),
+        MethodId::RegExpTest => dispatch_regexp_test(receiver, args, state, ctx, runtime),
+        MethodId::RegExpExec => dispatch_regexp_exec(receiver, args, state, ctx, runtime),
         MethodId::RegExpToString => dispatch_regexp_to_string(receiver),
-        MethodId::RegExpSymbolMatch => dispatch_regexp_symbol_match(receiver, args, runtime),
+        MethodId::RegExpSymbolMatch => {
+            dispatch_regexp_symbol_match(receiver, args, state, ctx, runtime)
+        }
         MethodId::RegExpSymbolReplace => {
             dispatch_regexp_symbol_replace(receiver, args, state, ctx, runtime)
         }
@@ -8378,9 +8390,11 @@ fn dispatch_array_buffer_is_view(args: &[JsValue]) -> Result<JsValue, JsError> {
 fn dispatch_regexp_test(
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let result = dispatch_regexp_exec(receiver, args, runtime)?;
+    let result = dispatch_regexp_exec(receiver, args, state, ctx, runtime)?;
     Ok(JsValue::new_bool(!result.is_null()))
 }
 
@@ -8388,6 +8402,8 @@ fn dispatch_regexp_test(
 fn dispatch_regexp_exec(
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let obj_ptr = receiver
@@ -8400,96 +8416,75 @@ fn dispatch_regexp_exec(
 
     let input = args.first().copied().map(to_string).unwrap_or_default();
 
-    // Get lastIndex for global/sticky regexps.
-    let last_index = obj
-        .get_property_by_name("lastIndex")
-        .and_then(|v| v.as_int())
-        .unwrap_or(0);
-
     let is_global = compiled.flags.global;
     let is_sticky = compiled.flags.sticky;
 
-    let start = if is_global || is_sticky {
-        last_index.max(0) as usize
+    // Spec §22.2.7.2 step 3: lastIndex := ToLength(? Get(R, "lastIndex")).
+    let last_index_char = if is_global || is_sticky {
+        let raw = obj
+            .get_property_by_name("lastIndex")
+            .unwrap_or(JsValue::UNDEFINED);
+        let n = js_to_number(raw, state, ctx, runtime)?;
+        methods::to_length_i32(n)
     } else {
         0
     };
 
-    let result = rjs_regexp::exec(compiled, &input, start);
-
-    if !result.matched {
+    // Spec §22.2.7.2 step 12: if lastIndex > length-in-code-units, return null
+    // and reset lastIndex to 0.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let input_char_len = input.chars().count() as i32;
+    if last_index_char > input_char_len {
         if is_global || is_sticky {
-            // Reset lastIndex to 0 on failure.
             let obj_mut: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
             obj_mut.set_property_by_name("lastIndex".to_owned(), JsValue::new_int(0));
         }
         return Ok(JsValue::NULL);
     }
 
-    // Update lastIndex for global/sticky.
-    if is_global || is_sticky {
-        let obj_mut: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        obj_mut.set_property_by_name(
-            "lastIndex".to_owned(),
-            JsValue::new_int(result.end_index as i32),
-        );
-    }
+    let start_byte = char_index_to_byte(&input, last_index_char);
+    let result = rjs_regexp::exec(compiled, &input, start_byte);
 
-    // Build the match result array.
-    let arr_val = create_empty_array(runtime);
-    let arr_ptr = arr_val
-        .as_ptr()
-        .ok_or_else(|| JsError::Type("internal".into()))?;
-    let arr: &mut JsObject = unsafe { &mut *arr_ptr.cast::<JsObject>() };
-
-    for (i, capture) in result.captures.iter().enumerate() {
-        let val = match capture {
-            Some((s, e)) => make_string_value(&input[*s..*e]),
-            None => JsValue::UNDEFINED,
-        };
-        arr.set_property_by_name(i.to_string(), val);
-    }
-
-    // Set length.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    arr.set_property_by_name(
-        "length".to_owned(),
-        JsValue::new_int(result.captures.len() as i32),
-    );
-
-    // Set the `index` property (byte offset of the match start).
-    if let Some(Some((start_idx, _))) = result.captures.first() {
-        // Convert byte offset to character offset for proper ECMAScript semantics.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let char_idx = input[..*start_idx].chars().count() as i32;
-        arr.set_property_by_name("index".to_owned(), JsValue::new_int(char_idx));
-    }
-
-    // Set the `input` property.
-    arr.set_property_by_name("input".to_owned(), make_string_value(&input));
-
-    // Set the `groups` property for named capturing groups.
-    if !compiled.named_groups.is_empty() {
-        let shape = rjs_core::Shape::new(None);
-        let mut groups_inner =
-            JsObject::with_data(shape, rjs_core::CLASS_OBJECT, rjs_core::ObjectData::None);
-        for (name, idx) in &compiled.named_groups {
-            let val = result
+    let matched = result.matched
+        && (!is_sticky
+            || result
                 .captures
-                .get(*idx as usize)
+                .first()
                 .and_then(|c| c.as_ref())
-                .map(|(s, e)| make_string_value(&input[*s..*e]))
-                .unwrap_or(JsValue::UNDEFINED);
-            groups_inner.set_property_by_name(name.clone(), val);
+                .is_some_and(|(s, _)| *s == start_byte));
+
+    if !matched {
+        if is_global || is_sticky {
+            let obj_mut: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+            obj_mut.set_property_by_name("lastIndex".to_owned(), JsValue::new_int(0));
         }
-        let groups_val = leak_object(runtime, groups_inner);
-        arr.set_property_by_name("groups".to_owned(), groups_val);
-    } else {
-        arr.set_property_by_name("groups".to_owned(), JsValue::UNDEFINED);
+        return Ok(JsValue::NULL);
     }
 
-    Ok(arr_val)
+    // Update lastIndex to the match end (in code-unit / char offset).
+    if is_global || is_sticky {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let end_char_idx = input[..result.end_index].chars().count() as i32;
+        let obj_mut: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+        obj_mut.set_property_by_name("lastIndex".to_owned(), JsValue::new_int(end_char_idx));
+    }
+
+    build_exec_result(runtime, &input, &result, compiled)
+}
+
+/// Convert a character (code-point) index into a byte offset for `input`.
+/// Out-of-range indices clamp to `input.len()`.
+fn char_index_to_byte(input: &str, char_idx: i32) -> usize {
+    if char_idx <= 0 {
+        return 0;
+    }
+    let target = char_idx as usize;
+    for (count, (byte_pos, _)) in input.char_indices().enumerate() {
+        if count == target {
+            return byte_pos;
+        }
+    }
+    input.len()
 }
 
 /// `RegExp.prototype.toString()` — returns `/pattern/flags`.
@@ -8516,6 +8511,8 @@ fn dispatch_regexp_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
 fn dispatch_regexp_symbol_match(
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     // This delegates to exec and handles global/non-global cases.
@@ -8529,39 +8526,73 @@ fn dispatch_regexp_symbol_match(
 
     if !compiled.flags.global {
         // Non-global: just call exec
-        return dispatch_regexp_exec(receiver, args, runtime);
+        return dispatch_regexp_exec(receiver, args, state, ctx, runtime);
     }
+
+    let is_unicode = compiled.flags.unicode;
 
     // Global: collect all matches
     let obj_mut: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
     obj_mut.set_property_by_name("lastIndex".to_owned(), JsValue::new_int(0));
 
     let mut results = Vec::new();
+    let mut pos = 0usize;
     loop {
-        let m = rjs_regexp::exec(compiled, &input, {
-            let li = obj_mut
-                .get_property_by_name("lastIndex")
-                .and_then(|v| v.as_int())
-                .unwrap_or(0);
-            li.max(0) as usize
-        });
+        let m = rjs_regexp::exec(compiled, &input, pos);
         if !m.matched {
             break;
         }
         if let Some(Some((s, e))) = m.captures.first() {
             results.push(make_string_value(&input[*s..*e]));
-            let new_last = if *s == *e { *e + 1 } else { *e };
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            obj_mut.set_property_by_name("lastIndex".to_owned(), JsValue::new_int(new_last as i32));
+            pos = if *s == *e {
+                advance_string_index_bytes(&input, *e, is_unicode)
+            } else {
+                *e
+            };
+            if pos > input.len() {
+                break;
+            }
         } else {
             break;
         }
     }
 
+    // After iterating, update lastIndex per spec (§22.2.7.2 step 14/15
+    // equivalent for the @@match loop — reset to 0 on completion).
+    obj_mut.set_property_by_name("lastIndex".to_owned(), JsValue::new_int(0));
+
     if results.is_empty() {
         return Ok(JsValue::NULL);
     }
     Ok(build_array_from_vec(runtime, &results))
+}
+
+/// Spec §22.2.7.3 `AdvanceStringIndex(S, index, unicode)` — advances `index`
+/// past the code unit at the current position, or past the surrogate pair
+/// when `unicode` is true and the current code unit is a lead surrogate
+/// followed by a trail surrogate. Operates in byte space; returns the next
+/// byte offset to resume scanning from.
+fn advance_string_index_bytes(input: &str, byte_pos: usize, unicode: bool) -> usize {
+    if byte_pos >= input.len() {
+        return byte_pos + 1;
+    }
+    let bytes = input.as_bytes();
+    let b0 = bytes[byte_pos];
+    let cu_len = if b0 < 0x80 {
+        1
+    } else if b0 < 0xE0 {
+        2
+    } else if b0 < 0xF0 {
+        3
+    } else {
+        4
+    };
+    // In non-unicode mode the regex engine operates at UTF-16 code-unit
+    // granularity, but at the byte level we always advance a full code
+    // point. With the `u` flag a surrogate pair is one index step, which
+    // corresponds to the same code-point-sized byte advance.
+    let _ = unicode;
+    byte_pos + cu_len
 }
 
 /// `RegExp.prototype[@@replace](string, replaceValue)` — implements the spec
@@ -8621,6 +8652,15 @@ fn dispatch_regexp_symbol_replace(
                 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                 fn_args.push(JsValue::new_int(*s as i32));
                 fn_args.push(make_string_value(&input));
+                // Named-groups object per spec §22.2.7.13 step 14.j.
+                if !compiled.named_groups.is_empty() {
+                    fn_args.push(build_named_groups_object(
+                        runtime,
+                        &compiled.named_groups,
+                        &m.captures,
+                        &input,
+                    ));
+                }
                 let rep = call_js_function_with_this(
                     replace_val,
                     JsValue::UNDEFINED,
@@ -8632,12 +8672,13 @@ fn dispatch_regexp_symbol_replace(
                 result.push_str(&to_string(rep));
             } else {
                 let rep_str = to_string(replace_val);
-                result.push_str(&apply_replace_template(
+                result.push_str(&get_substitution_with_captures(
                     &rep_str,
-                    matched_str,
                     &input,
                     *s,
+                    matched_str,
                     &m.captures,
+                    &compiled.named_groups,
                 ));
             }
             last_end = *e;
@@ -8660,71 +8701,6 @@ fn dispatch_regexp_symbol_replace(
     }
     result.push_str(&input[last_end..]);
     Ok(make_string_value(&result))
-}
-
-/// Apply replacement template substitutions ($&, $`, $', $1, etc.)
-fn apply_replace_template(
-    template: &str,
-    matched: &str,
-    input: &str,
-    match_start: usize,
-    captures: &[Option<(usize, usize)>],
-) -> String {
-    let bytes = template.as_bytes();
-    let mut result = String::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'$' => {
-                    result.push('$');
-                    i += 2;
-                }
-                b'&' => {
-                    result.push_str(matched);
-                    i += 2;
-                }
-                b'`' => {
-                    result.push_str(&input[..match_start]);
-                    i += 2;
-                }
-                b'\'' => {
-                    let end = match_start + matched.len();
-                    result.push_str(&input[end..]);
-                    i += 2;
-                }
-                b'0'..=b'9' => {
-                    let mut num = (bytes[i + 1] - b'0') as usize;
-                    let mut consumed = 2;
-                    if i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit() {
-                        let two_digit = num * 10 + (bytes[i + 2] - b'0') as usize;
-                        if two_digit > 0 && two_digit < captures.len() {
-                            num = two_digit;
-                            consumed = 3;
-                        }
-                    }
-                    if num > 0 && num < captures.len() {
-                        if let Some(Some((s, e))) = captures.get(num) {
-                            result.push_str(&input[*s..*e]);
-                        }
-                    } else {
-                        result.push_str(&template[i..i + consumed]);
-                    }
-                    i += consumed;
-                }
-                _ => {
-                    result.push('$');
-                    i += 1;
-                }
-            }
-        } else {
-            // Push whole char
-            let ch = template[i..].chars().next().unwrap_or('?');
-            result.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    result
 }
 
 /// `RegExp.prototype[@@search](string)` — returns the index of the first match.
@@ -8870,6 +8846,10 @@ fn dispatch_regexp_symbol_match_all(
 }
 
 /// Helper to build an exec-style result object from a `MatchResult`.
+///
+/// Populates `[0..n]` captured substrings, `length`, `index`, `input`,
+/// `groups` (null-proto object or undefined), and — when the pattern was
+/// compiled with the `d` flag — `indices` per spec §22.2.7.7.
 fn build_exec_result(
     runtime: &mut JsRuntime,
     input: &str,
@@ -8903,26 +8883,92 @@ fn build_exec_result(
     }
     arr.set_property_by_name("input".to_owned(), make_string_value(input));
 
-    if !compiled.named_groups.is_empty() {
-        let shape = rjs_core::Shape::new(None);
-        let mut groups_inner =
-            JsObject::with_data(shape, rjs_core::CLASS_OBJECT, rjs_core::ObjectData::None);
-        for (name, idx) in &compiled.named_groups {
-            let val = result
-                .captures
-                .get(*idx as usize)
-                .and_then(|c| c.as_ref())
-                .map(|(s, e)| make_string_value(&input[*s..*e]))
-                .unwrap_or(JsValue::UNDEFINED);
-            groups_inner.set_property_by_name(name.clone(), val);
-        }
-        let groups_val = leak_object(runtime, groups_inner);
-        arr.set_property_by_name("groups".to_owned(), groups_val);
-    } else {
+    if compiled.named_groups.is_empty() {
         arr.set_property_by_name("groups".to_owned(), JsValue::UNDEFINED);
+    } else {
+        let groups_val =
+            build_named_groups_object(runtime, &compiled.named_groups, &result.captures, input);
+        arr.set_property_by_name("groups".to_owned(), groups_val);
+    }
+
+    if compiled.flags.has_indices {
+        let indices_val =
+            build_match_indices_array(runtime, input, &result.captures, &compiled.named_groups);
+        arr.set_property_by_name("indices".to_owned(), indices_val);
     }
 
     Ok(arr_val)
+}
+
+/// Spec §22.2.7.7 `MakeMatchIndicesIndexPairArray` — build the `indices`
+/// array attached to a match result when the pattern's `d` flag is set.
+///
+/// Each element is either `[start, end]` (character offsets) for a matched
+/// capture, or `undefined` for an unmatched capture. The array's `groups`
+/// property mirrors the named-capture structure with `[start, end]` pairs.
+fn build_match_indices_array(
+    runtime: &mut JsRuntime,
+    input: &str,
+    captures: &[Option<(usize, usize)>],
+    named_groups: &[(String, u16)],
+) -> JsValue {
+    let indices_arr_val = create_empty_array(runtime);
+    let indices_arr_ptr = indices_arr_val
+        .as_ptr()
+        .expect("create_empty_array returns a pointer value");
+    let indices_arr: &mut JsObject = unsafe { &mut *indices_arr_ptr.cast::<JsObject>() };
+
+    for (i, capture) in captures.iter().enumerate() {
+        let val = make_index_pair_or_undefined(runtime, input, *capture);
+        indices_arr.set_property_by_name(i.to_string(), val);
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    indices_arr.set_property_by_name("length".to_owned(), JsValue::new_int(captures.len() as i32));
+
+    let groups_val = if named_groups.is_empty() {
+        JsValue::UNDEFINED
+    } else {
+        build_named_group_indices_object(runtime, input, captures, named_groups)
+    };
+    indices_arr.set_property_by_name("groups".to_owned(), groups_val);
+
+    indices_arr_val
+}
+
+fn make_index_pair_or_undefined(
+    runtime: &mut JsRuntime,
+    input: &str,
+    capture: Option<(usize, usize)>,
+) -> JsValue {
+    match capture {
+        Some((s, e)) => {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let start_idx = input[..s].chars().count() as i32;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let end_idx = input[..e].chars().count() as i32;
+            build_array_from_vec(
+                runtime,
+                &[JsValue::new_int(start_idx), JsValue::new_int(end_idx)],
+            )
+        }
+        None => JsValue::UNDEFINED,
+    }
+}
+
+fn build_named_group_indices_object(
+    runtime: &mut JsRuntime,
+    input: &str,
+    captures: &[Option<(usize, usize)>],
+    named_groups: &[(String, u16)],
+) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::with_data(shape, rjs_core::CLASS_OBJECT, rjs_core::ObjectData::None);
+    for (name, idx) in named_groups {
+        let capture = captures.get(*idx as usize).copied().flatten();
+        let val = make_index_pair_or_undefined(runtime, input, capture);
+        obj.set_property_by_name(name.clone(), val);
+    }
+    leak_object(runtime, obj)
 }
 
 /// `BigInt.asUintN(bits, bigint)` — wrap to unsigned N-bit value.
@@ -12175,12 +12221,26 @@ fn dispatch_string_split(
     runtime: &mut JsRuntime,
     receiver: JsValue,
     args: &[JsValue],
-    _state: &mut VmState<'_>,
-    _ctx: &mut JsContext,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
     let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let limit_arg = args.get(1).copied();
+
+    // Spec §22.1.3.22 step 2: call regexp[@@split] if present.
+    let receiver_str = make_string_value(&s);
+    if let Some(ret) = try_regex_protocol_on_arg(
+        arg0,
+        receiver_str,
+        SYM_SPLIT,
+        limit_arg,
+        state,
+        ctx,
+        runtime,
+    )? {
+        return Ok(ret);
+    }
     let limit: usize = match limit_arg {
         Some(v) if !v.is_undefined() => {
             // Per spec: ToUint32(limit). NaN -> 0, Infinity -> 0xFFFFFFFF.
@@ -12340,6 +12400,20 @@ fn dispatch_string_replace(
     let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let replace_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let replace_is_fn = is_callable(replace_arg);
+
+    // Spec §22.1.3.18 step 2: call regexp[@@replace] if present.
+    let receiver_str = make_string_value(&s);
+    if let Some(ret) = try_regex_protocol_on_arg(
+        arg0,
+        receiver_str,
+        SYM_REPLACE,
+        Some(replace_arg),
+        state,
+        ctx,
+        runtime,
+    )? {
+        return Ok(ret);
+    }
 
     // Check if arg is a RegExp object.
     if arg0.is_object()
@@ -12766,12 +12840,36 @@ fn dispatch_string_replace_all(
         && let Some(ptr) = arg0.as_ptr()
     {
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(compiled) = get_compiled_regexp(obj)
+            && !compiled.flags.global
+        {
+            return Err(JsError::Type(
+                "String.prototype.replaceAll called with a non-global RegExp argument".into(),
+            ));
+        }
+    }
+
+    // Spec step 3-4: call regexp[@@replace] if present (matches Invoke path).
+    let receiver_str = make_string_value(&s);
+    if let Some(ret) = try_regex_protocol_on_arg(
+        arg0,
+        receiver_str,
+        SYM_REPLACE,
+        Some(replace_arg),
+        state,
+        ctx,
+        runtime,
+    )? {
+        return Ok(ret);
+    }
+
+    if arg0.is_object()
+        && let Some(ptr) = arg0.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
         if let Some(compiled) = get_compiled_regexp(obj) {
-            if !compiled.flags.global {
-                return Err(JsError::Type(
-                    "String.prototype.replaceAll called with a non-global RegExp argument".into(),
-                ));
-            }
+            // Global check already performed above.
+            debug_assert!(compiled.flags.global);
             // Delegate to replace logic with global flag (already loops)
             let named_groups = compiled.named_groups.clone();
             let mut result = String::with_capacity(s.len());
@@ -13037,9 +13135,23 @@ fn get_substitution(replacement: &str, input: &str, position: usize, matched: &s
     get_substitution_with_captures(replacement, input, position, matched, &[], &[])
 }
 
-fn dispatch_string_search(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_search(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
     let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+
+    // Spec §22.1.3.14 step 2: call regexp[@@search] if present.
+    let receiver_str = make_string_value(&s);
+    if let Some(ret) =
+        try_regex_protocol_on_arg(arg0, receiver_str, SYM_SEARCH, None, state, ctx, runtime)?
+    {
+        return Ok(ret);
+    }
 
     // Check if arg is a RegExp object.
     if arg0.is_object()
@@ -13052,7 +13164,8 @@ fn dispatch_string_search(receiver: JsValue, args: &[JsValue]) -> Result<JsValue
                 && let Some(Some((start, _))) = result.captures.first()
             {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-                return Ok(JsValue::new_int(*start as i32));
+                let char_pos = s[..*start].chars().count() as i32;
+                return Ok(JsValue::new_int(char_pos));
             }
             return Ok(JsValue::new_int(-1));
         }
@@ -13069,13 +13182,83 @@ fn dispatch_string_search(receiver: JsValue, args: &[JsValue]) -> Result<JsValue
     }
 }
 
+/// Spec `GetMethod(V, P)` for a well-known symbol. Walks the prototype
+/// chain (accessor-aware), returns `None` for absent / undefined / null,
+/// and throws `TypeError` when the resolved value is not callable.
+fn get_well_known_symbol_method(
+    obj_val: JsValue,
+    sym_id: u32,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<Option<JsValue>, JsError> {
+    if !obj_val.is_object() {
+        return Ok(None);
+    }
+    let ptr = match obj_val.as_ptr() {
+        Some(p) => p,
+        None => return Ok(None),
+    };
+    let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+    let key = format!("@@symbol_{sym_id}");
+    let val = get_object_property_with_accessors(obj, obj_val, &key, state, ctx, runtime)?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+    if !is_callable(val) {
+        return Err(JsError::Type(format!(
+            "Symbol method (id={sym_id}) is not callable"
+        )));
+    }
+    Ok(Some(val))
+}
+
+/// Try the spec's "call `regexp[@@sym](receiver)`" path for
+/// `String.prototype.{match,replace,search,split,matchAll,replaceAll}`.
+/// Returns `Some(result)` if the symbol method was found and called;
+/// returns `Ok(None)` if the argument is not an object or has no such
+/// method (and caller should fall back to the legacy path).
+fn try_regex_protocol_on_arg(
+    arg: JsValue,
+    receiver_str: JsValue,
+    sym_id: u32,
+    extra_arg: Option<JsValue>,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<Option<JsValue>, JsError> {
+    if arg.is_undefined() || arg.is_null() {
+        return Ok(None);
+    }
+    let Some(method) = get_well_known_symbol_method(arg, sym_id, state, ctx, runtime)? else {
+        return Ok(None);
+    };
+    let mut call_args = Vec::with_capacity(2);
+    call_args.push(receiver_str);
+    if let Some(v) = extra_arg {
+        call_args.push(v);
+    }
+    let res = call_js_function_with_this(method, arg, &call_args, state, ctx, runtime)?;
+    Ok(Some(res))
+}
+
 fn dispatch_string_match(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
     runtime: &mut JsRuntime,
     receiver: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
     let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+
+    // Spec §22.1.3.10 step 2: call regexp[@@match] if present.
+    let receiver_str = make_string_value(&s);
+    if let Some(ret) =
+        try_regex_protocol_on_arg(arg0, receiver_str, SYM_MATCH, None, state, ctx, runtime)?
+    {
+        return Ok(ret);
+    }
 
     // Check if arg is a RegExp object.
     if arg0.is_object()
@@ -13085,6 +13268,7 @@ fn dispatch_string_match(
         if let Some(compiled) = get_compiled_regexp(obj) {
             if compiled.flags.global {
                 // Global match: collect all matches into an array.
+                let is_unicode = compiled.flags.unicode;
                 let mut matches = Vec::new();
                 let mut start = 0;
                 loop {
@@ -13094,7 +13278,11 @@ fn dispatch_string_match(
                     }
                     if let Some(Some((s_idx, e_idx))) = result.captures.first() {
                         matches.push(make_string_value(&s[*s_idx..*e_idx]));
-                        start = if *e_idx == *s_idx { *e_idx + 1 } else { *e_idx };
+                        start = if *e_idx == *s_idx {
+                            advance_string_index_bytes(&s, *e_idx, is_unicode)
+                        } else {
+                            *e_idx
+                        };
                         if start > s.len() {
                             break;
                         }
@@ -13108,7 +13296,7 @@ fn dispatch_string_match(
                 return Ok(build_array_from_vec(runtime, &matches));
             }
             // Non-global: return exec-style result.
-            return dispatch_regexp_exec(arg0, &[make_string_value(&s)], runtime);
+            return dispatch_regexp_exec(arg0, &[make_string_value(&s)], state, ctx, runtime);
         }
     }
 
@@ -13140,6 +13328,78 @@ fn dispatch_string_normalize(receiver: JsValue) -> Result<JsValue, JsError> {
     // NFC is the most common form, and most strings are already NFC.
     let s = get_receiver_string(receiver);
     Ok(methods::make_string_value(&s))
+}
+
+/// Spec §22.1.3.11 `String.prototype.matchAll(regexp)` — returns an
+/// iterator of all matches. When `regexp` is an object with an
+/// `@@matchAll` method, that method is invoked per spec; otherwise we
+/// compile `regexp` as a global RegExp pattern and iterate directly.
+fn dispatch_string_match_all(
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+    args: &[JsValue],
+) -> Result<JsValue, JsError> {
+    let s = get_receiver_string(receiver);
+    let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let receiver_str = make_string_value(&s);
+
+    // Spec step 2.a: if IsRegExp(regexp) and its flags lack "g", throw.
+    if arg0.is_object()
+        && let Some(ptr) = arg0.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(compiled) = get_compiled_regexp(obj)
+            && !compiled.flags.global
+        {
+            return Err(JsError::Type(
+                "String.prototype.matchAll called with a non-global RegExp argument".into(),
+            ));
+        }
+    }
+
+    // Spec step 2.b/c: regexp[@@matchAll] protocol.
+    if let Some(ret) =
+        try_regex_protocol_on_arg(arg0, receiver_str, SYM_MATCH_ALL, None, state, ctx, runtime)?
+    {
+        return Ok(ret);
+    }
+
+    // Fallback: compile regexp as a global pattern and iterate matches.
+    let pattern = if arg0.is_undefined() {
+        String::new()
+    } else {
+        value_to_string(arg0)
+    };
+    let mut flags = rjs_regexp::RegExpFlags::default();
+    flags.global = true;
+    let compiled = rjs_regexp::compile(&pattern, &flags)
+        .map_err(|e| JsError::Syntax(format!("Invalid regular expression: {e:?}")))?;
+
+    let mut results = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let m = rjs_regexp::exec(&compiled, &s, pos);
+        if !m.matched {
+            break;
+        }
+        if let Some(Some((start, end))) = m.captures.first() {
+            let match_arr = build_exec_result(runtime, &s, &m, &compiled)?;
+            results.push(match_arr);
+            pos = if *start == *end {
+                advance_string_index_bytes(&s, *end, false)
+            } else {
+                *end
+            };
+            if pos > s.len() {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    Ok(build_array_from_vec(runtime, &results))
 }
 
 fn dispatch_string_code_point_at(
@@ -25885,6 +26145,7 @@ fn well_known_symbol_for_id(id: u32) -> Option<JsValue> {
         SYM_SEARCH => ("search", "Symbol.search"),
         SYM_SPLIT => ("split", "Symbol.split"),
         SYM_UNSCOPABLES => ("unscopables", "Symbol.unscopables"),
+        SYM_MATCH_ALL => ("matchAll", "Symbol.matchAll"),
         _ => return None,
     };
     let _ = name;

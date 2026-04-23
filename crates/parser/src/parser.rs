@@ -863,6 +863,7 @@ struct ClassElement {
 /// pool (`LoadConst`, `GetGlobal`, `SetGlobal`, `GetProp`, `SetProp`) and
 /// function table (`MakeClosure`), and adds the appropriate offset to their
 /// operands.
+#[allow(clippy::collapsible_match, clippy::collapsible_if)]
 fn adjust_bytecode(bc: &[u8], const_offset: usize, func_offset: usize) -> Vec<u8> {
     let mut out = bc.to_vec();
     let mut pc = 0;

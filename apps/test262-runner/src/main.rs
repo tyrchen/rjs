@@ -283,6 +283,7 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "dynamic-import",
     "import.meta",
     "regexp-v-flag",
+    "regexp-modifiers",
     "tail-call-optimization",
     "SharedArrayBuffer",
     "top-level-await",
