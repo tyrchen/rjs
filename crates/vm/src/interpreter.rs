@@ -12748,15 +12748,22 @@ fn dispatch_string_char_at(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let s = get_receiver_string(receiver);
-    let idx = if let Some(&v) = args.first() {
+    // Spec §22.1.3.1: ToString(this); then ToIntegerOrInfinity(pos). The
+    // ToIntegerOrInfinity abstract op maps NaN → 0, so `charAt(undefined)`
+    // is `charAt(0)`. Negative indices return "".
+    let s = js_to_string(receiver, state, ctx, runtime)?;
+    let idx_f = if let Some(&v) = args.first() {
         js_to_number(v, state, ctx, runtime)?
     } else {
         0.0
     };
+    let idx = if idx_f.is_nan() { 0.0 } else { idx_f.trunc() };
+    if idx < 0.0 {
+        return Ok(methods::make_string_value(""));
+    }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let idx = idx as usize;
-    let ch = s.chars().nth(idx).map_or(String::new(), |c| c.to_string());
+    let i = idx as usize;
+    let ch = s.chars().nth(i).map_or(String::new(), |c| c.to_string());
     Ok(methods::make_string_value(&ch))
 }
 
@@ -12767,15 +12774,21 @@ fn dispatch_string_char_code_at(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let s = get_receiver_string(receiver);
-    let idx = if let Some(&v) = args.first() {
+    // Spec §22.1.3.2: ToString(this); then ToIntegerOrInfinity(pos). NaN
+    // maps to 0; negative or out-of-range positions return NaN.
+    let s = js_to_string(receiver, state, ctx, runtime)?;
+    let idx_f = if let Some(&v) = args.first() {
         js_to_number(v, state, ctx, runtime)?
     } else {
         0.0
     };
+    let idx = if idx_f.is_nan() { 0.0 } else { idx_f.trunc() };
+    if idx < 0.0 {
+        return Ok(JsValue::new_float64(f64::NAN));
+    }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let idx = idx as usize;
-    match s.chars().nth(idx) {
+    let i = idx as usize;
+    match s.chars().nth(i) {
         Some(c) => Ok(JsValue::new_int(c as i32)),
         None => Ok(JsValue::new_float64(f64::NAN)),
     }
