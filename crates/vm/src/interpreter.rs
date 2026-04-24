@@ -1354,6 +1354,17 @@ fn set_with_stack_property(with_stack: &[JsValue], name: &str, val: JsValue) -> 
                 return WithSetResult::Accessor(*obj_val, setter);
             }
             if obj.get_property_by_name(name).is_some() {
+                // Respect non-writable own properties (e.g. String wrapper
+                // `length`): silently ignore writes in sloppy mode, rather
+                // than overwriting.
+                if obj.has_own_property_by_name(name) {
+                    let flags = obj.get_property_flags(name);
+                    if !flags.contains(PropertyFlags::WRITABLE)
+                        && !flags.contains(PropertyFlags::GETSET)
+                    {
+                        return WithSetResult::Set;
+                    }
+                }
                 let obj_mut: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
                 obj_mut.set_property_by_name(name.to_owned(), val);
                 return WithSetResult::Set;
