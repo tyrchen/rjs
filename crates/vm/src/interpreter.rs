@@ -7291,8 +7291,8 @@ fn dispatch_method(
         MethodId::MathLog => dispatch_math_unary(args, f64::ln),
         MethodId::MathTrunc => dispatch_math_unary(args, f64::trunc),
         MethodId::MathSign => dispatch_math_unary(args, js_math_sign),
-        MethodId::MathMax => dispatch_math_max_min(args, true),
-        MethodId::MathMin => dispatch_math_max_min(args, false),
+        MethodId::MathMax => dispatch_math_max_min(args, true, state, ctx, runtime),
+        MethodId::MathMin => dispatch_math_max_min(args, false, state, ctx, runtime),
         MethodId::MathPow => dispatch_math_pow(args),
         MethodId::MathCbrt => dispatch_math_unary(args, f64::cbrt),
         MethodId::MathLog2 => dispatch_math_unary(args, f64::log2),
@@ -7313,7 +7313,7 @@ fn dispatch_method(
         MethodId::MathAsinh => dispatch_math_unary(args, f64::asinh),
         MethodId::MathAcosh => dispatch_math_unary(args, f64::acosh),
         MethodId::MathAtanh => dispatch_math_unary(args, f64::atanh),
-        MethodId::MathHypot => dispatch_math_hypot(args),
+        MethodId::MathHypot => dispatch_math_hypot(args, state, ctx, runtime),
         MethodId::MathClz32 => dispatch_math_clz32(args),
         MethodId::MathImul => dispatch_math_imul(args),
         MethodId::MathFround => dispatch_math_fround(args),
@@ -16597,14 +16597,21 @@ fn js_math_sign(x: f64) -> f64 {
 /// unlike Rust's `f64::round` which rounds half-integers away from zero.
 /// Also preserves -0 per spec: `Math.round(-0.5)` returns `-0`.
 fn js_math_round(x: f64) -> f64 {
-    // floor(x + 0.5), but for negative half-integers return the ceiling
-    // to match ES2024 20.3.2.28 behavior.
+    // Spec §21.3.2.28 Math.round:
+    //  - NaN / ±Infinity / ±0 pass through.
+    //  - If x < 0 and -0.5 ≤ x ≤ -0, result is -0.
+    //  - Otherwise: integer closest to x, ties to +Infinity.
+    // Using `floor(x) + (fract >= 0.5 ? 1 : 0)` avoids the FP precision
+    // pitfall of `floor(x + 0.5)` when x is `0.5 - ε/4`.
     if x.is_nan() || x.is_infinite() || x == 0.0 {
         return x;
     }
-    let f = (x + 0.5).floor();
-    // Preserve -0: when x is in (-0.5, 0], result is -0
-    if f == 0.0 && x < 0.0 { -0.0_f64 } else { f }
+    if (-0.5..0.0).contains(&x) {
+        return -0.0_f64;
+    }
+    let fl = x.floor();
+    let frac = x - fl;
+    if frac >= 0.5 { fl + 1.0 } else { fl }
 }
 
 fn dispatch_math_unary(args: &[JsValue], f: fn(f64) -> f64) -> Result<JsValue, JsError> {
@@ -16612,7 +16619,13 @@ fn dispatch_math_unary(args: &[JsValue], f: fn(f64) -> f64) -> Result<JsValue, J
     Ok(number_value(f(n)))
 }
 
-fn dispatch_math_max_min(args: &[JsValue], is_max: bool) -> Result<JsValue, JsError> {
+fn dispatch_math_max_min(
+    args: &[JsValue],
+    is_max: bool,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     if args.is_empty() {
         return Ok(JsValue::new_float64(if is_max {
             f64::NEG_INFINITY
@@ -16620,19 +16633,33 @@ fn dispatch_math_max_min(args: &[JsValue], is_max: bool) -> Result<JsValue, JsEr
             f64::INFINITY
         }));
     }
-    let mut result = value_to_number(args[0]);
-    for arg in args.iter().skip(1) {
-        let n = value_to_number(*arg);
+    // Spec §21.3.2.24 / §21.3.2.25: coerce all arguments to Number in
+    // order *before* comparing, so user-defined `valueOf`s run in index
+    // order and abrupt completions propagate immediately.
+    let mut nums = Vec::with_capacity(args.len());
+    for arg in args {
+        nums.push(js_to_number(*arg, state, ctx, runtime)?);
+    }
+    let mut result = nums[0];
+    for &n in &nums[1..] {
         if n.is_nan() {
             return Ok(JsValue::new_float64(f64::NAN));
         }
         if is_max {
-            if n > result {
+            // Spec: +0 > -0. Use bit check to distinguish zeros.
+            if n > result
+                || (n == 0.0 && result == 0.0 && n.is_sign_positive() && result.is_sign_negative())
+            {
                 result = n;
             }
-        } else if n < result {
+        } else if n < result
+            || (n == 0.0 && result == 0.0 && n.is_sign_negative() && result.is_sign_positive())
+        {
             result = n;
         }
+    }
+    if result.is_nan() {
+        return Ok(JsValue::new_float64(f64::NAN));
     }
     Ok(number_value(result))
 }
@@ -16640,6 +16667,23 @@ fn dispatch_math_max_min(args: &[JsValue], is_max: bool) -> Result<JsValue, JsEr
 fn dispatch_math_pow(args: &[JsValue]) -> Result<JsValue, JsError> {
     let base = args.first().copied().map_or(f64::NAN, value_to_number);
     let exp = args.get(1).copied().map_or(f64::NAN, value_to_number);
+    // Spec §21.3.2.26 / §6.1.6.1.3 Number::exponentiate:
+    //  - If exponent is NaN, return NaN (including 1**NaN → NaN).
+    //  - If exponent is +0 or -0, return 1 (covers NaN**0 = 1).
+    //  - If base is NaN and exponent is not 0, return NaN.
+    if exp.is_nan() {
+        return Ok(JsValue::new_float64(f64::NAN));
+    }
+    if exp == 0.0 {
+        return Ok(number_value(1.0));
+    }
+    if base.is_nan() {
+        return Ok(JsValue::new_float64(f64::NAN));
+    }
+    // Spec requires +1**±Infinity → NaN; Rust returns 1.0.
+    if base.abs() == 1.0 && exp.is_infinite() {
+        return Ok(JsValue::new_float64(f64::NAN));
+    }
     Ok(number_value(base.powf(exp)))
 }
 
@@ -16649,8 +16693,18 @@ fn dispatch_math_binary(args: &[JsValue], f: fn(f64, f64) -> f64) -> Result<JsVa
     Ok(number_value(f(a, b)))
 }
 
-fn dispatch_math_hypot(args: &[JsValue]) -> Result<JsValue, JsError> {
-    let nums: Vec<f64> = args.iter().map(|v| value_to_number(*v)).collect();
+fn dispatch_math_hypot(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Spec §21.3.2.17: coerce all arguments to Number IN ORDER, stopping at
+    // the first abrupt completion.
+    let mut nums = Vec::with_capacity(args.len());
+    for arg in args {
+        nums.push(js_to_number(*arg, state, ctx, runtime)?);
+    }
     if nums.is_empty() {
         return Ok(number_value(0.0));
     }
