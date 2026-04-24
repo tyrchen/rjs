@@ -14235,15 +14235,22 @@ fn dispatch_string_code_point_at(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let s = get_receiver_string(receiver);
-    let idx = if let Some(&v) = args.first() {
+    // Spec §22.1.3.4: ToString(this), ToIntegerOrInfinity(pos). Returns
+    // undefined if position < 0 or position ≥ size; otherwise returns the
+    // code point starting at that position (handling surrogate pairs).
+    let s = js_to_string(receiver, state, ctx, runtime)?;
+    let idx_f = if let Some(&v) = args.first() {
         js_to_number(v, state, ctx, runtime)?
     } else {
         0.0
     };
+    let idx = if idx_f.is_nan() { 0.0 } else { idx_f.trunc() };
+    if idx < 0.0 {
+        return Ok(JsValue::UNDEFINED);
+    }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let idx = idx as usize;
-    match s.chars().nth(idx) {
+    let i = idx as usize;
+    match s.chars().nth(i) {
         Some(c) => Ok(JsValue::new_int(c as i32)),
         None => Ok(JsValue::UNDEFINED),
     }
