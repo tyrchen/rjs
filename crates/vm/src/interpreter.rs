@@ -4753,9 +4753,19 @@ fn try_call_method_on_obj(
     }
 
     // Look up own + prototype properties.
-    let method = obj
-        .get_property_by_name(name)
-        .or_else(|| resolve_object_method(obj, name));
+    let own_or_proto = obj.get_property_by_name(name);
+    // `resolve_object_method` may synthesize generic Object.prototype
+    // defaults (valueOf/toString/hasOwnProperty/…). For null-prototype
+    // objects — e.g. `Object.create(null)` — the spec's `Get(obj, name)`
+    // returns `undefined`, so skip the fallback when the receiver has no
+    // `[[Prototype]]`.
+    let method = if let Some(v) = own_or_proto {
+        Some(v)
+    } else if obj.get_proto().is_some() {
+        resolve_object_method(obj, name)
+    } else {
+        None
+    };
 
     let Some(method) = method else {
         return Ok(None);
