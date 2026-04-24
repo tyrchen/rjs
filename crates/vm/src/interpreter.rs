@@ -4105,6 +4105,29 @@ fn exec_set_prop(
         let stored_val = reify_func_value(val, state);
         let globals = unsafe { &mut *state.globals };
         globals.insert(key, stored_val);
+    } else if state.is_strict {
+        // Strict mode: assigning to a property of a primitive (Symbol /
+        // BigInt / number / string / boolean) throws TypeError per
+        // §13.15.2 PutValue step 6 — even if the inherited property is
+        // writable, the setter would target a fresh wrapper that's then
+        // discarded.
+        let name = get_constant_string_name(state, atom_idx);
+        let kind = if obj_val.is_symbol() {
+            "symbol"
+        } else if obj_val.is_big_int() {
+            "bigint"
+        } else if obj_val.is_string() {
+            "string"
+        } else if obj_val.is_number() {
+            "number"
+        } else if obj_val.is_bool() {
+            "boolean"
+        } else {
+            "primitive"
+        };
+        return Err(JsError::Type(format!(
+            "Cannot create property '{name}' on {kind}"
+        )));
     }
     // SetProp leaves the value on the stack (assignment expression value).
     state.stack.push(val);
