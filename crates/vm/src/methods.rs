@@ -511,6 +511,21 @@ pub enum MethodId {
     SetSizeGetter = 922,
     /// `Symbol.prototype[@@toPrimitive](hint)` — §20.4.3.5.
     SymbolToPrimitive = 923,
+    /// Annex B §B.2.2.1 `get Object.prototype.__proto__` — returns
+    /// `OrdinaryObjectPrototype` of the receiver after `ToObject`.
+    ObjectProtoGet = 924,
+    /// Annex B §B.2.2.1 `set Object.prototype.__proto__` — installs a new
+    /// `[[Prototype]]` on the receiver, honoring the ordinary cycle check.
+    ObjectProtoSet = 925,
+    /// `Number.prototype.valueOf()` per §21.1.3.7 — throws `TypeError` if
+    /// `this` is not a Number (primitive or wrapper object).
+    NumberValueOf = 926,
+    /// `Boolean.prototype.valueOf()` per §20.3.3.3 — throws `TypeError` if
+    /// `this` is not a Boolean (primitive or wrapper object).
+    BooleanValueOf = 927,
+    /// `String.prototype.valueOf()` per §22.1.3.34 — throws `TypeError` if
+    /// `this` is not a String (primitive or wrapper object).
+    StringValueOf = 928,
 }
 
 /// Return the JavaScript name and expected argument count for a built-in
@@ -942,6 +957,11 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::MapSizeGetter => ("get size", 0),
         MethodId::SetSizeGetter => ("get size", 0),
         MethodId::SymbolToPrimitive => ("[Symbol.toPrimitive]", 1),
+        MethodId::ObjectProtoGet => ("get __proto__", 0),
+        MethodId::ObjectProtoSet => ("set __proto__", 1),
+        MethodId::NumberValueOf => ("valueOf", 0),
+        MethodId::BooleanValueOf => ("valueOf", 0),
+        MethodId::StringValueOf => ("valueOf", 0),
     }
 }
 
@@ -1353,6 +1373,11 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         921 => Some(MethodId::MapSizeGetter),
         922 => Some(MethodId::SetSizeGetter),
         923 => Some(MethodId::SymbolToPrimitive),
+        924 => Some(MethodId::ObjectProtoGet),
+        925 => Some(MethodId::ObjectProtoSet),
+        926 => Some(MethodId::NumberValueOf),
+        927 => Some(MethodId::BooleanValueOf),
+        928 => Some(MethodId::StringValueOf),
         _ => None,
     }
 }
@@ -1403,7 +1428,7 @@ pub fn resolve_string_method(val: JsValue, name: &str) -> Option<JsValue> {
         "localeCompare" => Some(make_method_value(MethodId::StringLocaleCompare)),
         "substr" => Some(make_method_value(MethodId::StringSubstr)),
         "toString" => Some(make_method_value(MethodId::StringWrapperToString)),
-        "valueOf" => Some(make_method_value(MethodId::ValueOf)),
+        "valueOf" => Some(make_method_value(MethodId::StringValueOf)),
         _ => None,
     }
 }
@@ -1443,7 +1468,7 @@ fn resolve_string_method_name(name: &str) -> Option<JsValue> {
         "localeCompare" => Some(make_method_value(MethodId::StringLocaleCompare)),
         "substr" => Some(make_method_value(MethodId::StringSubstr)),
         "toString" => Some(make_method_value(MethodId::StringWrapperToString)),
-        "valueOf" => Some(make_method_value(MethodId::ValueOf)),
+        "valueOf" => Some(make_method_value(MethodId::StringValueOf)),
         _ => None,
     }
 }
@@ -1548,7 +1573,7 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
     if obj.has_own_property_by_name("$$boolean_proto_proxy") {
         match name {
             "toString" => return Some(make_method_value(MethodId::BooleanToString)),
-            "valueOf" => return Some(make_method_value(MethodId::ValueOf)),
+            "valueOf" => return Some(make_method_value(MethodId::BooleanValueOf)),
             _ => {}
         }
     }
@@ -1894,8 +1919,8 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
     // Boolean wrapper object methods (new Boolean(true))
     if obj.class_id() == CLASS_BOOLEAN {
         match name {
-            "toString" => return Some(make_method_value(MethodId::ToString)),
-            "valueOf" => return Some(make_method_value(MethodId::ValueOf)),
+            "toString" => return Some(make_method_value(MethodId::BooleanToString)),
+            "valueOf" => return Some(make_method_value(MethodId::BooleanValueOf)),
             _ => {}
         }
     }
@@ -2118,7 +2143,7 @@ pub fn resolve_number_method(name: &str) -> Option<JsValue> {
     match name {
         "toFixed" => Some(make_method_value(MethodId::NumberToFixed)),
         "toString" => Some(make_method_value(MethodId::NumberToStringRadix)),
-        "valueOf" => Some(make_method_value(MethodId::ValueOf)),
+        "valueOf" => Some(make_method_value(MethodId::NumberValueOf)),
         "toLocaleString" => Some(make_method_value(MethodId::ObjectToLocaleString)),
         "toPrecision" => Some(make_method_value(MethodId::NumberToPrecision)),
         "toExponential" => Some(make_method_value(MethodId::NumberToExponential)),

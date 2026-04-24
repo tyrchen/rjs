@@ -2409,7 +2409,7 @@ fn exec_get_prop(
     } else if obj_val.tag() == JsTag::FunctionBytecode as i32 {
         // Property access on a builtin function (e.g., Object.keys)
         let func_idx = obj_val.as_ptr().map_or(0, |p| p as usize);
-        if func_idx >= BUILTIN_FN_MARKER {
+        if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             // Prototype proxy for builtin constructors: `Array.prototype`,
             // `Object.prototype`, etc. Returns a lightweight object marked
@@ -2721,10 +2721,19 @@ fn js_to_number(
                 "Cannot convert a Symbol value to a number".into(),
             ));
         }
+        if prim.tag() == JsTag::BigInt as i32 || prim.tag() == JsTag::ShortBigInt as i32 {
+            return Err(JsError::Type(
+                "Cannot convert a BigInt value to a number".into(),
+            ));
+        }
         Ok(value_to_number(prim))
     } else if val.tag() == JsTag::Symbol as i32 {
         Err(JsError::Type(
             "Cannot convert a Symbol value to a number".into(),
+        ))
+    } else if val.tag() == JsTag::BigInt as i32 || val.tag() == JsTag::ShortBigInt as i32 {
+        Err(JsError::Type(
+            "Cannot convert a BigInt value to a number".into(),
         ))
     } else {
         Ok(value_to_number(val))
@@ -3046,6 +3055,38 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
             obj.set_property_flags(name.to_owned(), accessor_flags);
         }
     }
+    // Install `Array.prototype[@@unscopables]` per §23.1.3.34. The value is a
+    // null-prototype object with own data properties `{writable:true,
+    // enumerable:true, configurable:true}`, and the property itself is
+    // `{writable:false, enumerable:false, configurable:true}`.
+    if builtin_id == BuiltinFn::Array as usize {
+        let unscopables_val = build_array_unscopables(runtime);
+        let unscopables_attr =
+            rjs_core::PropertyFlags::from_raw(rjs_core::PropertyFlags::CONFIGURABLE.bits());
+        obj.set_property_with_flags(
+            format!("@@symbol_{SYM_UNSCOPABLES}"),
+            unscopables_val,
+            unscopables_attr,
+        );
+    }
+    // Install `Object.prototype.__proto__` as an Annex B §B.2.2.1 accessor
+    // pair (`{ enumerable:false, configurable:true, get, set }`). The
+    // accessor wins against the engine's custom own-slot walk because
+    // property lookups route through the prototype chain.
+    if builtin_id == BuiltinFn::Object as usize {
+        let accessor_flags = rjs_core::PropertyFlags::from_raw(
+            rjs_core::PropertyFlags::CONFIGURABLE.bits() | rjs_core::PropertyFlags::GETSET.bits(),
+        );
+        obj.define_getter(
+            "__proto__".to_owned(),
+            make_method_value(methods::MethodId::ObjectProtoGet),
+        );
+        obj.define_setter(
+            "__proto__".to_owned(),
+            make_method_value(methods::MethodId::ObjectProtoSet),
+        );
+        obj.set_property_flags("__proto__".to_owned(), accessor_flags);
+    }
     let val = leak_object(runtime, obj);
     runtime.builtin_prototype_cache.insert(builtin_id, val);
     // Link the prototype [[Prototype]] chain:
@@ -3083,6 +3124,47 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
         }
     }
     Some(val)
+}
+
+/// Build the `Array.prototype[Symbol.unscopables]` object per spec §23.1.3.34.
+///
+/// Returns a null-prototype object whose own data properties are the names of
+/// the Array prototype methods that are excluded from `with`-scope lookup.
+/// Each own property has `{writable:true, enumerable:true, configurable:true}`
+/// and value `true`.
+fn build_array_unscopables(runtime: &mut JsRuntime) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    let flags = rjs_core::PropertyFlags::from_raw(
+        rjs_core::PropertyFlags::WRITABLE.bits()
+            | rjs_core::PropertyFlags::ENUMERABLE.bits()
+            | rjs_core::PropertyFlags::CONFIGURABLE.bits(),
+    );
+    for name in [
+        "copyWithin",
+        "entries",
+        "fill",
+        "find",
+        "findIndex",
+        "findLast",
+        "findLastIndex",
+        "flat",
+        "flatMap",
+        "includes",
+        "keys",
+        "toReversed",
+        "toSorted",
+        "toSpliced",
+        "values",
+    ] {
+        obj.set_property_with_flags(name.to_owned(), JsValue::TRUE, flags);
+    }
+    let val = leak_object(runtime, obj);
+    if let Some(ptr) = val.as_ptr() {
+        let o: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        o.clear_proto();
+    }
+    val
 }
 
 /// Populate a prototype proxy object with method values for the given
@@ -3249,7 +3331,7 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
         &[
             ("toFixed", MethodId::NumberToFixed),
             ("toString", MethodId::NumberToStringRadix),
-            ("valueOf", MethodId::ValueOf),
+            ("valueOf", MethodId::NumberValueOf),
             ("toPrecision", MethodId::NumberToPrecision),
             ("toExponential", MethodId::NumberToExponential),
             ("toLocaleString", MethodId::ObjectToLocaleString),
@@ -3287,7 +3369,7 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
             ("codePointAt", MethodId::StringCodePointAt),
             ("localeCompare", MethodId::StringLocaleCompare),
             ("toString", MethodId::StringWrapperToString),
-            ("valueOf", MethodId::StringWrapperToString),
+            ("valueOf", MethodId::StringValueOf),
         ]
     } else if builtin_id == BuiltinFn::TypedArray as usize {
         &[
@@ -3328,7 +3410,7 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
     } else if builtin_id == BuiltinFn::Boolean as usize {
         &[
             ("toString", MethodId::BooleanToString),
-            ("valueOf", MethodId::ValueOf),
+            ("valueOf", MethodId::BooleanValueOf),
         ]
     } else if builtin_id == BuiltinFn::ArrayBuffer as usize {
         &[
@@ -3533,6 +3615,15 @@ fn resolve_builtin_object_prop(builtin_id: usize, name: &str) -> Option<JsValue>
         return methods::resolve_proxy_static(name);
     }
     if builtin_id == BuiltinFn::Number as usize {
+        // §21.1.2.12 / §21.1.2.13: `Number.parseInt` / `Number.parseFloat`
+        // are the *same function objects* as the global `parseInt` /
+        // `parseFloat`, so return the BuiltinFn value directly.
+        if name == "parseInt" {
+            return Some(make_builtin_fn_value(BuiltinFn::ParseInt));
+        }
+        if name == "parseFloat" {
+            return Some(make_builtin_fn_value(BuiltinFn::ParseFloat));
+        }
         return resolve_number_static(name);
     }
     if builtin_id == BuiltinFn::StringFn as usize {
@@ -3691,7 +3782,21 @@ fn resolve_function_property(
             }
             Ok(JsValue::NULL)
         }
-        _ => Ok(JsValue::UNDEFINED),
+        // Fall through to Function.prototype for all other names, including
+        // well-known-symbol keys like `@@symbol_<SYM_HAS_INSTANCE>`. Every
+        // callable's `[[Prototype]]` is `%Function.prototype%`, which hosts
+        // `[Symbol.hasInstance]` and inherits Object.prototype members.
+        _ => {
+            if let Some(proto) = make_builtin_prototype_proxy(BuiltinFn::Function as usize, runtime)
+                && let Some(ptr) = proto.as_ptr()
+            {
+                let p: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+                if let Some(v) = p.get_property_by_name(name) {
+                    return Ok(v);
+                }
+            }
+            Ok(JsValue::UNDEFINED)
+        }
     }
 }
 
@@ -3706,7 +3811,7 @@ fn resolve_function_name(func_idx: usize, state: &VmState<'_>) -> JsValue {
         return make_string_value(&func.name);
     }
     // Builtin constructors/namespaces (e.g., TypeError, Array, Object).
-    if func_idx >= BUILTIN_FN_MARKER {
+    if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
         let builtin_id = func_idx - BUILTIN_FN_MARKER;
         let name = builtin_constructor_name(builtin_id);
         return make_string_value(name);
@@ -3734,7 +3839,7 @@ fn resolve_function_length(func_idx: usize, state: &VmState<'_>) -> JsValue {
         return JsValue::new_int(func.fn_length as i32);
     }
     // Builtin constructors have spec-defined lengths.
-    if func_idx >= BUILTIN_FN_MARKER {
+    if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
         let builtin_id = func_idx - BUILTIN_FN_MARKER;
         return builtin_constructor_length(builtin_id);
     }
@@ -4064,7 +4169,7 @@ fn exec_get_elem(
         // Computed property access on function values (e.g., Object["prototype"])
         let func_idx = obj_val.as_ptr().map_or(0, |p| p as usize);
         let name = js_value_to_property_key(key);
-        if func_idx >= BUILTIN_FN_MARKER {
+        if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             if name == "prototype"
                 && let Some(val) = make_builtin_prototype_proxy(builtin_id, runtime)
@@ -4415,7 +4520,7 @@ fn to_primitive_hint(
             }
             return Ok(make_string_value(&format_native_function(&func.name)));
         }
-        if func_idx >= BUILTIN_FN_MARKER {
+        if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             let name = builtin_constructor_name(builtin_id);
             return Ok(make_string_value(&format_native_function(name)));
@@ -5378,9 +5483,12 @@ fn instanceof_check(
     } else if effective_rhs.tag() == JsTag::FunctionBytecode as i32 {
         // User-defined functions store their prototype in globals as
         // $$func_prop:{func_idx}:prototype. Retrieve it the same way as
-        // get_or_create_func_prototype.
+        // get_or_create_func_prototype. Both the pre-reified local-index
+        // form and the post-reified closure-pointer form use the same
+        // side-channel key, so only the [BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD)
+        // range (built-ins / bound methods) is excluded.
         let func_idx = effective_rhs.as_ptr().map_or(0, |p| p as usize);
-        if func_idx < BUILTIN_FN_MARKER {
+        if !(BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let proto_key = format!("$$func_prop:{func_idx}:prototype");
             let globals_ref = unsafe { &*globals };
             globals_ref.get(&proto_key).copied()
@@ -5453,7 +5561,7 @@ fn exec_in(
     } else if obj_val.tag() == JsTag::FunctionBytecode as i32 {
         // Functions are objects in JavaScript - check builtin static properties.
         let func_idx = obj_val.as_ptr().map_or(0, |p| p as usize);
-        let has_prop = if func_idx >= BUILTIN_FN_MARKER {
+        let has_prop = if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             resolve_builtin_object_prop(builtin_id, &name).is_some()
         } else {
@@ -6280,7 +6388,7 @@ fn dispatch_any_callable(
             state.last_prop_receiver = JsValue::UNDEFINED;
             return Ok(());
         }
-        if func_idx >= BUILTIN_FN_MARKER {
+        if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             if builtin_id == BuiltinFn::Eval as usize {
                 let result = call_eval(
@@ -6300,7 +6408,7 @@ fn dispatch_any_callable(
                 state.stack.push(result);
                 return Ok(());
             }
-            let result = call_builtin(runtime, builtin_id, &args)?;
+            let result = call_builtin(runtime, builtin_id, &args, state, ctx)?;
             state.stack.push(result);
             return Ok(());
         }
@@ -6419,7 +6527,7 @@ fn exec_call(
         }
 
         // Check if this is a builtin function marker (high bit set)
-        if func_idx >= BUILTIN_FN_MARKER {
+        if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             if builtin_id == BuiltinFn::Eval as usize {
                 let result = call_eval(
@@ -6439,7 +6547,7 @@ fn exec_call(
                 state.stack.push(result);
                 return Ok(());
             }
-            let result = call_builtin(runtime, builtin_id, &args)?;
+            let result = call_builtin(runtime, builtin_id, &args, state, ctx)?;
             state.stack.push(result);
             return Ok(());
         }
@@ -6965,7 +7073,7 @@ fn dispatch_method(
         MethodId::BooleanToString => dispatch_boolean_to_string(receiver),
         MethodId::StringWrapperToString => dispatch_string_wrapper_to_string(receiver),
         MethodId::ErrorToString => dispatch_error_to_string(receiver),
-        MethodId::ValueOf => Ok(dispatch_value_of(receiver)),
+        MethodId::ValueOf => dispatch_value_of_spec(receiver, runtime),
         MethodId::HasOwnProperty => dispatch_has_own_property(receiver, args),
         MethodId::ArrayPush => dispatch_array_push(receiver, args, state, ctx, runtime),
         MethodId::ArrayPop => dispatch_array_pop(receiver),
@@ -7166,7 +7274,7 @@ fn dispatch_method(
         MethodId::NumberToExponential => {
             dispatch_number_to_exponential(receiver, args, state, ctx, runtime)
         }
-        MethodId::StringFromCharCode => dispatch_string_from_char_code(args),
+        MethodId::StringFromCharCode => dispatch_string_from_char_code(args, state, ctx, runtime),
         MethodId::StringFromCodePoint => dispatch_string_from_code_point(args),
         MethodId::StringRaw => dispatch_string_raw(runtime, args),
         MethodId::PromiseResolve => dispatch_promise_static_resolve(
@@ -7686,7 +7794,177 @@ fn dispatch_method(
         MethodId::MapSizeGetter => dispatch_collection_size_getter(receiver, "$$map_data", true),
         MethodId::SetSizeGetter => dispatch_collection_size_getter(receiver, "$$set_data", false),
         MethodId::SymbolToPrimitive => dispatch_symbol_to_primitive(receiver),
+        MethodId::ObjectProtoGet => dispatch_object_proto_get(receiver, ctx, runtime),
+        MethodId::ObjectProtoSet => dispatch_object_proto_set(receiver, args),
+        MethodId::NumberValueOf => dispatch_number_value_of(receiver),
+        MethodId::BooleanValueOf => dispatch_boolean_value_of(receiver),
+        MethodId::StringValueOf => dispatch_string_value_of(receiver),
     }
+}
+
+/// `Number.prototype.valueOf()` per §21.1.3.7 — returns `thisNumberValue(this)`.
+fn dispatch_number_value_of(receiver: JsValue) -> Result<JsValue, JsError> {
+    let n = this_number_value(receiver)?;
+    Ok(number_value(n))
+}
+
+/// `Boolean.prototype.valueOf()` per §20.3.3.3 — returns `thisBooleanValue(this)`.
+fn dispatch_boolean_value_of(receiver: JsValue) -> Result<JsValue, JsError> {
+    if let Some(b) = receiver.as_bool() {
+        return Ok(JsValue::new_bool(b));
+    }
+    if receiver.is_object()
+        && let Some(ptr) = receiver.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        let is_bool_obj = obj.class_id() == rjs_core::CLASS_BOOLEAN
+            || obj.has_own_property_by_name("$$boolean_proto_proxy");
+        if is_bool_obj
+            && let Some(prim) = obj.get_own_property_by_name("$$primitive_value")
+            && let Some(b) = prim.as_bool()
+        {
+            return Ok(JsValue::new_bool(b));
+        }
+    }
+    Err(JsError::Type(
+        "Boolean.prototype.valueOf requires that 'this' be a Boolean".into(),
+    ))
+}
+
+/// `String.prototype.valueOf()` per §22.1.3.34 — returns `thisStringValue(this)`.
+fn dispatch_string_value_of(receiver: JsValue) -> Result<JsValue, JsError> {
+    if receiver.is_string() {
+        return Ok(receiver);
+    }
+    if receiver.is_object()
+        && let Some(ptr) = receiver.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        let is_str_obj = obj.class_id() == rjs_core::CLASS_STRING
+            || obj.has_own_property_by_name("$$string_proto_proxy");
+        if is_str_obj
+            && let Some(prim) = obj.get_own_property_by_name("$$primitive_value")
+            && prim.is_string()
+        {
+            return Ok(prim);
+        }
+    }
+    Err(JsError::Type(
+        "String.prototype.valueOf requires that 'this' be a String".into(),
+    ))
+}
+
+/// Annex B §B.2.2.1.1 `get Object.prototype.__proto__` — after `ToObject`,
+/// returns the value returned by `Object.getPrototypeOf` (null if none).
+fn dispatch_object_proto_get(
+    receiver: JsValue,
+    _ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    if receiver.is_null_or_undefined() {
+        return Err(JsError::Type(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    // Primitive receivers (boxed wrappers): look up the corresponding
+    // builtin prototype proxy.
+    if receiver.is_bool() {
+        return Ok(
+            make_builtin_prototype_proxy(BuiltinFn::Boolean as usize, runtime)
+                .unwrap_or(JsValue::NULL),
+        );
+    }
+    if receiver.is_int() || receiver.is_float64() {
+        return Ok(
+            make_builtin_prototype_proxy(BuiltinFn::Number as usize, runtime)
+                .unwrap_or(JsValue::NULL),
+        );
+    }
+    if receiver.is_string() {
+        return Ok(
+            make_builtin_prototype_proxy(BuiltinFn::StringFn as usize, runtime)
+                .unwrap_or(JsValue::NULL),
+        );
+    }
+    if receiver.is_symbol() {
+        return Ok(
+            make_builtin_prototype_proxy(BuiltinFn::Symbol as usize, runtime)
+                .unwrap_or(JsValue::NULL),
+        );
+    }
+    if receiver.is_big_int() {
+        return Ok(
+            make_builtin_prototype_proxy(BuiltinFn::BigInt as usize, runtime)
+                .unwrap_or(JsValue::NULL),
+        );
+    }
+    if let Some(obj) = obj_ref(receiver) {
+        return Ok(match obj.get_proto() {
+            None => JsValue::NULL,
+            Some(p) => JsValue::new_ptr(JsTag::Object, p.cast::<u8>()),
+        });
+    }
+    Ok(JsValue::NULL)
+}
+
+/// Annex B §B.2.2.1.2 `set Object.prototype.__proto__` — installs `proto`
+/// (must be object or null) on the receiver, no-ops for primitives, and
+/// rejects prototype-chain cycles per `[[SetPrototypeOf]]`.
+fn dispatch_object_proto_set(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    if receiver.is_null_or_undefined() {
+        return Err(JsError::Type(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
+    let new_proto = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    // Per spec, setting to a non-object, non-null value is a silent no-op.
+    if !(new_proto.is_object() || new_proto.is_null()) {
+        return Ok(JsValue::UNDEFINED);
+    }
+    let Some(obj_ptr) = receiver.as_ptr() else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
+    // §9.1.2.1 OrdinarySetPrototypeOf steps 4–5: if SameValue(V, current),
+    // return true (i.e. no-op even on non-extensible objects).
+    let current_proto_ptr = obj.get_proto();
+    let new_is_null = new_proto.is_null();
+    if new_is_null && current_proto_ptr.is_none() {
+        return Ok(JsValue::UNDEFINED);
+    }
+    if !new_is_null
+        && let Some(np) = new_proto.as_ptr()
+        && let Some(cp) = current_proto_ptr
+        && std::ptr::eq(np.cast::<JsObject>(), cp)
+    {
+        return Ok(JsValue::UNDEFINED);
+    }
+    if !obj.is_extensible() {
+        return Err(JsError::Type("#<Object> is not extensible".into()));
+    }
+    if new_proto.is_null() {
+        obj.clear_proto();
+        return Ok(JsValue::UNDEFINED);
+    }
+    let Some(proto_ptr) = new_proto.as_ptr() else {
+        return Ok(JsValue::UNDEFINED);
+    };
+    // Cycle check: walk the proposed prototype chain — if we encounter the
+    // receiver itself, throw `TypeError`.
+    let self_ptr: *mut JsObject = obj_ptr.cast::<JsObject>();
+    let mut cur: *mut JsObject = proto_ptr.cast::<JsObject>();
+    for _ in 0..256 {
+        if std::ptr::eq(cur, self_ptr) {
+            return Err(JsError::Type("Cyclic __proto__ value".into()));
+        }
+        let cur_ref: &JsObject = unsafe { &*cur };
+        match cur_ref.get_proto() {
+            None => break,
+            Some(p) => cur = p,
+        }
+    }
+    obj.set_proto(proto_ptr.cast::<JsObject>());
+    Ok(JsValue::UNDEFINED)
 }
 
 /// `Symbol.prototype[@@toPrimitive](hint)` — returns `thisSymbolValue(this)`
@@ -8188,7 +8466,7 @@ fn dispatch_function_to_string(receiver: JsValue, state: &VmState<'_>) -> Result
             }
             return Ok(make_string_value(&format_native_function(&func.name)));
         }
-        if func_idx >= BUILTIN_FN_MARKER {
+        if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             let name = builtin_constructor_name(builtin_id);
             return Ok(make_string_value(&format_native_function(name)));
@@ -10373,8 +10651,15 @@ fn dispatch_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
         } else if obj.has_own_property_by_name("$$closure_func_ptr")
             || obj.has_own_property_by_name("$$class_func_ptr")
             || obj.has_own_property_by_name("$$bound_target")
+            || obj.has_own_property_by_name("$$function_proto_proxy")
         {
             "Function"
+        } else if obj.has_own_property_by_name("$$string_proto_proxy") {
+            "String"
+        } else if obj.has_own_property_by_name("$$number_proto_proxy") {
+            "Number"
+        } else if obj.has_own_property_by_name("$$boolean_proto_proxy") {
+            "Boolean"
         } else if class == rjs_core::CLASS_ERROR {
             "Error"
         } else if class == rjs_core::CLASS_BOOLEAN {
@@ -10464,16 +10749,34 @@ fn dispatch_error_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
     Err(JsError::Type("not an Error object".into()))
 }
 
-fn dispatch_value_of(receiver: JsValue) -> JsValue {
+/// Combined dispatch for `valueOf` methods shared across Object /
+/// Boolean / Number / String wrappers (`MethodId::ValueOf`).
+///
+/// - Number/Boolean/String/Symbol/BigInt wrapper objects (identified by a `$$primitive_value` own
+///   slot) unwrap per `Number.prototype.valueOf` / `Boolean.prototype.valueOf` / etc.
+/// - Ordinary objects return `this` per `Object.prototype.valueOf`.
+/// - Primitive receivers are coerced via `ToObject` per `Object.prototype.valueOf` step 1.
+/// - `null` / `undefined` throw `TypeError`.
+fn dispatch_value_of_spec(receiver: JsValue, runtime: &mut JsRuntime) -> Result<JsValue, JsError> {
+    if receiver.is_null_or_undefined() {
+        return Err(JsError::Type(
+            "Cannot convert undefined or null to object".into(),
+        ));
+    }
     if receiver.is_object()
         && let Some(ptr) = receiver.as_ptr()
     {
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
         if let Some(prim) = obj.get_own_property_by_name("$$primitive_value") {
-            return prim;
+            return Ok(prim);
         }
+        return Ok(receiver);
     }
-    receiver
+    if receiver.tag() == JsTag::FunctionBytecode as i32 {
+        return Ok(receiver);
+    }
+    // Primitive: wrap via ToObject per Object.prototype.valueOf step 1.
+    to_object_value(runtime, receiver)
 }
 
 fn dispatch_has_own_property(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
@@ -12114,9 +12417,9 @@ fn call_js_function(
     if func_idx >= CLOSURE_PTR_THRESHOLD {
         return call_reified_closure(func_idx, args, JsValue::UNDEFINED, state, ctx, runtime);
     }
-    if func_idx >= BUILTIN_FN_MARKER {
+    if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
         let builtin_id = func_idx - BUILTIN_FN_MARKER;
-        return call_builtin(runtime, builtin_id, args);
+        return call_builtin(runtime, builtin_id, args, state, ctx);
     }
     call_user_function(func_idx, args, state, ctx, runtime)
 }
@@ -14173,7 +14476,7 @@ fn materialize_func_as_object(
             let func = unsafe { resolve_closure_func(func_idx) };
             #[allow(clippy::cast_possible_wrap)]
             (JsValue::new_int(func.fn_length as i32), len_name_flags)
-        } else if func_idx >= BUILTIN_FN_MARKER {
+        } else if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             (builtin_constructor_length(builtin_id), len_name_flags)
         } else if let Some(mid) = extract_method_id_from_idx(func_idx) {
@@ -14189,7 +14492,7 @@ fn materialize_func_as_object(
         let (name_val, flags) = if func_idx >= CLOSURE_PTR_THRESHOLD {
             let func = unsafe { resolve_closure_func(func_idx) };
             (make_string_value(&func.name), len_name_flags)
-        } else if func_idx >= BUILTIN_FN_MARKER {
+        } else if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             (
                 make_string_value(builtin_constructor_name(builtin_id)),
@@ -14213,7 +14516,7 @@ fn materialize_func_as_object(
             if let Some(&proto) = g.get(&proto_key) {
                 obj.set_property_with_flags("prototype".to_owned(), proto, ordinary_proto_flags);
             }
-        } else if func_idx >= BUILTIN_FN_MARKER {
+        } else if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             if let Some(proto) = make_builtin_prototype_proxy(builtin_id, runtime) {
                 obj.set_property_with_flags("prototype".to_owned(), proto, builtin_proto_flags);
@@ -14923,7 +15226,7 @@ fn build_function_value_descriptor(
     }
 
     // --- Builtin constructor / namespace ---
-    if func_idx >= BUILTIN_FN_MARKER {
+    if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
         let builtin_id = func_idx - BUILTIN_FN_MARKER;
         // Symbol.species is an accessor: { get: fn, set: undefined, enumerable: false,
         // configurable: true }.
@@ -16254,7 +16557,7 @@ fn dispatch_number_to_fixed(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let num = get_number_value(receiver);
+    let num = this_number_value(receiver)?;
     let digits_arg = args.first().copied().unwrap_or(JsValue::new_int(0));
     // Spec §21.1.3.3 step 2: `fractionDigits` is coerced via
     // `ToIntegerOrInfinity(? ToNumber(…))`, which invokes user
@@ -16301,7 +16604,24 @@ fn dispatch_number_to_exponential(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let num = get_number_value(receiver);
+    let num = this_number_value(receiver)?;
+    // Spec §21.1.3.2 steps 2 / 4: ToIntegerOrInfinity(fractionDigits) runs
+    // BEFORE the NaN / Infinity short-circuit so user `valueOf` /
+    // `Symbol.toPrimitive` errors propagate.
+    let frac_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let frac_int_opt: Option<f64> = if frac_arg.is_undefined() {
+        None
+    } else {
+        let frac_f = js_to_number(frac_arg, state, ctx, runtime)?;
+        let n = if frac_f.is_nan() {
+            0.0
+        } else if frac_f.is_infinite() {
+            frac_f
+        } else {
+            frac_f.trunc() + 0.0
+        };
+        Some(n)
+    };
     if num.is_nan() {
         return Ok(make_string_value("NaN"));
     }
@@ -16316,8 +16636,7 @@ fn dispatch_number_to_exponential(
     // takes the empty sign. Normalize the Rust-level `-0.0` representation
     // to `+0.0` before formatting to avoid a stray leading `-`.
     let num = if num == 0.0 { 0.0 } else { num };
-    let frac_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    if frac_arg.is_undefined() {
+    if frac_int_opt.is_none() {
         // No argument: let Rust determine the minimum digits
         let result = format!("{num:e}");
         // Rust formats as "1.23e4" but JS wants "1.23e+4"
@@ -16333,14 +16652,14 @@ fn dispatch_number_to_exponential(
         };
         Ok(make_string_value(&result))
     } else {
-        let frac_f = js_to_number(frac_arg, state, ctx, runtime)?;
-        if !(0.0..=100.0).contains(&frac_f) {
+        let frac_int = frac_int_opt.unwrap_or(0.0);
+        if !(0.0..=100.0).contains(&frac_int) {
             return Err(JsError::Range(
                 "toExponential() argument must be between 0 and 100".into(),
             ));
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let frac = frac_f as usize;
+        let frac = frac_int as usize;
         let result = format!("{num:.frac$e}");
         let result = if let Some(pos) = result.find('e') {
             let (mantissa, exp) = result.split_at(pos);
@@ -16361,7 +16680,7 @@ fn dispatch_number_to_string_radix(
     receiver: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, JsError> {
-    let num = get_number_value(receiver);
+    let num = this_number_value(receiver)?;
     if args.is_empty() || args[0].is_undefined() {
         return Ok(make_string_value(&number_to_display_string(num)));
     }
@@ -16469,7 +16788,7 @@ fn dispatch_number_to_precision(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let num = get_number_value(receiver);
+    let num = this_number_value(receiver)?;
     if args.is_empty() || args[0].is_undefined() {
         return Ok(make_string_value(&number_to_display_string(num)));
     }
@@ -16509,37 +16828,73 @@ fn dispatch_number_to_precision(
 }
 
 /// Extract the numeric value from a receiver (handles both primitives and wrapper objects).
-fn get_number_value(receiver: JsValue) -> f64 {
+/// Spec `thisNumberValue(value)` — per §21.1.3:
+/// 1. If value is a Number, return value.
+/// 2. If value is an Object and has a `[[NumberData]]` internal slot (i.e. is a Number wrapper),
+///    return that value.
+/// 3. Otherwise, throw `TypeError`.
+///
+/// Used by `Number.prototype.{toExponential,toFixed,toPrecision,toString,valueOf}`
+/// before any other step runs.
+fn this_number_value(receiver: JsValue) -> Result<f64, JsError> {
     if let Some(i) = receiver.as_int() {
-        return i as f64;
+        return Ok(i as f64);
     }
     if let Some(f) = receiver.as_float64() {
-        return f;
+        return Ok(f);
     }
     if receiver.is_object()
         && let Some(ptr) = receiver.as_ptr()
     {
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-        if let Some(prim) = obj.get_own_property_by_name("$$primitive_value") {
-            return to_number(prim);
+        // Number wrapper (new Number(v)) or `Number.prototype` itself
+        // (which is a Number object with [[NumberData]] = +0 per spec).
+        let is_number_object = obj.class_id() == rjs_core::CLASS_NUMBER
+            || obj.has_own_property_by_name("$$number_proto_proxy");
+        if is_number_object && let Some(prim) = obj.get_own_property_by_name("$$primitive_value") {
+            return Ok(to_number(prim));
         }
     }
-    f64::NAN
+    Err(JsError::Type(
+        "Number.prototype method requires that 'this' be a Number".into(),
+    ))
 }
 
 // -- String static methods --
 
-fn dispatch_string_from_char_code(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_from_char_code(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let mut result = String::with_capacity(args.len());
     for arg in args {
-        let code = to_number(*arg);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let code_u16 = code as u16;
+        // Spec §22.1.2.1 step 2.a: ToUint16(next), which goes through
+        // ToNumber and propagates abrupt completions from user
+        // `valueOf` / `Symbol.toPrimitive`.
+        let code = js_to_number(*arg, state, ctx, runtime)?;
+        let code_u16 = to_uint16(code);
         if let Some(ch) = char::from_u32(u32::from(code_u16)) {
             result.push(ch);
         }
     }
     Ok(make_string_value(&result))
+}
+
+/// Spec `ToUint16(number)` per §7.1.7 — NaN / ±0 / ±Infinity → 0, else
+/// truncate toward zero and take modulo 2^16.
+fn to_uint16(n: f64) -> u16 {
+    if n.is_nan() || n.is_infinite() || n == 0.0 {
+        return 0;
+    }
+    let int = n.trunc();
+    // Modulo 2^16 with a sign-aware remainder: `((int mod 2^16) + 2^16) mod 2^16`.
+    let pow = 65536.0_f64;
+    let rem = int.rem_euclid(pow);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let u = rem as u32;
+    u as u16
 }
 
 // -- Helpers --
@@ -16760,41 +17115,60 @@ fn make_builtin_fn_value_usize(builtin_id: usize) -> JsValue {
 }
 
 /// Dispatch a built-in function call (non-constructor invocation).
-fn call_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn call_builtin(
+    runtime: &mut JsRuntime,
+    id: usize,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+) -> Result<JsValue, JsError> {
     let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     match id {
         id if id == BuiltinFn::IsNaN as usize => {
-            let n = to_number(arg0);
+            let n = js_to_number(arg0, state, ctx, runtime)?;
             Ok(JsValue::new_bool(n.is_nan()))
         }
         id if id == BuiltinFn::IsFinite as usize => {
-            let n = to_number(arg0);
+            let n = js_to_number(arg0, state, ctx, runtime)?;
             Ok(JsValue::new_bool(n.is_finite()))
         }
         id if id == BuiltinFn::ParseInt as usize => call_parse_int(args),
         id if id == BuiltinFn::ParseFloat as usize => call_parse_float(arg0),
         id if id == BuiltinFn::Boolean as usize => Ok(JsValue::new_bool(is_truthy(arg0))),
         id if id == BuiltinFn::Number as usize => {
-            // Number() with no arguments returns +0
+            // Number() with no arguments returns +0. For objects, ToNumber
+            // runs `Symbol.toPrimitive` / `valueOf` / `toString` and
+            // propagates abrupt completions.
             if args.is_empty() {
                 Ok(JsValue::new_int(0))
             } else {
-                Ok(number_value(to_number(arg0)))
+                let n = js_to_number(arg0, state, ctx, runtime)?;
+                Ok(number_value(n))
             }
         }
         id if id == BuiltinFn::StringFn as usize => {
             // String() with no arguments returns ""
             if args.is_empty() {
                 Ok(make_string_value(""))
+            } else if arg0.tag() == JsTag::Symbol as i32 {
+                // Spec §22.1.1.1: String(sym) is legal when called as a
+                // function (but NOT as a constructor). Return the
+                // SymbolDescriptiveString.
+                let desc = as_symbol(arg0)
+                    .and_then(|s| s.description.clone())
+                    .unwrap_or_default();
+                Ok(make_string_value(&format!("Symbol({desc})")))
             } else {
-                Ok(make_string_value(&to_string(arg0)))
+                let s = js_to_string(arg0, state, ctx, runtime)?;
+                Ok(make_string_value(&s))
             }
         }
         id if id == BuiltinFn::Object as usize => {
             // Object() as function: converts to object or creates empty object
             if arg0.is_null_or_undefined() {
                 let shape = rjs_core::Shape::new(None);
-                let obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+                let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+                set_builtin_proto(&mut obj, BuiltinFn::Object as usize, runtime);
                 Ok(leak_object(runtime, obj))
             } else if arg0.is_object() || arg0.tag() == JsTag::FunctionBytecode as i32 {
                 // Functions are already objects; return as-is
@@ -17190,9 +17564,11 @@ fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<J
             let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
             if arg0.is_null_or_undefined() {
                 let shape = rjs_core::Shape::new(None);
-                let obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+                let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+                set_builtin_proto(&mut obj, BuiltinFn::Object as usize, runtime);
                 Ok(leak_object(runtime, obj))
-            } else if arg0.is_object() {
+            } else if arg0.is_object() || arg0.tag() == JsTag::FunctionBytecode as i32 {
+                // Functions are already objects; return as-is per §20.1.1.1.
                 Ok(arg0)
             } else {
                 to_object_value(runtime, arg0)
@@ -20702,6 +21078,7 @@ fn exec_call_new(
                 return Err(JsError::Type("not a constructor".into()));
             }
             let proto_val = get_or_create_func_prototype(func_idx, state, runtime);
+            let proto_val = coerce_proto_for_new(proto_val, state.globals, runtime);
             let shape = rjs_core::Shape::new(None);
             let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
             if proto_val.is_object()
@@ -20724,7 +21101,7 @@ fn exec_call_new(
         }
 
         // Check if this is a builtin constructor (error types, etc.)
-        if func_idx >= BUILTIN_FN_MARKER {
+        if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             if builtin_id == BuiltinFn::Promise as usize {
                 let result = construct_promise(&args, state, ctx, runtime)?;
@@ -20791,6 +21168,7 @@ fn exec_call_new(
         }
 
         let proto_val = get_or_create_func_prototype(func_idx, state, runtime);
+        let proto_val = coerce_proto_for_new(proto_val, state.globals, runtime);
         let shape = rjs_core::Shape::new(None);
         let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
         if proto_val.is_object()
@@ -20885,6 +21263,28 @@ fn exec_call_new(
 ///
 /// Per the ES spec, every ordinary function has a `prototype` property that is a
 /// plain object with a `constructor` property pointing back to the function.
+/// Coerce a user-assigned constructor prototype into a real `JsObject` value
+/// suitable for the new instance's `[[Prototype]]` slot.
+///
+/// If the value is already an object, it is returned as-is. If it is a
+/// `FunctionBytecode` value (e.g. `FACTORY.prototype = someOtherFunction`),
+/// materialize the function into a plain `JsObject` so the instance has a
+/// real prototype chain. If it is a primitive, return it unchanged — callers
+/// treat non-object prototypes as "fall through to Object.prototype".
+fn coerce_proto_for_new(
+    proto_val: JsValue,
+    globals: *mut HashMap<String, JsValue>,
+    runtime: &mut JsRuntime,
+) -> JsValue {
+    if proto_val.is_object() {
+        return proto_val;
+    }
+    if proto_val.tag() == JsTag::FunctionBytecode as i32 {
+        return materialize_func_as_object(proto_val, globals, runtime);
+    }
+    proto_val
+}
+
 fn get_or_create_func_prototype(
     func_idx: usize,
     state: &VmState<'_>,
@@ -20906,6 +21306,16 @@ fn get_or_create_func_prototype(
                 PropertyFlags::WRITABLE.bits() | PropertyFlags::CONFIGURABLE.bits(),
             ),
         );
+        // Per §10.2.5 OrdinaryFunctionCreate, a function's `.prototype` object
+        // has `[[Prototype]]` = `%Object.prototype%` so inherited members like
+        // `.hasOwnProperty`, `.toString`, and user-set globals on Object
+        // itself are visible through instances.
+        let obj_proto = make_builtin_prototype_proxy(BuiltinFn::Object as usize, runtime);
+        if let Some(op) = obj_proto
+            && let Some(op_ptr) = op.as_ptr()
+        {
+            proto_obj.set_proto(op_ptr.cast::<JsObject>());
+        }
         let pv = leak_object(runtime, proto_obj);
         let globals_mut = unsafe { &mut *state.globals };
         globals_mut.insert(proto_key, pv);
@@ -20989,6 +21399,7 @@ fn exec_call_new_spread(
         let func_idx = constructor.as_ptr().map_or(0, |p| p as usize);
         if func_idx >= CLOSURE_PTR_THRESHOLD {
             let proto_val = get_or_create_func_prototype(func_idx, state, runtime);
+            let proto_val = coerce_proto_for_new(proto_val, state.globals, runtime);
             let shape = rjs_core::Shape::new(None);
             let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
             if proto_val.is_object()
@@ -21008,7 +21419,7 @@ fn exec_call_new_spread(
             }
             return Ok(());
         }
-        if func_idx >= BUILTIN_FN_MARKER {
+        if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             let result = new_builtin(runtime, builtin_id, &args)?;
             state.stack.push(result);
@@ -21168,7 +21579,7 @@ fn exec_call_spread(
             state.last_prop_receiver = JsValue::UNDEFINED;
             return Ok(());
         }
-        if func_idx >= BUILTIN_FN_MARKER {
+        if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             if builtin_id == BuiltinFn::Eval as usize {
                 let result = call_eval(
@@ -21183,7 +21594,7 @@ fn exec_call_spread(
                 state.stack.push(result);
                 return Ok(());
             }
-            let result = call_builtin(runtime, builtin_id, &args)?;
+            let result = call_builtin(runtime, builtin_id, &args, state, ctx)?;
             state.stack.push(result);
             return Ok(());
         }
@@ -22300,9 +22711,9 @@ fn invoke_callable(
         if func_idx >= CLOSURE_PTR_THRESHOLD {
             return call_reified_closure(func_idx, args, this_val, state, ctx, runtime);
         }
-        if func_idx >= BUILTIN_FN_MARKER {
+        if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
-            return call_builtin(runtime, builtin_id, args);
+            return call_builtin(runtime, builtin_id, args, state, ctx);
         }
         return call_user_function_with_this(func_idx, args, this_val, state, ctx, runtime);
     }
@@ -27282,7 +27693,7 @@ fn construct_value(
             let result = result?;
             return Ok(if result.is_object() { result } else { this_val });
         }
-        if func_idx >= BUILTIN_FN_MARKER {
+        if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
             if builtin_id == BuiltinFn::Promise as usize {
                 return construct_promise(args, state, ctx, runtime);
@@ -28277,7 +28688,7 @@ fn call_constructor_with_this(
         }
         // Builtin constructor: delegate to construct_value so that
         // `class Sub extends Promise { ... super(executor) ... }` works.
-        if func_idx >= BUILTIN_FN_MARKER {
+        if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             return construct_value(ctor, args, ctor, state, ctx, runtime);
         }
         if func_idx < state.functions.len() {
