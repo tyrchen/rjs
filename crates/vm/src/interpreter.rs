@@ -7515,7 +7515,7 @@ fn dispatch_method(
             dispatch_ta_last_index_of(receiver, args, state, ctx, runtime)
         }
         MethodId::TypedArrayIncludes => dispatch_ta_includes(receiver, args, state, ctx, runtime),
-        MethodId::TypedArrayJoin => dispatch_ta_join(receiver, args),
+        MethodId::TypedArrayJoin => dispatch_ta_join(receiver, args, state, ctx, runtime),
         MethodId::TypedArrayReverse => dispatch_ta_reverse(receiver),
         MethodId::TypedArrayForEach => dispatch_ta_for_each(receiver, args, state, ctx, runtime),
         MethodId::TypedArrayKeys => {
@@ -7563,7 +7563,7 @@ fn dispatch_method(
         MethodId::TypedArrayToReversed => dispatch_ta_to_reversed(receiver, state, ctx, runtime),
         MethodId::TypedArrayWith => dispatch_ta_with(receiver, args, state, ctx, runtime),
         MethodId::TypedArrayAt => dispatch_ta_at(receiver, args, state, ctx, runtime),
-        MethodId::TypedArrayToString => dispatch_ta_to_string(receiver),
+        MethodId::TypedArrayToString => dispatch_ta_to_string(receiver, state, ctx, runtime),
         MethodId::TypedArrayToLocaleString => {
             dispatch_ta_to_locale_string(receiver, state, ctx, runtime)
         }
@@ -20377,7 +20377,13 @@ fn dispatch_ta_includes(
 // ---------------------------------------------------------------------------
 // TypedArray.prototype.join(separator?)
 // ---------------------------------------------------------------------------
-fn dispatch_ta_join(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_ta_join(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     // Spec order: ValidateTypedArray(O) first, THEN ToString(separator). Our
     // ta_info_strict handles both attached and in-bounds checks.
     let (obj, _kind, length) = ta_info_strict(receiver)?;
@@ -20385,7 +20391,7 @@ fn dispatch_ta_join(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsEr
     let sep = if sep_arg.is_undefined() {
         ",".to_owned()
     } else {
-        value_to_string(sep_arg)
+        js_to_string(sep_arg, state, ctx, runtime)?
     };
     let mut parts = Vec::with_capacity(length);
     for i in 0..length {
@@ -20393,7 +20399,7 @@ fn dispatch_ta_join(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsEr
         if v.is_null_or_undefined() {
             parts.push(String::new());
         } else {
-            parts.push(value_to_string(v));
+            parts.push(js_to_string(v, state, ctx, runtime)?);
         }
     }
     Ok(methods::make_string_value(&parts.join(&sep)))
@@ -21008,8 +21014,13 @@ fn dispatch_ta_at(
 // ---------------------------------------------------------------------------
 // TypedArray.prototype.toString()
 // ---------------------------------------------------------------------------
-fn dispatch_ta_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
-    dispatch_ta_join(receiver, &[])
+fn dispatch_ta_to_string(
+    receiver: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    dispatch_ta_join(receiver, &[], state, ctx, runtime)
 }
 
 // ---------------------------------------------------------------------------
