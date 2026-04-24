@@ -18155,7 +18155,7 @@ fn new_builtin(
         id if id == BuiltinFn::Function as usize => new_function_constructor(runtime, args),
         id if id == BuiltinFn::Proxy as usize => construct_proxy(runtime, args),
         id if id == BuiltinFn::RegExp as usize => construct_regexp(runtime, args),
-        id if id == BuiltinFn::Date as usize => construct_date(runtime, args),
+        id if id == BuiltinFn::Date as usize => construct_date(runtime, args, state, ctx),
         id if id == BuiltinFn::ArrayBuffer as usize => construct_array_buffer(runtime, args),
         id if id == BuiltinFn::DataView as usize => construct_data_view(runtime, args),
         id if TypedArrayKind::from_builtin(id).is_some() => {
@@ -18236,41 +18236,53 @@ fn maybe_gc(state: &VmState<'_>, ctx: &JsContext, runtime: &mut JsRuntime) {
 }
 
 /// Construct a Date object from `new Date(...)` arguments.
-fn construct_date(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn construct_date(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+) -> Result<JsValue, JsError> {
     use crate::date;
 
     let tv = if args.is_empty() {
         // new Date() — current time
         date::date_now()
     } else if args.len() == 1 {
-        // new Date(value)
+        // Spec §21.4.2.1 new Date(value):
+        //   1. Let v be ? ToPrimitive(value).
+        //   2. If v is a string, parse it; otherwise tv = ToNumber(v).
         let arg0 = args[0];
-        if arg0.is_object() {
-            // If the argument is a Date, copy its time value
-            if let Some(ptr) = arg0.as_ptr() {
-                let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-                if let ObjectData::Date(t) = obj.data() {
-                    date::time_clip(*t)
+        if let Some(ptr) = arg0.as_ptr()
+            && arg0.is_object()
+        {
+            // Fast path for Date instances: copy the internal time slot.
+            let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+            if let ObjectData::Date(t) = obj.data() {
+                date::time_clip(*t)
+            } else {
+                let prim = to_primitive_hint(arg0, "default", state, ctx, runtime)?;
+                if prim.is_string() {
+                    let s = js_to_string(prim, state, ctx, runtime)?;
+                    date::parse_date_string(&s)
                 } else {
-                    let n = to_number(arg0);
+                    let n = js_to_number(prim, state, ctx, runtime)?;
                     date::time_clip(n)
                 }
-            } else {
-                let n = to_number(arg0);
-                date::time_clip(n)
             }
         } else if arg0.is_string() {
             let s = to_string(arg0);
             date::parse_date_string(&s)
         } else {
-            let n = to_number(arg0);
+            let n = js_to_number(arg0, state, ctx, runtime)?;
             date::time_clip(n)
         }
     } else {
-        // new Date(year, month, date?, hours?, minutes?, seconds?, ms?)
+        // Spec §21.4.2.1 new Date(year, month, ...): each component is
+        // ToNumber-coerced IN ORDER, so abrupt completions from user
+        // valueOf / Symbol.toPrimitive propagate in argument order.
         let mut nums = Vec::with_capacity(args.len().min(7));
         for arg in args.iter().take(7) {
-            nums.push(to_number(*arg));
+            nums.push(js_to_number(*arg, state, ctx, runtime)?);
         }
         date::construct_from_fields(&nums)
     };
