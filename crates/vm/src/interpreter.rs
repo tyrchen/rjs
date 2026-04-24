@@ -16414,6 +16414,14 @@ fn dispatch_object_get_prototype_of(
             if TypedArrayKind::from_builtin(builtin_id).is_some() {
                 return Ok(make_builtin_fn_value(BuiltinFn::TypedArray));
             }
+            // Namespace objects (Math, JSON, Reflect) inherit from
+            // Object.prototype, not Function.prototype.
+            if builtin_has_namespace_tag(builtin_id) {
+                return Ok(
+                    make_builtin_prototype_proxy(BuiltinFn::Object as usize, runtime)
+                        .unwrap_or(JsValue::NULL),
+                );
+            }
         }
         return Ok(
             make_builtin_prototype_proxy(BuiltinFn::Function as usize, runtime)
@@ -26252,18 +26260,121 @@ fn dispatch_reflect_construct(
             "Reflect.construct: newTarget is not a constructor".into(),
         ));
     }
-    // Per spec §26.1.2: `args be ? CreateListFromArrayLike(argumentsList)`.
+    // Per spec §26.1.2: `args be ? CreateListFromArrayLike(argumentsList)`
+    // then `Construct(target, args, newTarget)`. Use the `new` path so the
+    // new instance inherits from `newTarget.prototype` (not the default
+    // Object.prototype), which is how subclassing via Reflect.construct
+    // works.
     let call_args = create_list_from_array_like(args_list, state, ctx, runtime)?;
-    // Create a new object, call the constructor with it as `this`.
-    let shape = rjs_core::Shape::new(None);
-    let obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
-    let this_val = leak_object(runtime, obj);
-    let result = invoke_callable(target, this_val, &call_args, state, ctx, runtime)?;
-    if result.is_object() {
-        Ok(result)
-    } else {
-        Ok(this_val)
+    // Push new_target + target + args to the stack and construct via the
+    // existing exec_call_new machinery so prototype wiring matches ordinary
+    // `new` semantics.
+    let saved_new_target = state.new_target;
+    state.new_target = new_target;
+    let result = (|| -> Result<JsValue, JsError> {
+        state.stack.push(target);
+        for arg in &call_args {
+            state.stack.push(*arg);
+        }
+        // Synthetic CallNew entry: write a u16 argc and invoke
+        // exec_call_new. The bytecode frame's pc doesn't change because
+        // we don't read it here.
+        let argc = call_args.len();
+        // Open-code the body of exec_call_new minus the bytecode read,
+        // because we already have argc.
+        let mut args_vec = Vec::with_capacity(argc);
+        for _ in 0..argc {
+            args_vec.push(stack_pop(&mut state.stack)?);
+        }
+        args_vec.reverse();
+        let constructor = stack_pop(&mut state.stack)?;
+        // User closure or builtin (handled uniformly):
+        reflect_construct_one(constructor, &args_vec, new_target, state, ctx, runtime)
+    })();
+    state.new_target = saved_new_target;
+    result
+}
+
+/// Construct `target` with `args`, making the new instance inherit from
+/// `new_target.prototype`. Supports bytecode closures and builtin
+/// constructors, covering the cases `Reflect.construct` cares about.
+fn reflect_construct_one(
+    constructor: JsValue,
+    args: &[JsValue],
+    new_target: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Resolve `new_target.prototype` once.
+    let proto_val = get_callable_prototype(new_target, state, runtime);
+    if constructor.tag() == JsTag::FunctionBytecode as i32 {
+        let func_idx = constructor.as_ptr().map_or(0, |p| p as usize);
+        if func_idx >= CLOSURE_PTR_THRESHOLD {
+            let func = unsafe { resolve_closure_func(func_idx) };
+            if func.is_arrow {
+                return Err(JsError::Type("not a constructor".into()));
+            }
+            let shape = rjs_core::Shape::new(None);
+            let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+            if proto_val.is_object()
+                && let Some(p) = proto_val.as_ptr()
+            {
+                new_obj.set_proto(p.cast::<JsObject>());
+            }
+            let this_val = leak_object(runtime, new_obj);
+            let saved = state.new_target;
+            state.new_target = new_target;
+            let result = call_reified_closure(func_idx, args, this_val, state, ctx, runtime)?;
+            state.new_target = saved;
+            return Ok(if result.is_object() { result } else { this_val });
+        }
     }
+    // Fallback: invoke_callable with a new object whose proto is
+    // `new_target.prototype`.
+    let shape = rjs_core::Shape::new(None);
+    let mut new_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    if proto_val.is_object()
+        && let Some(p) = proto_val.as_ptr()
+    {
+        new_obj.set_proto(p.cast::<JsObject>());
+    }
+    let this_val = leak_object(runtime, new_obj);
+    let result = invoke_callable(constructor, this_val, args, state, ctx, runtime)?;
+    Ok(if result.is_object() { result } else { this_val })
+}
+
+/// Fetch the `prototype` of a callable value (user fn / builtin / bound).
+/// Returns `Object.prototype` if none found, so the resulting instance
+/// still has a proper chain.
+fn get_callable_prototype(
+    callable: JsValue,
+    state: &VmState<'_>,
+    runtime: &mut JsRuntime,
+) -> JsValue {
+    if callable.tag() == JsTag::FunctionBytecode as i32 {
+        let func_idx = callable.as_ptr().map_or(0, |p| p as usize);
+        if !(BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
+            let proto_key = format!("$$func_prop:{func_idx}:prototype");
+            let globals = unsafe { &*state.globals };
+            if let Some(v) = globals.get(&proto_key).copied()
+                && v.is_object()
+            {
+                return v;
+            }
+            // Fall through to on-demand creation (closure case).
+            return get_or_create_func_prototype(func_idx, state, runtime);
+        }
+        if let Some(p) = make_builtin_prototype_proxy(func_idx - BUILTIN_FN_MARKER, runtime) {
+            return p;
+        }
+    }
+    if let Some(obj) = obj_ref(callable)
+        && let Some(p) = obj.get_own_property_by_name("prototype")
+    {
+        return p;
+    }
+    make_builtin_prototype_proxy(BuiltinFn::Object as usize, runtime).unwrap_or(JsValue::NULL)
 }
 
 /// Check if a value is a constructor (can be used with `new`).
@@ -26636,6 +26747,12 @@ fn dispatch_reflect_set(
         invoke_callable(setter, receiver, &[value], state, ctx, runtime)?;
         return Ok(JsValue::TRUE);
     }
+    // Per spec §9.1.9 [[Set]]: for data descriptors, the write goes on the
+    // `Receiver` (not `target`). If `Receiver` is not an Object we must
+    // return false (no coercion to wrapper).
+    if !receiver.is_object() && receiver.tag() != JsTag::FunctionBytecode as i32 {
+        return Ok(JsValue::FALSE);
+    }
     // Per spec, Reflect.set returns false when the assignment would be rejected
     // (e.g., setting an own non-writable data property or assigning to a frozen
     // object). Approximate this by checking the existing flag bits and the
@@ -26649,7 +26766,12 @@ fn dispatch_reflect_set(
             return Ok(JsValue::FALSE);
         }
     }
-    obj.set_property_by_name(name, value);
+    // Assign on the Receiver (may differ from target in proxy/prototype chains).
+    if let Some(recv_obj) = obj_mut(receiver) {
+        recv_obj.set_property_by_name(name, value);
+    } else {
+        obj.set_property_by_name(name, value);
+    }
     Ok(JsValue::TRUE)
 }
 
