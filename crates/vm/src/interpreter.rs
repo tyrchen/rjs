@@ -16515,6 +16515,44 @@ fn dispatch_object_get_prototype_of(
     }
 }
 
+/// Helper for `Object.assign` that performs spec `Set(O, P, V, true)` —
+/// throws `TypeError` when the write would be rejected (non-writable own
+/// property, non-extensible target without the key, setter-less accessor,
+/// etc.). Invokes user-defined setters with `receiver` as `this`.
+fn assign_own_or_throw(
+    target_obj: &mut JsObject,
+    receiver: JsValue,
+    name: String,
+    val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(), JsError> {
+    if let Some((_getter, setter)) = target_obj.get_accessor(&name) {
+        if setter.is_undefined() {
+            return Err(JsError::Type(format!(
+                "Cannot assign to read only property '{name}'"
+            )));
+        }
+        invoke_callable(setter, receiver, &[val], state, ctx, runtime)?;
+        return Ok(());
+    }
+    if target_obj.has_own_property_by_name(&name) {
+        let flags = target_obj.get_property_flags(&name);
+        if !flags.contains(PropertyFlags::WRITABLE) && !flags.contains(PropertyFlags::GETSET) {
+            return Err(JsError::Type(format!(
+                "Cannot assign to read only property '{name}'"
+            )));
+        }
+    } else if !target_obj.is_extensible() {
+        return Err(JsError::Type(format!(
+            "Cannot add property '{name}', object is not extensible"
+        )));
+    }
+    target_obj.set_property_by_name(name, val);
+    Ok(())
+}
+
 fn dispatch_object_assign(
     args: &[JsValue],
     state: &mut VmState<'_>,
@@ -16596,11 +16634,12 @@ fn dispatch_object_assign(
                 }
             }
             let target_obj: &mut JsObject = unsafe { &mut *target_ptr.cast::<JsObject>() };
-            for (key, val) in entries {
-                target_obj.set_property_by_name(key, val);
-            }
-            for (key, val) in getter_pairs {
-                target_obj.set_property_by_name(key, val);
+            // Spec step 3.a.iii.2.b uses `Set(to, nextKey, propValue, true)`
+            // which propagates abrupt completions and in strict mode throws
+            // TypeError on non-writable own properties, frozen targets, and
+            // non-extensible targets without the key.
+            for (key, val) in entries.into_iter().chain(getter_pairs) {
+                assign_own_or_throw(target_obj, target, key, val, state, ctx, runtime)?;
             }
         }
     }
