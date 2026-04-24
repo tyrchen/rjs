@@ -7346,7 +7346,9 @@ fn dispatch_method(
             call_parse_float(args.first().copied().unwrap_or(JsValue::UNDEFINED))
         }
         MethodId::NumberToFixed => dispatch_number_to_fixed(receiver, args, state, ctx, runtime),
-        MethodId::NumberToStringRadix => dispatch_number_to_string_radix(receiver, args),
+        MethodId::NumberToStringRadix => {
+            dispatch_number_to_string_radix(receiver, args, state, ctx, runtime)
+        }
         MethodId::NumberToPrecision => {
             dispatch_number_to_precision(receiver, args, state, ctx, runtime)
         }
@@ -17096,12 +17098,17 @@ fn dispatch_number_to_exponential(
 fn dispatch_number_to_string_radix(
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let num = this_number_value(receiver)?;
     if args.is_empty() || args[0].is_undefined() {
         return Ok(make_string_value(&number_to_display_string(num)));
     }
-    let radix_f = to_number(args[0]);
+    // Spec §21.1.3.6 ToInteger(radix) runs ToNumber first, which invokes
+    // user valueOf / Symbol.toPrimitive; abrupt completions propagate.
+    let radix_f = js_to_number(args[0], state, ctx, runtime)?;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let radix = radix_f as u32;
     if !(2..=36).contains(&radix) {
@@ -18000,7 +18007,13 @@ fn get_compiled_regexp(obj: &JsObject) -> Option<&CompiledRegExp> {
 }
 
 /// Dispatch a built-in constructor call (via `new` operator).
-fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn new_builtin(
+    runtime: &mut JsRuntime,
+    id: usize,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+) -> Result<JsValue, JsError> {
     match id {
         id if id == BuiltinFn::Object as usize => {
             let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
@@ -18030,11 +18043,14 @@ fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<J
             Ok(leak_object(runtime, obj))
         }
         id if id == BuiltinFn::Number as usize => {
-            // new Number() with no arguments wraps +0, not NaN
+            // new Number() with no arguments wraps +0, not NaN. Per
+            // §21.1.1.1 the value argument runs through ToNumber, which
+            // invokes user valueOf/Symbol.toPrimitive and propagates
+            // abrupt completions.
             let num_val = if args.is_empty() {
                 0.0
             } else {
-                to_number(args[0])
+                js_to_number(args[0], state, ctx, runtime)?
             };
             let shape = rjs_core::Shape::new(None);
             let mut obj = JsObject::new(shape, rjs_core::CLASS_NUMBER);
@@ -18046,8 +18062,14 @@ fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<J
             // new String() with no arguments wraps "", not "undefined"
             let str_val = if args.is_empty() {
                 String::new()
+            } else if args[0].tag() == JsTag::Symbol as i32 {
+                // Spec §22.1.1.1 step 2 — `new String(sym)` throws
+                // `TypeError` (unlike String(sym) which stringifies).
+                return Err(JsError::Type(
+                    "Cannot convert a Symbol value to a string".into(),
+                ));
             } else {
-                to_string(args[0])
+                js_to_string(args[0], state, ctx, runtime)?
             };
             let shape = rjs_core::Shape::new(None);
             let mut obj = JsObject::new(shape, rjs_core::CLASS_STRING);
@@ -21597,7 +21619,7 @@ fn exec_call_new(
                 state.stack.push(result);
                 return Ok(());
             }
-            let result = new_builtin(runtime, builtin_id, &args)?;
+            let result = new_builtin(runtime, builtin_id, &args, state, ctx)?;
             state.stack.push(result);
             return Ok(());
         }
@@ -21875,7 +21897,7 @@ fn exec_call_new_spread(
         }
         if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
-            let result = new_builtin(runtime, builtin_id, &args)?;
+            let result = new_builtin(runtime, builtin_id, &args, state, ctx)?;
             state.stack.push(result);
             return Ok(());
         }
@@ -28293,7 +28315,7 @@ fn construct_value(
             if builtin_id == BuiltinFn::Proxy as usize {
                 return construct_proxy(runtime, args);
             }
-            return new_builtin(runtime, builtin_id, args);
+            return new_builtin(runtime, builtin_id, args, state, ctx);
         }
         if func_idx >= state.functions.len() {
             return Err(JsError::Internal(format!(
