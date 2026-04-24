@@ -87,25 +87,34 @@ const MINIMAL_HARNESS: &str = concat!(
      differ'); } for (var i = 0; i < actual.length; i++) { if (!assert._isSameValue(actual[i], \
      expected[i])) { throw new Test262Error((message ? message + ' ' : '') + 'array element ' + i \
      + ' differs'); } } };\n",
-    "function verifyProperty(obj, name, desc) {\n",
+    "function verifyProperty(obj, name, desc, options) {\n",
+    "  var nameStr = (typeof name === 'symbol') ? 'Symbol(' + (name.description || '') + ')' : \
+     String(name);\n",
     "  var actual = Object.getOwnPropertyDescriptor(obj, name);\n",
-    "  if (actual === undefined) { throw new Test262Error(\"property \" + name + \" not found\"); \
-     }\n",
-    "  if (desc) {\n",
-    "    if ('value' in desc) { if (actual.value !== desc.value) { if (!(actual.value !== \
-     actual.value && desc.value !== desc.value)) { throw new Test262Error(\"value mismatch for \" \
-     + name); } } }\n",
-    "    if ('writable' in desc && actual.writable !== desc.writable) { throw new \
-     Test262Error(\"writable mismatch for \" + name); }\n",
-    "    if ('enumerable' in desc && actual.enumerable !== desc.enumerable) { throw new \
-     Test262Error(\"enumerable mismatch for \" + name); }\n",
-    "    if ('configurable' in desc && actual.configurable !== desc.configurable) { throw new \
-     Test262Error(\"configurable mismatch for \" + name); }\n",
+    "  if (desc === undefined) {\n",
+    "    if (actual !== undefined) { throw new Test262Error(\"property \" + nameStr + \" \
+     should not exist\"); }\n",
+    "    return true;\n",
     "  }\n",
+    "  if (actual === undefined) { throw new Test262Error(\"property \" + nameStr + \" not \
+     found\"); }\n",
+    "  if ('value' in desc) { if (actual.value !== desc.value) { if (!(actual.value !== \
+     actual.value && desc.value !== desc.value)) { throw new Test262Error(\"value mismatch for \" \
+     + nameStr); } } }\n",
+    "  if ('writable' in desc && actual.writable !== desc.writable) { throw new \
+     Test262Error(\"writable mismatch for \" + nameStr); }\n",
+    "  if ('enumerable' in desc && actual.enumerable !== desc.enumerable) { throw new \
+     Test262Error(\"enumerable mismatch for \" + nameStr); }\n",
+    "  if ('configurable' in desc && actual.configurable !== desc.configurable) { throw new \
+     Test262Error(\"configurable mismatch for \" + nameStr); }\n",
+    "  if ('get' in desc && actual.get !== desc.get) { throw new Test262Error(\"get mismatch for \
+     \" + nameStr); }\n",
+    "  if ('set' in desc && actual.set !== desc.set) { throw new Test262Error(\"set mismatch for \
+     \" + nameStr); }\n",
     "  return true;\n",
     "}\n",
     "function verifyEqualTo(obj, name, value) { if (obj[name] !== value) { throw new \
-     Test262Error(\"value mismatch for \" + name); } }\n",
+     Test262Error(\"value mismatch for \" + String(name)); } }\n",
     "function verifyWritable(obj, name, verifyProp, value) { var d = \
      Object.getOwnPropertyDescriptor(obj, name); if (!verifyProp) { if (!d || !d.writable) { \
      throw new Test262Error(name + \" not writable\"); } } else { var old = obj[name]; var newVal \

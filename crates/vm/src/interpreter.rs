@@ -14749,16 +14749,19 @@ fn materialize_func_as_object(
 
     // Namespace objects (Math, JSON, Reflect) should report their toStringTag
     // so `Object.prototype.toString.call(Math)` yields `"[object Math]"` even
-    // after materialization.
+    // after materialization. Per §21.3.3.5 / §25.5.3.5 the descriptor is
+    // `{writable:false, enumerable:false, configurable:true}`.
     if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
         let builtin_id = func_idx - BUILTIN_FN_MARKER;
         let tag = builtin_to_string_tag(builtin_id);
         if tag != "Function"
             && !obj.has_own_property_by_name(&format!("@@symbol_{SYM_TO_STRING_TAG}"))
         {
-            obj.set_property_by_name(
+            let flags = PropertyFlags::from_raw(PropertyFlags::CONFIGURABLE.bits());
+            obj.set_property_with_flags(
                 format!("@@symbol_{SYM_TO_STRING_TAG}"),
                 make_string_value(tag),
+                flags,
             );
         }
     }
@@ -15472,11 +15475,17 @@ fn build_function_value_descriptor(
                 // on Math are non-writable, non-enumerable, non-configurable.
                 if let Some(val) = resolve_builtin_object_prop(builtin_id, prop_name) {
                     let is_constant = is_builtin_constant(builtin_id, prop_name);
+                    // `@@toStringTag` on namespace objects (Math, JSON,
+                    // Reflect) is `{writable:false, enumerable:false,
+                    // configurable:true}` per §21.3.3.5 / §25.5.3.5 /
+                    // §28.1.36.
+                    let is_tag = prop_name == format!("@@symbol_{SYM_TO_STRING_TAG}")
+                        && builtin_has_namespace_tag(builtin_id);
                     make_data_descriptor(
                         val,
-                        !is_constant, // writable
-                        false,        // enumerable
-                        !is_constant, // configurable
+                        !is_constant && !is_tag, // writable
+                        false,                   // enumerable
+                        !is_constant,            // configurable
                         runtime,
                     )
                 } else {
@@ -15527,6 +15536,15 @@ fn make_data_descriptor(
 
 /// Check if a property on a builtin namespace is a constant (non-writable,
 /// non-configurable). Math constants like `PI`, `E`, `LN2` etc. are constants.
+/// Namespace-style builtins (Math, JSON, Reflect) expose an
+/// `@@toStringTag` data property with `{writable:false, enumerable:false,
+/// configurable:true}` per §21.3.3.5 / §25.5.3.5 / §28.1.36.
+fn builtin_has_namespace_tag(builtin_id: usize) -> bool {
+    builtin_id == BuiltinFn::Math as usize
+        || builtin_id == BuiltinFn::Json as usize
+        || builtin_id == BuiltinFn::Reflect as usize
+}
+
 fn is_builtin_constant(builtin_id: usize, prop_name: &str) -> bool {
     if builtin_id == BuiltinFn::Math as usize {
         matches!(
@@ -21090,14 +21108,22 @@ fn create_error_object(runtime: &mut JsRuntime, error_type_id: usize, args: &[Js
         };
         obj.set_property_by_name("message".to_owned(), make_string_value(&msg_str));
     }
-    // InstallErrorCause: if second arg is an object with "cause", set it.
+    // InstallErrorCause per §20.5.8.1: only if options is an Object AND
+    // HasProperty(options, "cause") is true; then create a non-enumerable
+    // data property `{writable:true, enumerable:false, configurable:true}`.
     if let Some(options) = args.get(1)
         && options.is_object()
         && let Some(opt_ptr) = options.as_ptr()
     {
         let opt_obj: &JsObject = unsafe { &*opt_ptr.cast::<JsObject>() };
-        if let Some(cause) = opt_obj.get_property_by_name("cause") {
-            obj.set_property_by_name("cause".to_owned(), cause);
+        if opt_obj.has_property_by_name("cause") {
+            let cause = opt_obj
+                .get_property_by_name("cause")
+                .unwrap_or(JsValue::UNDEFINED);
+            let cause_flags = PropertyFlags::from_raw(
+                PropertyFlags::WRITABLE.bits() | PropertyFlags::CONFIGURABLE.bits(),
+            );
+            obj.set_property_with_flags("cause".to_owned(), cause, cause_flags);
         }
     }
     // Set a stack property (simple string for compatibility)
