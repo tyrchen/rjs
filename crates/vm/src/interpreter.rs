@@ -17629,15 +17629,33 @@ fn call_builtin(
         id if id == BuiltinFn::ParseFloat as usize => call_parse_float(arg0),
         id if id == BuiltinFn::Boolean as usize => Ok(JsValue::new_bool(is_truthy(arg0))),
         id if id == BuiltinFn::Number as usize => {
-            // Number() with no arguments returns +0. For objects, ToNumber
-            // runs `Symbol.toPrimitive` / `valueOf` / `toString` and
-            // propagates abrupt completions.
+            // Spec §21.1.1.1 Number(value):
+            //   1. Let prim be ? ToNumeric(value)
+            //   2. If prim is a BigInt, let n be 𝔽(ℝ(prim))
+            //   3. Otherwise, let n be prim
+            // So Number(bigint) coerces to a Number (distinct from ToNumber
+            // which throws on BigInt).
             if args.is_empty() {
-                Ok(JsValue::new_int(0))
-            } else {
-                let n = js_to_number(arg0, state, ctx, runtime)?;
-                Ok(number_value(n))
+                return Ok(JsValue::new_int(0));
             }
+            // ToPrimitive(value, "number") so user toString / valueOf /
+            // Symbol.toPrimitive run.
+            let prim = if arg0.is_object() || arg0.tag() == JsTag::FunctionBytecode as i32 {
+                to_primitive_hint(arg0, "number", state, ctx, runtime)?
+            } else {
+                arg0
+            };
+            if prim.tag() == JsTag::Symbol as i32 {
+                return Err(JsError::Type(
+                    "Cannot convert a Symbol value to a number".into(),
+                ));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            if prim.is_big_int() {
+                let bi = get_bigint_value(prim).unwrap_or(0);
+                return Ok(number_value(bi as f64));
+            }
+            Ok(number_value(value_to_number(prim)))
         }
         id if id == BuiltinFn::StringFn as usize => {
             // String() with no arguments returns ""
