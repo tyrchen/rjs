@@ -7356,7 +7356,7 @@ fn dispatch_method(
             dispatch_number_to_exponential(receiver, args, state, ctx, runtime)
         }
         MethodId::StringFromCharCode => dispatch_string_from_char_code(args, state, ctx, runtime),
-        MethodId::StringFromCodePoint => dispatch_string_from_code_point(args),
+        MethodId::StringFromCodePoint => dispatch_string_from_code_point(args, state, ctx, runtime),
         MethodId::StringRaw => dispatch_string_raw(runtime, args),
         MethodId::PromiseResolve => dispatch_promise_static_resolve(
             receiver,
@@ -14179,7 +14179,12 @@ fn dispatch_string_locale_compare(receiver: JsValue, args: &[JsValue]) -> Result
     }))
 }
 
-fn dispatch_string_from_code_point(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_string_from_code_point(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     // ECMAScript defines `String.fromCodePoint` in terms of
     // `UTF16EncodeCodePoint`, so lone surrogates are preserved verbatim as
     // a single code unit and supplementary planes are split into surrogate
@@ -14187,7 +14192,10 @@ fn dispatch_string_from_code_point(args: &[JsValue]) -> Result<JsValue, JsError>
     // Latin1 or UTF-16 storage based on the contents.
     let mut units: Vec<u16> = Vec::with_capacity(args.len());
     for arg in args {
-        let code = value_to_number(*arg);
+        // Spec §22.1.2.2 step 2.a: ToNumber(next) runs user `valueOf` /
+        // `Symbol.toPrimitive` and propagates abrupt completions (incl.
+        // Symbol/BigInt → TypeError).
+        let code = js_to_number(*arg, state, ctx, runtime)?;
         if code < 0.0 || code > 0x10FFFF as f64 || code.fract() != 0.0 {
             return Err(JsError::Range(format!("Invalid code point {code}")));
         }
