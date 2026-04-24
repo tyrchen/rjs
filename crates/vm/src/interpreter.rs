@@ -5218,6 +5218,8 @@ fn builtin_proto_marker(builtin_id: usize) -> Option<&'static str> {
         Some("$$promise_proto_proxy")
     } else if builtin_id == BuiltinFn::ArrayBuffer as usize {
         Some("$$arraybuffer_proto_proxy")
+    } else if builtin_id == BuiltinFn::Iterator as usize {
+        Some("$$iterator_proto_proxy")
     } else if is_error_builtin(builtin_id) {
         Some("$$error_proto_proxy")
     } else {
@@ -23418,6 +23420,13 @@ fn make_iterator_helper(
 ) -> JsValue {
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    // Helpers inherit from `%Iterator.prototype%` per §27.1.4, so
+    // `instanceof Iterator` / subsequent `.map().map()` work.
+    if let Some(iter_proto) = make_builtin_prototype_proxy(BuiltinFn::Iterator as usize, runtime)
+        && let Some(proto_ptr) = iter_proto.as_ptr()
+    {
+        obj.set_proto(proto_ptr.cast::<JsObject>());
+    }
     let kind_val = match kind {
         IterHelperKind::Map => 0,
         IterHelperKind::Filter => 1,
@@ -23434,10 +23443,9 @@ fn make_iterator_helper(
     );
     obj.set_property_by_name("$$iter_helper_index".to_owned(), JsValue::new_float64(0.0));
     obj.set_property_by_name("$$iter_helper_done".to_owned(), JsValue::FALSE);
-    // Per spec §27.1.4, iterator helpers inherit from `%IteratorPrototype%`
-    // whose `[Symbol.iterator]()` returns `this`. Install it as an own data
-    // property so `for...of`, spread, and `Array.from` recognise the helper
-    // as iterable.
+    // `Iterator.prototype[@@iterator]` is installed on the proto, but we
+    // also stamp it on the helper itself so old code paths that only
+    // look at own properties continue to recognise the iterable.
     obj.set_property_by_name(
         format!("@@symbol_{SYM_ITERATOR}"),
         make_method_value(methods::MethodId::IteratorIdentity),
@@ -23464,11 +23472,18 @@ fn dispatch_iterator_helper(
     match kind {
         IterHelperKind::Take | IterHelperKind::Drop => {
             // Spec: numericLimit = ToNumber(limit). If NaN or < 0, throw
-            // RangeError. If limit argument triggers side effects (object
-            // with `valueOf`), they must run before the argument check.
+            // RangeError — and close the underlying iterator on abrupt.
             let limit_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-            let limit = js_to_number(limit_val, state, ctx, runtime)?;
+            let limit_result = js_to_number(limit_val, state, ctx, runtime);
+            let limit = match limit_result {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = close_iterator_quiet(receiver, state, ctx, runtime);
+                    return Err(e);
+                }
+            };
             if limit.is_nan() {
+                let _ = close_iterator_quiet(receiver, state, ctx, runtime);
                 return Err(JsError::Range("limit must not be NaN".into()));
             }
             // Per spec: integerLimit = ToIntegerOrInfinity(numericLimit); if
@@ -23479,6 +23494,7 @@ fn dispatch_iterator_helper(
                 limit.trunc()
             };
             if int_limit < 0.0 {
+                let _ = close_iterator_quiet(receiver, state, ctx, runtime);
                 return Err(JsError::Range("limit must not be negative".into()));
             }
             Ok(make_iterator_helper(
@@ -23491,6 +23507,10 @@ fn dispatch_iterator_helper(
         }
         IterHelperKind::Map | IterHelperKind::Filter | IterHelperKind::FlatMap => {
             if !is_callable(func) {
+                // Argument-validation failure still closes the underlying
+                // iterator per §27.1.2 (GetIteratorDirect happens before
+                // the IsCallable test in current ES specs).
+                let _ = close_iterator_quiet(receiver, state, ctx, runtime);
                 return Err(JsError::Type("is not a function".into()));
             }
             Ok(make_iterator_helper(runtime, receiver, func, kind, 0.0))
@@ -23943,6 +23963,48 @@ fn exec_iterator_next(
 }
 
 /// Get an iterator from a value.
+/// Spec §27.1.2.9 `GetIteratorFlattenable(obj, stringHandling=reject-strings)`.
+/// Used by `Iterator.prototype.flatMap` — if the object exposes
+/// `@@iterator`, call it; otherwise accept the object itself as an
+/// iterator record (a `{next, return?}` object need not implement the
+/// iterable protocol).
+fn get_iterator_flattenable(
+    val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    if !val.is_object() {
+        return Err(JsError::Type(
+            "flatMap inner iterator must be an Object".into(),
+        ));
+    }
+    let Some(obj) = obj_ref(val) else {
+        return Err(JsError::Type(
+            "flatMap inner iterator must be an Object".into(),
+        ));
+    };
+    let key = format!("@@symbol_{SYM_ITERATOR}");
+    if let Some(method) =
+        get_object_property_with_accessors(obj, val, &key, state, ctx, runtime).ok()
+        && !method.is_undefined()
+        && !method.is_null()
+    {
+        if !is_callable(method) {
+            return Err(JsError::Type("@@iterator is not callable".into()));
+        }
+        let iterator = invoke_callable(method, val, &[], state, ctx, runtime)?;
+        if !iterator.is_object() {
+            return Err(JsError::Type("iterator result is not Object".into()));
+        }
+        return Ok(iterator);
+    }
+    // No @@iterator — treat the value itself as an iterator record. The
+    // caller's iterator_step later calls `val.next()` which will error
+    // if that isn't present.
+    Ok(val)
+}
+
 fn get_iterator(
     val: JsValue,
     state: &mut VmState<'_>,
@@ -24453,8 +24515,10 @@ fn dispatch_iter_helper_next(
                     return Err(JsError::Type("flatMap mapper must return an object".into()));
                 }
 
-                // Obtain an iterator from the mapped value.
-                let inner = match get_iterator(mapped, state, ctx, runtime) {
+                // Spec §27.1.2.9 GetIteratorFlattenable — accepts
+                // objects that expose either `[Symbol.iterator]` *or* a
+                // raw `next` method (non-iterable iterators).
+                let inner = match get_iterator_flattenable(mapped, state, ctx, runtime) {
                     Ok(it) => it,
                     Err(e) => {
                         set_helper_done(helper);
