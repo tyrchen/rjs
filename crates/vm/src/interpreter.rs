@@ -17677,11 +17677,13 @@ fn call_builtin(
         }
         id if id == BuiltinFn::Function as usize => new_function_constructor(runtime, args),
         id if id == BuiltinFn::RegExp as usize => construct_regexp(runtime, args),
-        id if id == BuiltinFn::AggregateError as usize => Ok(create_aggregate_error(runtime, args)),
+        id if id == BuiltinFn::AggregateError as usize => {
+            create_aggregate_error(runtime, args, state, ctx)
+        }
         id if is_error_builtin(id) => {
             // Error constructors also work as functions (same as new)
             #[allow(clippy::cast_possible_truncation)]
-            Ok(create_error_object(runtime, id, args))
+            create_error_object(runtime, id, args, state, ctx)
         }
         id if id == BuiltinFn::Symbol as usize => {
             // Spec §20.4.1.1 step 2: `description` is `ToString`-coerced,
@@ -18160,8 +18162,10 @@ fn new_builtin(
             set_builtin_proto(&mut obj, BuiltinFn::StringFn as usize, runtime);
             Ok(leak_object(runtime, obj))
         }
-        id if id == BuiltinFn::AggregateError as usize => Ok(create_aggregate_error(runtime, args)),
-        id if is_error_builtin(id) => Ok(create_error_object(runtime, id, args)),
+        id if id == BuiltinFn::AggregateError as usize => {
+            create_aggregate_error(runtime, args, state, ctx)
+        }
+        id if is_error_builtin(id) => create_error_object(runtime, id, args, state, ctx),
         id if id == BuiltinFn::Symbol as usize => {
             Err(JsError::Type("Symbol is not a constructor".into()))
         }
@@ -21388,17 +21392,20 @@ pub(crate) fn create_arguments_object(
 
 /// Create a JavaScript error object with a `$$error_type` tag, `name`, `message`, and `stack`
 /// properties.
-fn create_error_object(runtime: &mut JsRuntime, error_type_id: usize, args: &[JsValue]) -> JsValue {
+fn create_error_object(
+    runtime: &mut JsRuntime,
+    error_type_id: usize,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+) -> Result<JsValue, JsError> {
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_ERROR);
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let id_i32 = error_type_id as i32;
     obj.set_property_by_name("$$error_type".to_owned(), JsValue::new_int(id_i32));
-    // Set the name property
     let name = error_builtin_name(error_type_id);
     obj.set_property_by_name("name".to_owned(), make_string_value(name));
-    // Set constructor to the builtin error constructor so that
-    // `(new TypeError()).constructor === TypeError` holds.
     let marker = BUILTIN_FN_MARKER + error_type_id;
     #[allow(clippy::cast_possible_truncation)]
     let ctor = JsValue::new_ptr(JsTag::FunctionBytecode, marker as *mut u8);
@@ -21409,59 +21416,100 @@ fn create_error_object(runtime: &mut JsRuntime, error_type_id: usize, args: &[Js
             PropertyFlags::WRITABLE.bits() | PropertyFlags::CONFIGURABLE.bits(),
         ),
     );
+    // Spec §20.5.1.1: `message` runs through ToString, so user
+    // `toString` / `Symbol.toPrimitive` errors propagate before the cause
+    // step.
     let mut msg_str = String::new();
     if let Some(msg) = args.first()
         && !msg.is_undefined()
     {
-        msg_str = if msg.is_string() {
-            value_to_string(*msg)
-        } else {
-            to_string(*msg)
-        };
+        msg_str = js_to_string(*msg, state, ctx, runtime)?;
         obj.set_property_by_name("message".to_owned(), make_string_value(&msg_str));
     }
     // InstallErrorCause per §20.5.8.1: only if options is an Object AND
     // HasProperty(options, "cause") is true; then create a non-enumerable
     // data property `{writable:true, enumerable:false, configurable:true}`.
-    if let Some(options) = args.get(1)
+    // Uses HasProperty + Get (accessor-aware), so proxy traps observe the
+    // lookup and accessor getters on `cause` run.
+    if let Some(&options) = args.get(1)
         && options.is_object()
-        && let Some(opt_ptr) = options.as_ptr()
     {
+        let opt_ptr = options.as_ptr().expect("options has_ptr");
         let opt_obj: &JsObject = unsafe { &*opt_ptr.cast::<JsObject>() };
-        if opt_obj.has_property_by_name("cause") {
-            let cause = opt_obj
-                .get_property_by_name("cause")
-                .unwrap_or(JsValue::UNDEFINED);
+        let has_cause = if is_proxy(options) {
+            proxy_has(options, "cause", state, ctx, runtime)?
+        } else {
+            opt_obj.has_property_by_name("cause")
+        };
+        if has_cause {
+            let cause = if is_proxy(options) {
+                proxy_get(options, "cause", options, state, ctx, runtime)?
+            } else {
+                get_object_property_with_accessors(opt_obj, options, "cause", state, ctx, runtime)?
+            };
             let cause_flags = PropertyFlags::from_raw(
                 PropertyFlags::WRITABLE.bits() | PropertyFlags::CONFIGURABLE.bits(),
             );
             obj.set_property_with_flags("cause".to_owned(), cause, cause_flags);
         }
     }
-    // Set a stack property (simple string for compatibility)
     let stack_str = if msg_str.is_empty() {
         format!("{name}\n    at <anonymous>:0:0")
     } else {
         format!("{name}: {msg_str}\n    at <anonymous>:0:0")
     };
     obj.set_property_by_name("stack".to_owned(), make_string_value(&stack_str));
-    // Set the prototype so `instanceof TypeError` etc. works.
     set_builtin_proto(&mut obj, error_type_id, runtime);
-    leak_object(runtime, obj)
+    Ok(leak_object(runtime, obj))
 }
 
 /// Create an `AggregateError` object: `AggregateError(errors, message)`.
-fn create_aggregate_error(runtime: &mut JsRuntime, args: &[JsValue]) -> JsValue {
+/// Internal AggregateError builder used by Promise.any (no user-visible
+/// ToString / cause semantics — already have a prepared errors array and
+/// a static message).
+fn create_aggregate_error_internal(
+    runtime: &mut JsRuntime,
+    errors_arr: JsValue,
+    message: &str,
+) -> JsValue {
+    let err_val =
+        create_error_object_internal(runtime, BuiltinFn::AggregateError as usize, message);
+    if let Some(ptr) = err_val.as_ptr() {
+        let err_obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+        err_obj.set_property_by_name("errors".to_owned(), errors_arr);
+    }
+    err_val
+}
+
+fn create_aggregate_error(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+) -> Result<JsValue, JsError> {
     let errors_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let message_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
 
-    // Create the base error object with message (second arg)
+    // Create the base error object with message (second arg). Pass the
+    // second (options) arg through to honor InstallErrorCause with the
+    // third positional argument.
     let msg_args = if message_arg.is_undefined() {
         Vec::new()
     } else {
-        vec![message_arg]
+        let third = args.get(2).copied().unwrap_or(JsValue::UNDEFINED);
+        if third.is_undefined() {
+            vec![message_arg]
+        } else {
+            vec![message_arg, third]
+        }
     };
-    let err_val = create_error_object(runtime, BuiltinFn::AggregateError as usize, &msg_args);
+    let err_val = create_error_object(
+        runtime,
+        BuiltinFn::AggregateError as usize,
+        &msg_args,
+        state,
+        ctx,
+    )?;
 
     // Set the `errors` property from the first argument
     if let Some(ptr) = err_val.as_ptr() {
@@ -21480,7 +21528,7 @@ fn create_aggregate_error(runtime: &mut JsRuntime, args: &[JsValue]) -> JsValue 
         }
     }
 
-    err_val
+    Ok(err_val)
 }
 
 /// Get the JavaScript name string for an error builtin id.
@@ -21509,8 +21557,48 @@ fn js_error_to_value(runtime: &mut JsRuntime, err: &JsError) -> JsValue {
         JsError::Exception => return JsValue::UNDEFINED,
         _ => (BuiltinFn::Error as usize, err.to_string()),
     };
-    let msg_val = make_string_value(&message);
-    create_error_object(runtime, error_type_id, &[msg_val])
+    // The message is already a Rust String, so no ToString coercion is
+    // required. Use the internal helper that skips user-visible ToString
+    // / cause handling to avoid re-entering the VM from a catch handler.
+    create_error_object_internal(runtime, error_type_id, &message)
+}
+
+/// Build an error object with a pre-computed message. Used by internal
+/// sites (JS-error conversion, TypeError from abstract ops) that already
+/// know the final message and don't want to trigger user-visible ToString.
+fn create_error_object_internal(
+    runtime: &mut JsRuntime,
+    error_type_id: usize,
+    message: &str,
+) -> JsValue {
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_ERROR);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let id_i32 = error_type_id as i32;
+    obj.set_property_by_name("$$error_type".to_owned(), JsValue::new_int(id_i32));
+    let name = error_builtin_name(error_type_id);
+    obj.set_property_by_name("name".to_owned(), make_string_value(name));
+    let marker = BUILTIN_FN_MARKER + error_type_id;
+    #[allow(clippy::cast_possible_truncation)]
+    let ctor = JsValue::new_ptr(JsTag::FunctionBytecode, marker as *mut u8);
+    obj.set_property_with_flags(
+        "constructor".to_owned(),
+        ctor,
+        PropertyFlags::from_raw(
+            PropertyFlags::WRITABLE.bits() | PropertyFlags::CONFIGURABLE.bits(),
+        ),
+    );
+    if !message.is_empty() {
+        obj.set_property_by_name("message".to_owned(), make_string_value(message));
+    }
+    let stack_str = if message.is_empty() {
+        format!("{name}\n    at <anonymous>:0:0")
+    } else {
+        format!("{name}: {message}\n    at <anonymous>:0:0")
+    };
+    obj.set_property_by_name("stack".to_owned(), make_string_value(&stack_str));
+    set_builtin_proto(&mut obj, error_type_id, runtime);
+    leak_object(runtime, obj)
 }
 
 fn exec_call_new(
@@ -23025,8 +23113,11 @@ fn promise_settle(runtime: &mut JsRuntime, promise: JsValue, value: JsValue, is_
 fn promise_resolve(runtime: &mut JsRuntime, promise: JsValue, value: JsValue) {
     // Self-resolution is a TypeError per spec §27.2.1.3.2 step 6.
     if value.is_object() && value == promise {
-        let msg = make_string_value("Chaining cycle detected for promise");
-        let err = create_error_object(runtime, BuiltinFn::TypeError as usize, &[msg]);
+        let err = create_error_object_internal(
+            runtime,
+            BuiltinFn::TypeError as usize,
+            "Chaining cycle detected for promise",
+        );
         promise_settle(runtime, promise, err, false);
         return;
     }
@@ -23714,7 +23805,12 @@ fn promise_combinator(
                             let errs = c.errors[..n].to_vec();
                             let errors_arr = create_array_from_values(runtime, &errs);
                             let msg = methods::make_string_value("All promises were rejected");
-                            let agg_err = create_aggregate_error(runtime, &[errors_arr, msg]);
+                            let agg_err = create_aggregate_error_internal(
+                                runtime,
+                                errors_arr,
+                                "All promises were rejected",
+                            );
+                            let _ = msg;
                             (None, Some((c.reject_fn, agg_err)), c.refcount == 0)
                         }
                         AllKind::Race => (None, None, c.refcount == 0),
@@ -24106,7 +24202,12 @@ fn combinator_coord_update(
                         coord.settled = true;
                         let errors_arr = create_array_from_values(runtime, &errs);
                         let msg = methods::make_string_value("All promises were rejected");
-                        let agg_err = create_aggregate_error(runtime, &[errors_arr, msg]);
+                        let agg_err = create_aggregate_error_internal(
+                            runtime,
+                            errors_arr,
+                            "All promises were rejected",
+                        );
+                        let _ = msg;
                         (None, Some((coord.reject_fn, agg_err)))
                     } else {
                         (None, None)
