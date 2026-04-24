@@ -7598,7 +7598,13 @@ fn dispatch_method(
             Ok(JsValue::new_float64(crate::date::parse_date_string(&s)))
         }
         MethodId::DateUTC => {
-            let nums: Vec<f64> = args.iter().map(|a| to_number(*a)).collect();
+            // Spec §21.4.3.4: each component runs ToNumber IN ORDER so
+            // user valueOf / Symbol.toPrimitive side effects are
+            // observable and abrupt completions propagate eagerly.
+            let mut nums = Vec::with_capacity(args.len());
+            for a in args {
+                nums.push(js_to_number(*a, state, ctx, runtime)?);
+            }
             Ok(JsValue::new_float64(crate::date::construct_utc(&nums)))
         }
         // Date instance getters (local)
