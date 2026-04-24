@@ -26447,16 +26447,23 @@ fn dispatch_set_foreach(
 ) -> Result<JsValue, JsError> {
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let entries = require_set_entries(receiver)?;
     if !is_callable(callback) {
         return Err(JsError::Type("callback is not a function".to_owned()));
     }
-    let len = get_array_length(entries);
-    for i in 0..len {
+    // Spec §24.2.3.6: walk the live entries list — values added during the
+    // callback must be visited; deleted-then-readded values may be revisited.
+    let mut i: i32 = 0;
+    loop {
+        let entries = require_set_entries(receiver)?;
+        let len = get_array_length(entries);
+        if i >= len {
+            break;
+        }
         let v = entries
             .get_own_property_by_name(&i.to_string())
             .unwrap_or(JsValue::UNDEFINED);
         call_js_function_with_this(callback, this_arg, &[v, v, receiver], state, ctx, runtime)?;
+        i += 1;
     }
     Ok(JsValue::UNDEFINED)
 }
