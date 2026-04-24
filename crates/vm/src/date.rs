@@ -348,9 +348,16 @@ pub fn set_fields(
     is_local: bool,
     args: &[f64],
 ) -> f64 {
+    // setFullYear (first_field == 0) is unique in spec §21.4.4.21:
+    //   "If t is NaN, let t be +0; otherwise let t be LocalTime(t)."
+    // The fallback +0 is *NOT* run through LocalTime, so reading
+    // MonthFromTime / DateFromTime / etc. from it should treat the
+    // value as UTC (is_local=false). Other setters propagate NaN.
+    let nan_to_epoch = first_field == 0 && tv.is_nan();
+    let effective_tv = if nan_to_epoch { 0.0 } else { tv };
+    let read_local = if nan_to_epoch { false } else { is_local };
     let mut fields = [0.0; 9];
-    let force = first_field == 0; // setFullYear forces field init even for NaN
-    let valid = get_date_fields(tv, &mut fields, is_local, force);
+    let valid = get_date_fields(effective_tv, &mut fields, read_local, false);
 
     let n = args.len().min(end_field - first_field);
     let mut all_finite = valid;
