@@ -17110,6 +17110,12 @@ fn dispatch_number_to_fixed(
     // rather than `"-0.000..."` (spec §21.1.3.3 derives the sign from
     // `x < 0`, which is `false` for `-0`).
     let num = if num == 0.0 { 0.0 } else { num };
+    // §21.1.3.3 step 9: if |x| ≥ 10^21, return ToString(x) — use the
+    // engine's standard Number-to-String algorithm to get the shortest
+    // round-tripping representation (e.g. "1e+21").
+    if num.abs() >= 1e21 {
+        return Ok(make_string_value(&number_to_display_string(num)));
+    }
     let result = format!("{num:.digits$}");
     Ok(make_string_value(&result))
 }
