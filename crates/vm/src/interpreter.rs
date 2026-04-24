@@ -6914,7 +6914,23 @@ fn dispatch_method(
     // prototype algorithms is `Let S = ? ToString(thisValue)`.  We call the
     // JS `toString` / `valueOf` methods so user-defined coercions take effect.
     // Symbols throw TypeError (ToString rejects symbols).
-    let receiver = if is_string_method(method_id) && !receiver.is_string() {
+    //
+    // Exception: methods whose spec starts with `RequireObjectCoercible(this)`
+    // followed by a per-argument protocol check BEFORE `ToString(this)` —
+    // `replace`, `replaceAll`, `match`, `matchAll`, `search`, `split` — must
+    // defer the string coercion, so any abrupt completion from the argument
+    // path propagates without triggering `this.toString()`. Those dispatch
+    // handlers coerce the receiver themselves.
+    let defers_tostring = matches!(
+        method_id,
+        MethodId::StringReplace
+            | MethodId::StringReplaceAll
+            | MethodId::StringMatch
+            | MethodId::StringMatchAll
+            | MethodId::StringSearch
+            | MethodId::StringSplit
+    );
+    let receiver = if is_string_method(method_id) && !receiver.is_string() && !defers_tostring {
         if receiver.tag() == JsTag::Symbol as i32 {
             return Err(JsError::Type(
                 "Cannot convert a Symbol value to a string".into(),
@@ -6929,6 +6945,13 @@ fn dispatch_method(
     } else {
         receiver
     };
+    // For the deferred-ToString methods, still reject null/undefined early
+    // (RequireObjectCoercible).
+    if defers_tostring && receiver.is_null_or_undefined() {
+        return Err(JsError::Type(
+            "String.prototype method called on null or undefined".into(),
+        ));
+    }
 
     match method_id {
         MethodId::ToString => dispatch_to_string(receiver),
@@ -12259,23 +12282,29 @@ fn dispatch_string_split(
     state: &mut VmState<'_>,
     ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
-    let s = get_receiver_string(receiver);
     let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let limit_arg = args.get(1).copied();
 
-    // Spec §22.1.3.22 step 2: call regexp[@@split] if present.
-    let receiver_str = make_string_value(&s);
-    if let Some(ret) = try_regex_protocol_on_arg(
-        arg0,
-        receiver_str,
-        SYM_SPLIT,
-        limit_arg,
-        state,
-        ctx,
-        runtime,
-    )? {
-        return Ok(ret);
+    // Spec §22.1.3.22 step 2: call regexp[@@split] if present. This runs
+    // BEFORE `ToString(this)`, so a receiver-without-string-value stays
+    // uncoerced on the fast path.
+    if arg0.is_object()
+        && let Some(method) = get_well_known_symbol_method(arg0, SYM_SPLIT, state, ctx, runtime)?
+    {
+        // Spec: pass O (uncoerced) and limit as-is (not ToUint32'd yet).
+        let call_limit = limit_arg.unwrap_or(JsValue::UNDEFINED);
+        return call_js_function_with_this(
+            method,
+            arg0,
+            &[receiver, call_limit],
+            state,
+            ctx,
+            runtime,
+        );
     }
+
+    // Spec step 3: ToString(this) — may run user `toString`.
+    let s = js_to_string(receiver, state, ctx, runtime)?;
     let limit: usize = match limit_arg {
         Some(v) if !v.is_undefined() => {
             // Per spec: ToUint32(limit). NaN -> 0, Infinity -> 0xFFFFFFFF.
@@ -12438,24 +12467,25 @@ fn dispatch_string_replace(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let s = get_receiver_string(receiver);
     let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let replace_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let replace_is_fn = is_callable(replace_arg);
 
-    // Spec §22.1.3.18 step 2: call regexp[@@replace] if present.
-    let receiver_str = make_string_value(&s);
-    if let Some(ret) = try_regex_protocol_on_arg(
-        arg0,
-        receiver_str,
-        SYM_REPLACE,
-        Some(replace_arg),
-        state,
-        ctx,
-        runtime,
-    )? {
-        return Ok(ret);
+    // Spec §22.1.3.18 step 2: call regexp[@@replace] before ToString(this).
+    if arg0.is_object()
+        && let Some(method) = get_well_known_symbol_method(arg0, SYM_REPLACE, state, ctx, runtime)?
+    {
+        return call_js_function_with_this(
+            method,
+            arg0,
+            &[receiver, replace_arg],
+            state,
+            ctx,
+            runtime,
+        );
     }
+
+    let s = js_to_string(receiver, state, ctx, runtime)?;
 
     // Check if arg is a RegExp object.
     if arg0.is_object()
@@ -12872,38 +12902,56 @@ fn dispatch_string_replace_all(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let s = get_receiver_string(receiver);
     let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let replace_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let replace_is_fn = is_callable(replace_arg);
 
-    // Per spec step 2: If searchValue is a RegExp, it must have the global flag
+    // Spec §22.1.3.19 step 2: if searchValue is a RegExp, require a "g"
+    // flag BEFORE anything else runs — read via `searchValue.flags` so a
+    // user-overridden `flags` getter participates and abrupt completions
+    // propagate. Check runs before `ToString(this)` / `ToString(search)`.
     if arg0.is_object()
         && let Some(ptr) = arg0.as_ptr()
     {
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-        if let Some(compiled) = get_compiled_regexp(obj)
-            && !compiled.flags.global
-        {
-            return Err(JsError::Type(
-                "String.prototype.replaceAll called with a non-global RegExp argument".into(),
-            ));
+        // IsRegExp(arg0): true when arg0 has Symbol.match defined (its
+        // value is truthy), else based on internal slot. We check the
+        // common case: a RegExp-typed object (compiled marker) or one
+        // inheriting from RegExp.prototype.
+        let is_regexp_like =
+            get_compiled_regexp(obj).is_some() || obj.has_own_property_by_name("$$regexp_src");
+        if is_regexp_like {
+            let flags_val =
+                get_object_property_with_accessors(obj, arg0, "flags", state, ctx, runtime)?;
+            if flags_val.is_undefined() || flags_val.is_null() {
+                return Err(JsError::Type(
+                    "String.prototype.replaceAll called with a non-object flags".into(),
+                ));
+            }
+            let flags_str = js_to_string(flags_val, state, ctx, runtime)?;
+            if !flags_str.contains('g') {
+                return Err(JsError::Type(
+                    "String.prototype.replaceAll called with a non-global RegExp".into(),
+                ));
+            }
         }
     }
 
-    // Spec step 3-4: call regexp[@@replace] if present (matches Invoke path).
-    let receiver_str = make_string_value(&s);
-    if let Some(ret) = try_regex_protocol_on_arg(
-        arg0,
-        receiver_str,
-        SYM_REPLACE,
-        Some(replace_arg),
-        state,
-        ctx,
-        runtime,
-    )? {
-        return Ok(ret);
+    // Spec step 3-4: call regexp[@@replace] before ToString(this).
+    if arg0.is_object()
+        && let Some(method) = get_well_known_symbol_method(arg0, SYM_REPLACE, state, ctx, runtime)?
+    {
+        return call_js_function_with_this(
+            method,
+            arg0,
+            &[receiver, replace_arg],
+            state,
+            ctx,
+            runtime,
+        );
     }
+
+    let s = js_to_string(receiver, state, ctx, runtime)?;
 
     if arg0.is_object()
         && let Some(ptr) = arg0.as_ptr()
@@ -13192,16 +13240,16 @@ fn dispatch_string_search(
     receiver: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, JsError> {
-    let s = get_receiver_string(receiver);
     let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
 
-    // Spec §22.1.3.14 step 2: call regexp[@@search] if present.
-    let receiver_str = make_string_value(&s);
-    if let Some(ret) =
-        try_regex_protocol_on_arg(arg0, receiver_str, SYM_SEARCH, None, state, ctx, runtime)?
+    // Spec §22.1.3.14 step 2: call regexp[@@search] before ToString(this).
+    if arg0.is_object()
+        && let Some(method) = get_well_known_symbol_method(arg0, SYM_SEARCH, state, ctx, runtime)?
     {
-        return Ok(ret);
+        return call_js_function_with_this(method, arg0, &[receiver], state, ctx, runtime);
     }
+
+    let s = js_to_string(receiver, state, ctx, runtime)?;
 
     // Check if arg is a RegExp object.
     if arg0.is_object()
@@ -13264,34 +13312,6 @@ fn get_well_known_symbol_method(
 }
 
 /// Try the spec's "call `regexp[@@sym](receiver)`" path for
-/// `String.prototype.{match,replace,search,split,matchAll,replaceAll}`.
-/// Returns `Some(result)` if the symbol method was found and called;
-/// returns `Ok(None)` if the argument is not an object or has no such
-/// method (and caller should fall back to the legacy path).
-fn try_regex_protocol_on_arg(
-    arg: JsValue,
-    receiver_str: JsValue,
-    sym_id: u32,
-    extra_arg: Option<JsValue>,
-    state: &mut VmState<'_>,
-    ctx: &mut JsContext,
-    runtime: &mut JsRuntime,
-) -> Result<Option<JsValue>, JsError> {
-    if arg.is_undefined() || arg.is_null() {
-        return Ok(None);
-    }
-    let Some(method) = get_well_known_symbol_method(arg, sym_id, state, ctx, runtime)? else {
-        return Ok(None);
-    };
-    let mut call_args = Vec::with_capacity(2);
-    call_args.push(receiver_str);
-    if let Some(v) = extra_arg {
-        call_args.push(v);
-    }
-    let res = call_js_function_with_this(method, arg, &call_args, state, ctx, runtime)?;
-    Ok(Some(res))
-}
-
 fn dispatch_string_match(
     state: &mut VmState<'_>,
     ctx: &mut JsContext,
@@ -13299,16 +13319,16 @@ fn dispatch_string_match(
     receiver: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, JsError> {
-    let s = get_receiver_string(receiver);
     let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
 
-    // Spec §22.1.3.10 step 2: call regexp[@@match] if present.
-    let receiver_str = make_string_value(&s);
-    if let Some(ret) =
-        try_regex_protocol_on_arg(arg0, receiver_str, SYM_MATCH, None, state, ctx, runtime)?
+    // Spec §22.1.3.10 step 2: call regexp[@@match] before ToString(this).
+    if arg0.is_object()
+        && let Some(method) = get_well_known_symbol_method(arg0, SYM_MATCH, state, ctx, runtime)?
     {
-        return Ok(ret);
+        return call_js_function_with_this(method, arg0, &[receiver], state, ctx, runtime);
     }
+
+    let s = js_to_string(receiver, state, ctx, runtime)?;
 
     // Check if arg is a RegExp object.
     if arg0.is_object()
@@ -13421,30 +13441,43 @@ fn dispatch_string_match_all(
     receiver: JsValue,
     args: &[JsValue],
 ) -> Result<JsValue, JsError> {
-    let s = get_receiver_string(receiver);
     let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let receiver_str = make_string_value(&s);
 
-    // Spec step 2.a: if IsRegExp(regexp) and its flags lack "g", throw.
+    // Spec step 2.a: IsRegExp(regexp) with flags lacking "g" throws
+    // BEFORE ToString(this) / @@matchAll invocation.
     if arg0.is_object()
         && let Some(ptr) = arg0.as_ptr()
     {
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-        if let Some(compiled) = get_compiled_regexp(obj)
-            && !compiled.flags.global
-        {
-            return Err(JsError::Type(
-                "String.prototype.matchAll called with a non-global RegExp argument".into(),
-            ));
+        let is_regexp_like =
+            get_compiled_regexp(obj).is_some() || obj.has_own_property_by_name("$$regexp_src");
+        if is_regexp_like {
+            let flags_val =
+                get_object_property_with_accessors(obj, arg0, "flags", state, ctx, runtime)?;
+            if flags_val.is_undefined() || flags_val.is_null() {
+                return Err(JsError::Type(
+                    "String.prototype.matchAll called with a RegExp whose flags are null/undefined"
+                        .into(),
+                ));
+            }
+            let flags_str = js_to_string(flags_val, state, ctx, runtime)?;
+            if !flags_str.contains('g') {
+                return Err(JsError::Type(
+                    "String.prototype.matchAll called with a non-global RegExp".into(),
+                ));
+            }
         }
     }
 
-    // Spec step 2.b/c: regexp[@@matchAll] protocol.
-    if let Some(ret) =
-        try_regex_protocol_on_arg(arg0, receiver_str, SYM_MATCH_ALL, None, state, ctx, runtime)?
+    // Spec step 2.b/c: regexp[@@matchAll] protocol before ToString(this).
+    if arg0.is_object()
+        && let Some(method) =
+            get_well_known_symbol_method(arg0, SYM_MATCH_ALL, state, ctx, runtime)?
     {
-        return Ok(ret);
+        return call_js_function_with_this(method, arg0, &[receiver], state, ctx, runtime);
     }
+
+    let s = js_to_string(receiver, state, ctx, runtime)?;
 
     // Fallback: compile regexp as a global pattern and iterate matches.
     let pattern = if arg0.is_undefined() {
