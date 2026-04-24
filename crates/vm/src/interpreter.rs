@@ -17846,71 +17846,85 @@ fn create_regexp_object(
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_REGEXP);
 
-    // Store the compiled regexp as internal data.
+    // Store the compiled regexp as internal data. Hidden from
+    // enumeration / reflection (engine-private slots).
+    let internal = PropertyFlags::from_raw(0);
     let compiled_box = Box::new(compiled);
     let compiled_ptr = Box::into_raw(compiled_box) as usize;
-    obj.set_property_by_name(
+    obj.set_property_with_flags(
         "$$regexp_compiled".to_owned(),
         JsValue::new_int(compiled_ptr as i32),
+        internal,
     );
-    // Store the compiled ptr as two i32s to avoid truncation
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     {
-        obj.set_property_by_name(
+        obj.set_property_with_flags(
             "$$regexp_ptr_lo".to_owned(),
             JsValue::new_int((compiled_ptr & 0xFFFF_FFFF) as i32),
+            internal,
         );
-        obj.set_property_by_name(
+        obj.set_property_with_flags(
             "$$regexp_ptr_hi".to_owned(),
             JsValue::new_int(((compiled_ptr >> 32) & 0xFFFF_FFFF) as i32),
+            internal,
         );
     }
 
     // Per §22.2.3.2.4, RegExp instances record `source` as the
     // *escaped* representation of the original pattern so that
     // `eval('/' + regex.source + '/' + regex.flags)` reproduces the
-    // same matcher. Empty source → `"(?:)"`; unescaped `/` and line
-    // terminators get escaped here at construction time so downstream
-    // consumers (including the prototype accessor fast-path) see the
-    // spec-correct value with no extra work.
-    obj.set_property_by_name(
+    // same matcher. Per §22.2.4 these reflectors are NOT own
+    // properties on instances — in the spec they come from getter
+    // accessors on RegExp.prototype — so we install them as
+    // non-enumerable, non-configurable, non-writable own data
+    // properties that still satisfy the fast path without showing
+    // up in `Object.keys(regex)`.
+    let hidden = PropertyFlags::from_raw(0);
+    obj.set_property_with_flags(
         "source".to_owned(),
         make_string_value(&escape_regexp_pattern(source)),
+        hidden,
     );
-    obj.set_property_by_name("flags".to_owned(), make_string_value(flags_str));
-
-    // Individual flag properties.
-    obj.set_property_by_name(
+    obj.set_property_with_flags("flags".to_owned(), make_string_value(flags_str), hidden);
+    obj.set_property_with_flags(
         "global".to_owned(),
         JsValue::new_bool(flags_str.contains('g')),
+        hidden,
     );
-    obj.set_property_by_name(
+    obj.set_property_with_flags(
         "ignoreCase".to_owned(),
         JsValue::new_bool(flags_str.contains('i')),
+        hidden,
     );
-    obj.set_property_by_name(
+    obj.set_property_with_flags(
         "multiline".to_owned(),
         JsValue::new_bool(flags_str.contains('m')),
+        hidden,
     );
-    obj.set_property_by_name(
+    obj.set_property_with_flags(
         "dotAll".to_owned(),
         JsValue::new_bool(flags_str.contains('s')),
+        hidden,
     );
-    obj.set_property_by_name(
+    obj.set_property_with_flags(
         "unicode".to_owned(),
         JsValue::new_bool(flags_str.contains('u')),
+        hidden,
     );
-    obj.set_property_by_name(
+    obj.set_property_with_flags(
         "sticky".to_owned(),
         JsValue::new_bool(flags_str.contains('y')),
+        hidden,
     );
-    obj.set_property_by_name(
+    obj.set_property_with_flags(
         "hasIndices".to_owned(),
         JsValue::new_bool(flags_str.contains('d')),
+        hidden,
     );
-
-    // lastIndex is a writable data property, initialized to 0.
-    obj.set_property_by_name("lastIndex".to_owned(), JsValue::new_int(0));
+    // lastIndex is `{writable:true, enumerable:false, configurable:false}`
+    // per §22.2.5.1.
+    let last_idx_flags = PropertyFlags::from_raw(PropertyFlags::WRITABLE.bits());
+    obj.set_property_with_flags("lastIndex".to_owned(), JsValue::new_int(0), last_idx_flags);
 
     // Set [[Prototype]] to RegExp.prototype so that user-defined properties
     // on RegExp.prototype are visible to instances.
