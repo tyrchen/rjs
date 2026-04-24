@@ -8479,17 +8479,25 @@ fn create_list_from_array_like(
     if args_array.is_null_or_undefined() {
         return Ok(Vec::new());
     }
-    if !args_array.is_object() {
+    // Spec §7.3.18: Type(obj) must be Object. In rjs a `FunctionBytecode`
+    // value is also conceptually an Object (functions carry `length` /
+    // numeric-index slots on a materialized form), so materialize and
+    // iterate.
+    let obj_val = if args_array.is_object() {
+        args_array
+    } else if args_array.tag() == JsTag::FunctionBytecode as i32 {
+        materialize_func_as_object(args_array, state.globals, runtime)
+    } else {
         return Err(JsError::Type(
             "CreateListFromArrayLike called on non-object".into(),
         ));
-    }
-    let Some(ptr) = args_array.as_ptr() else {
+    };
+    let Some(ptr) = obj_val.as_ptr() else {
         return Ok(Vec::new());
     };
     // SAFETY: pointer obtained from an object value.
     let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-    collect_array_elements_with_accessors(obj, args_array, state, ctx, runtime)
+    collect_array_elements_with_accessors(obj, obj_val, state, ctx, runtime)
 }
 
 /// Relaxed variant of `CreateListFromArrayLike` used by the compiled-spread
