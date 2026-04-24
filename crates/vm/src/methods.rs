@@ -204,6 +204,10 @@ pub enum MethodId {
     IteratorFind = 880,
     /// Iterator.from(obj)
     IteratorFrom = 881,
+    /// `%IteratorHelperPrototype%.return()` — forwards to the underlying
+    /// iterator's `return` method once, marks the helper done, and
+    /// returns `{value: undefined, done: true}`.
+    IteratorHelperReturn = 884,
     /// Object.groupBy(iterable, fn)
     ObjectGroupBy = 882,
     /// Map.groupBy(iterable, fn)
@@ -669,6 +673,7 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::IteratorEvery => ("every", 1),
         MethodId::IteratorFind => ("find", 1),
         MethodId::IteratorFrom => ("from", 1),
+        MethodId::IteratorHelperReturn => ("return", 0),
         MethodId::ObjectGroupBy => ("groupBy", 2),
         MethodId::MapGroupBy => ("groupBy", 2),
         // Map instance methods
@@ -1310,6 +1315,7 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         881 => Some(MethodId::IteratorFrom),
         882 => Some(MethodId::ObjectGroupBy),
         883 => Some(MethodId::MapGroupBy),
+        884 => Some(MethodId::IteratorHelperReturn),
         // Newer (ES2025) static helpers
         900 => Some(MethodId::RegExpEscape),
         901 => Some(MethodId::JsonRawJSON),
@@ -1824,7 +1830,7 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
     if obj.has_own_property_by_name("$$iter_helper_kind") {
         match name {
             "next" => return Some(make_method_value(MethodId::IteratorNext)),
-            "return" => return Some(make_method_value(MethodId::GeneratorReturn)),
+            "return" => return Some(make_method_value(MethodId::IteratorHelperReturn)),
             "map" => return Some(make_method_value(MethodId::IteratorMap)),
             "filter" => return Some(make_method_value(MethodId::IteratorFilter)),
             "take" => return Some(make_method_value(MethodId::IteratorTake)),
