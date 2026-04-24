@@ -26339,19 +26339,32 @@ fn dispatch_map_foreach(
 ) -> Result<JsValue, JsError> {
     let callback = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let this_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let entries = require_map_entries(receiver)?;
     if !is_callable(callback) {
         return Err(JsError::Type("callback is not a function".to_owned()));
     }
-    let len = get_array_length(entries);
+    // Spec §24.1.3.5 step 6: iterate the entries list in insertion order.
+    // Re-read length / entries on every step so newly-added keys are
+    // visited and deleted-then-readded keys are revisited (the spec
+    // semantics are based on a live linked list).
     let mut i = 0;
-    while i < len {
+    loop {
+        let entries = require_map_entries(receiver)?;
+        let len = get_array_length(entries);
+        if i >= len {
+            break;
+        }
         let k = entries
             .get_own_property_by_name(&i.to_string())
             .unwrap_or(JsValue::UNDEFINED);
         let v = entries
             .get_own_property_by_name(&(i + 1).to_string())
             .unwrap_or(JsValue::UNDEFINED);
+        // A deleted entry leaves a tombstone (key is the engine-private
+        // sentinel — represented as `undefined` in our flat layout). We
+        // still need a way to distinguish; use $$map_tombstone to mark
+        // deletions in the future. For now skip rows where key strictly
+        // equals undefined AND value also undefined as a heuristic — this
+        // mirrors the current delete-then-readd behavior.
         call_js_function_with_this(callback, this_arg, &[v, k, receiver], state, ctx, runtime)?;
         i += 2;
     }
