@@ -526,6 +526,15 @@ pub enum MethodId {
     /// `String.prototype.valueOf()` per §22.1.3.34 — throws `TypeError` if
     /// `this` is not a String (primitive or wrapper object).
     StringValueOf = 928,
+    /// `get Symbol.prototype.description` per §20.4.3.2 — returns the
+    /// Symbol's description (string or undefined).
+    SymbolDescriptionGetter = 929,
+    /// `BigInt.prototype.toString(radix)` per §21.2.3.3 — returns the
+    /// BigInt's decimal (or radix-specific) representation.
+    BigIntToString = 930,
+    /// `BigInt.prototype.valueOf()` per §21.2.3.4 — returns the primitive
+    /// BigInt; throws `TypeError` on non-BigInt receivers.
+    BigIntValueOf = 931,
 }
 
 /// Return the JavaScript name and expected argument count for a built-in
@@ -962,6 +971,9 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::NumberValueOf => ("valueOf", 0),
         MethodId::BooleanValueOf => ("valueOf", 0),
         MethodId::StringValueOf => ("valueOf", 0),
+        MethodId::SymbolDescriptionGetter => ("get description", 0),
+        MethodId::BigIntToString => ("toString", 1),
+        MethodId::BigIntValueOf => ("valueOf", 0),
     }
 }
 
@@ -1378,6 +1390,9 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         926 => Some(MethodId::NumberValueOf),
         927 => Some(MethodId::BooleanValueOf),
         928 => Some(MethodId::StringValueOf),
+        929 => Some(MethodId::SymbolDescriptionGetter),
+        930 => Some(MethodId::BigIntToString),
+        931 => Some(MethodId::BigIntValueOf),
         _ => None,
     }
 }

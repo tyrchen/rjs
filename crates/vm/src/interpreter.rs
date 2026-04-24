@@ -2460,19 +2460,35 @@ fn exec_get_prop(
             "toString" => {
                 state
                     .stack
-                    .push(methods::make_method_value(MethodId::ToString));
+                    .push(methods::make_method_value(MethodId::BigIntToString));
             }
             "valueOf" => {
                 state
                     .stack
-                    .push(methods::make_method_value(MethodId::ValueOf));
+                    .push(methods::make_method_value(MethodId::BigIntValueOf));
             }
             "toLocaleString" => {
                 state
                     .stack
-                    .push(methods::make_method_value(MethodId::ToString));
+                    .push(methods::make_method_value(MethodId::BigIntToString));
             }
-            _ => state.stack.push(JsValue::UNDEFINED),
+            _ => {
+                // Fall through to BigInt.prototype for inherited members
+                let mut pushed = false;
+                if let Some(proto) =
+                    make_builtin_prototype_proxy(BuiltinFn::BigInt as usize, runtime)
+                    && let Some(ptr) = proto.as_ptr()
+                {
+                    let p: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+                    if let Some(v) = p.get_property_by_name(&name) {
+                        state.stack.push(v);
+                        pushed = true;
+                    }
+                }
+                if !pushed {
+                    state.stack.push(JsValue::UNDEFINED);
+                }
+            }
         }
     } else if obj_val.tag() == JsTag::Symbol as i32 {
         // Symbol property access: description, toString, valueOf
@@ -2498,7 +2514,30 @@ fn exec_get_prop(
                     .stack
                     .push(methods::make_method_value(MethodId::ValueOf));
             }
-            _ => state.stack.push(JsValue::UNDEFINED),
+            _ => {
+                // Fall through to Symbol.prototype for inherited members
+                // (e.g. `hasOwnProperty`, `toLocaleString`).
+                let mut pushed = false;
+                if let Some(proto) =
+                    make_builtin_prototype_proxy(BuiltinFn::Symbol as usize, runtime)
+                    && let Some(ptr) = proto.as_ptr()
+                {
+                    let p: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+                    if let Some(v) = p.get_property_by_name(&name) {
+                        state.stack.push(v);
+                        pushed = true;
+                    } else if let Some((getter, _)) = p.get_accessor(&name)
+                        && !getter.is_undefined()
+                    {
+                        let v = invoke_callable(getter, obj_val, &[], state, ctx, runtime)?;
+                        state.stack.push(v);
+                        pushed = true;
+                    }
+                }
+                if !pushed {
+                    state.stack.push(JsValue::UNDEFINED);
+                }
+            }
         }
     } else {
         state.stack.push(JsValue::UNDEFINED);
@@ -2959,6 +2998,7 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
         id if id == BuiltinFn::TypedArray as usize => Some("TypedArray"),
         id if id == BuiltinFn::Iterator as usize => Some("Iterator"),
         id if id == BuiltinFn::Symbol as usize => Some("Symbol"),
+        id if id == BuiltinFn::BigInt as usize => Some("BigInt"),
         _ => None,
     };
     if let Some(tag) = proto_to_string_tag {
@@ -2985,6 +3025,20 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
             methods::make_method_value(method_id),
             flags,
         );
+    }
+
+    // Install `Symbol.prototype.description` as a getter-only accessor per
+    // §20.4.3.2. The descriptor is `{enumerable:false, configurable:true}`
+    // with `set: undefined`.
+    if builtin_id == BuiltinFn::Symbol as usize {
+        let accessor_flags = rjs_core::PropertyFlags::from_raw(
+            rjs_core::PropertyFlags::CONFIGURABLE.bits() | rjs_core::PropertyFlags::GETSET.bits(),
+        );
+        obj.define_getter(
+            "description".to_owned(),
+            make_method_value(methods::MethodId::SymbolDescriptionGetter),
+        );
+        obj.set_property_flags("description".to_owned(), accessor_flags);
     }
 
     // Install Map/Set `.size` as an accessor on the prototype per spec.
@@ -3421,6 +3475,12 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
                 "transferToFixedLength",
                 MethodId::ArrayBufferTransferToFixedLength,
             ),
+        ]
+    } else if builtin_id == BuiltinFn::BigInt as usize {
+        &[
+            ("toString", MethodId::BigIntToString),
+            ("valueOf", MethodId::BigIntValueOf),
+            ("toLocaleString", MethodId::BigIntToString),
         ]
     } else {
         &[]
@@ -7690,8 +7750,8 @@ fn dispatch_method(
         MethodId::EncodeURI => dispatch_encode_uri(args),
         MethodId::DecodeURI => dispatch_decode_uri(args),
         // BigInt static methods
-        MethodId::BigIntAsUintN => dispatch_bigint_as_uint_n(args),
-        MethodId::BigIntAsIntN => dispatch_bigint_as_int_n(args),
+        MethodId::BigIntAsUintN => dispatch_bigint_as_uint_n(args, state, ctx, runtime),
+        MethodId::BigIntAsIntN => dispatch_bigint_as_int_n(args, state, ctx, runtime),
         // ArrayBuffer static methods
         MethodId::ArrayBufferIsView => dispatch_array_buffer_is_view(args),
         MethodId::RegExpTest => dispatch_regexp_test(receiver, args, state, ctx, runtime),
@@ -7799,7 +7859,111 @@ fn dispatch_method(
         MethodId::NumberValueOf => dispatch_number_value_of(receiver),
         MethodId::BooleanValueOf => dispatch_boolean_value_of(receiver),
         MethodId::StringValueOf => dispatch_string_value_of(receiver),
+        MethodId::SymbolDescriptionGetter => dispatch_symbol_description_getter(receiver),
+        MethodId::BigIntToString => dispatch_bigint_to_string(receiver, args),
+        MethodId::BigIntValueOf => dispatch_bigint_value_of(receiver),
     }
+}
+
+/// `BigInt.prototype.toString(radix)` per §21.2.3.3 — decimal or
+/// radix-specific string representation. Throws `TypeError` on non-BigInt
+/// receivers; `RangeError` if radix is not in `[2, 36]`.
+fn dispatch_bigint_to_string(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+    let v = this_bigint_value(receiver)?;
+    let radix = match args.first().copied() {
+        None => 10,
+        Some(v) if v.is_undefined() => 10,
+        Some(v) => {
+            let n = to_number(v);
+            if !n.is_finite() {
+                return Err(JsError::Range(
+                    "toString() radix must be between 2 and 36".into(),
+                ));
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let r = n as i32;
+            if !(2..=36).contains(&r) {
+                return Err(JsError::Range(
+                    "toString() radix must be between 2 and 36".into(),
+                ));
+            }
+            r as u32
+        }
+    };
+    if radix == 10 {
+        return Ok(make_string_value(&v.to_string()));
+    }
+    let negative = v < 0;
+    let mut abs = if negative { -v } else { v };
+    if abs == 0 {
+        return Ok(make_string_value("0"));
+    }
+    let mut digits = Vec::with_capacity(32);
+    while abs > 0 {
+        let d = (abs % i128::from(radix)) as u32;
+        abs /= i128::from(radix);
+        digits.push(char::from_digit(d, radix).unwrap_or('0'));
+    }
+    if negative {
+        digits.push('-');
+    }
+    let s: String = digits.into_iter().rev().collect();
+    Ok(make_string_value(&s))
+}
+
+/// `BigInt.prototype.valueOf()` per §21.2.3.4 — returns `thisBigIntValue(this)`.
+fn dispatch_bigint_value_of(receiver: JsValue) -> Result<JsValue, JsError> {
+    let v = this_bigint_value(receiver)?;
+    Ok(make_bigint_value(v))
+}
+
+/// `thisBigIntValue` per §21.2.3 — unwraps BigInt primitive or wrapper.
+fn this_bigint_value(receiver: JsValue) -> Result<i128, JsError> {
+    if receiver.is_big_int()
+        && let Some(v) = get_bigint_value(receiver)
+    {
+        return Ok(v);
+    }
+    if receiver.is_object()
+        && let Some(ptr) = receiver.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(prim) = obj.get_own_property_by_name("$$primitive_value")
+            && prim.is_big_int()
+            && let Some(v) = get_bigint_value(prim)
+        {
+            return Ok(v);
+        }
+    }
+    Err(JsError::Type(
+        "BigInt.prototype method requires that 'this' be a BigInt".into(),
+    ))
+}
+
+/// `get Symbol.prototype.description` per §20.4.3.2. Returns the symbol's
+/// description string (or `undefined` if none); throws `TypeError` for
+/// non-Symbol receivers.
+fn dispatch_symbol_description_getter(receiver: JsValue) -> Result<JsValue, JsError> {
+    if receiver.tag() == JsTag::Symbol as i32 {
+        return Ok(as_symbol(receiver)
+            .and_then(|s| s.description.clone())
+            .map_or(JsValue::UNDEFINED, |d| make_string_value(&d)));
+    }
+    if receiver.is_object()
+        && let Some(ptr) = receiver.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(prim) = obj.get_own_property_by_name("$$primitive_value")
+            && prim.tag() == JsTag::Symbol as i32
+        {
+            return Ok(as_symbol(prim)
+                .and_then(|s| s.description.clone())
+                .map_or(JsValue::UNDEFINED, |d| make_string_value(&d)));
+        }
+    }
+    Err(JsError::Type(
+        "Symbol.prototype.description requires that 'this' be a Symbol".into(),
+    ))
 }
 
 /// `Number.prototype.valueOf()` per §21.1.3.7 — returns `thisNumberValue(this)`.
@@ -9312,19 +9476,30 @@ fn build_named_group_indices_object(
 }
 
 /// `BigInt.asUintN(bits, bigint)` — wrap to unsigned N-bit value.
-fn dispatch_bigint_as_uint_n(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_bigint_as_uint_n(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let bits_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let bigint_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let bits = value_to_number(bits_val);
-    if !(0.0..=128.0).contains(&bits) || bits.fract() != 0.0 {
+    let bits = to_index(bits_val, state, ctx, runtime)?;
+    if bits > 128 {
         return Err(JsError::Range(
             "Invalid bit count for BigInt.asUintN".into(),
         ));
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let prim = if bigint_val.is_object() || bigint_val.tag() == JsTag::FunctionBytecode as i32 {
+        to_primitive_hint(bigint_val, "number", state, ctx, runtime)?
+    } else {
+        bigint_val
+    };
+    let bi = convert_to_bigint(prim)?;
+    let n =
+        get_bigint_value(bi).ok_or_else(|| JsError::Type("argument must be a BigInt".into()))?;
+    #[allow(clippy::cast_possible_truncation)]
     let bits = bits as u32;
-    let n = get_bigint_value(bigint_val)
-        .ok_or_else(|| JsError::Type("argument must be a BigInt".into()))?;
     if bits == 0 {
         return Ok(make_bigint_value(0));
     }
@@ -9336,17 +9511,29 @@ fn dispatch_bigint_as_uint_n(args: &[JsValue]) -> Result<JsValue, JsError> {
 }
 
 /// `BigInt.asIntN(bits, bigint)` — wrap to signed N-bit value.
-fn dispatch_bigint_as_int_n(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_bigint_as_int_n(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let bits_val = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let bigint_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
-    let bits = value_to_number(bits_val);
-    if !(0.0..=128.0).contains(&bits) || bits.fract() != 0.0 {
+    // Spec §21.2.2.1: bits = ? ToIndex(bits); bigint = ? ToBigInt(bigint).
+    let bits = to_index(bits_val, state, ctx, runtime)?;
+    if bits > 128 {
         return Err(JsError::Range("Invalid bit count for BigInt.asIntN".into()));
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let prim = if bigint_val.is_object() || bigint_val.tag() == JsTag::FunctionBytecode as i32 {
+        to_primitive_hint(bigint_val, "number", state, ctx, runtime)?
+    } else {
+        bigint_val
+    };
+    let bi = convert_to_bigint(prim)?;
+    let n =
+        get_bigint_value(bi).ok_or_else(|| JsError::Type("argument must be a BigInt".into()))?;
+    #[allow(clippy::cast_possible_truncation)]
     let bits = bits as u32;
-    let n = get_bigint_value(bigint_val)
-        .ok_or_else(|| JsError::Type("argument must be a BigInt".into()))?;
     if bits == 0 {
         return Ok(make_bigint_value(0));
     }
@@ -9361,6 +9548,29 @@ fn dispatch_bigint_as_int_n(args: &[JsValue]) -> Result<JsValue, JsError> {
     } else {
         Ok(make_bigint_value(val))
     }
+}
+
+/// Spec `ToIndex(value)` §7.1.21 — non-negative integer index. Returns
+/// `RangeError` for negative / non-integer values; `TypeError` for
+/// Symbol/BigInt via ToNumber.
+fn to_index(
+    val: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<u64, JsError> {
+    if val.is_undefined() {
+        return Ok(0);
+    }
+    let n = js_to_number(val, state, ctx, runtime)?;
+    let int = if n.is_nan() { 0.0 } else { n.trunc() + 0.0 };
+    if !(0.0..=9_007_199_254_740_991.0).contains(&int) {
+        return Err(JsError::Range(
+            "Index out of bounds (0 ≤ idx ≤ 2^53 - 1)".into(),
+        ));
+    }
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    Ok(int as u64)
 }
 
 fn dispatch_json_parse(
@@ -17206,7 +17416,16 @@ fn call_builtin(
             let ptr = Box::into_raw(sym).cast::<u8>();
             Ok(JsValue::new_ptr(JsTag::Symbol, ptr))
         }
-        id if id == BuiltinFn::BigInt as usize => convert_to_bigint(arg0),
+        id if id == BuiltinFn::BigInt as usize => {
+            // Spec §21.2.1.1: ToPrimitive(value, "number") first; then call
+            // convert_to_bigint on the resulting primitive.
+            let prim = if arg0.is_object() || arg0.tag() == JsTag::FunctionBytecode as i32 {
+                to_primitive_hint(arg0, "number", state, ctx, runtime)?
+            } else {
+                arg0
+            };
+            convert_to_bigint(prim)
+        }
         id if id == BuiltinFn::Date as usize => {
             // Date() called without new: return string like new Date().toString()
             let tv = crate::date::date_now();
