@@ -3280,6 +3280,8 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
             ("search", MethodId::StringSearch),
             ("match", MethodId::StringMatch),
             ("matchAll", MethodId::StringMatchAll),
+            ("isWellFormed", MethodId::StringIsWellFormed),
+            ("toWellFormed", MethodId::StringToWellFormed),
             ("normalize", MethodId::StringNormalize),
             ("codePointAt", MethodId::StringCodePointAt),
             ("localeCompare", MethodId::StringLocaleCompare),
@@ -6819,6 +6821,8 @@ fn is_string_method(m: MethodId) -> bool {
             | MethodId::StringSearch
             | MethodId::StringMatch
             | MethodId::StringMatchAll
+            | MethodId::StringIsWellFormed
+            | MethodId::StringToWellFormed
             | MethodId::StringNormalize
             | MethodId::StringCodePointAt
     )
@@ -7022,6 +7026,8 @@ fn dispatch_method(
         MethodId::StringSearch => dispatch_string_search(state, ctx, runtime, receiver, args),
         MethodId::StringMatch => dispatch_string_match(state, ctx, runtime, receiver, args),
         MethodId::StringMatchAll => dispatch_string_match_all(state, ctx, runtime, receiver, args),
+        MethodId::StringIsWellFormed => dispatch_string_is_well_formed(receiver),
+        MethodId::StringToWellFormed => dispatch_string_to_well_formed(receiver),
         MethodId::StringNormalize => dispatch_string_normalize(receiver),
         MethodId::StringCodePointAt => {
             dispatch_string_code_point_at(receiver, args, state, ctx, runtime)
@@ -8795,19 +8801,16 @@ fn dispatch_regexp_symbol_split(
     let mut last_end = 0usize;
     let mut pos = 0usize;
 
-    while pos <= input.len() {
+    // Spec §22.2.7.19 step 20: loop while q < size.
+    while pos < input.len() {
         let m = rjs_regexp::exec(compiled, &input, pos);
         if !m.matched {
             break;
         }
         if let Some(Some((s, e))) = m.captures.first() {
             if *e == last_end && *s == last_end {
-                // Zero-width match at same position, advance
-                if pos < input.len() {
-                    pos += input[pos..].chars().next().map_or(1, char::len_utf8);
-                } else {
-                    break;
-                }
+                // e === p: advance q without splitting.
+                pos += input[pos..].chars().next().map_or(1, char::len_utf8);
                 continue;
             }
             results.push(make_string_value(&input[last_end..*s]));
@@ -8830,6 +8833,8 @@ fn dispatch_regexp_symbol_split(
             break;
         }
     }
+    // Spec step 21-22: push substring(p, size) — the trailing piece from
+    // the last successful split boundary to the end of the input.
     results.push(make_string_value(&input[last_end..]));
     Ok(build_array_from_vec(runtime, &results))
 }
@@ -12164,15 +12169,18 @@ fn dispatch_string_slice(
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let len = chars.len() as i32;
 
-    let start_raw = if let Some(&v) = args.first() {
-        js_to_number(v, state, ctx, runtime)?
-    } else {
+    // Spec: undefined start/end are treated as 0 / len respectively.
+    let start_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let end_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let start_raw = if start_arg.is_undefined() {
         0.0
-    };
-    let end_raw = if let Some(&v) = args.get(1) {
-        js_to_number(v, state, ctx, runtime)?
     } else {
+        js_to_number(start_arg, state, ctx, runtime)?
+    };
+    let end_raw = if end_arg.is_undefined() {
         f64::from(len)
+    } else {
+        js_to_number(end_arg, state, ctx, runtime)?
     };
 
     let start = normalize_array_index(start_raw, len);
@@ -12197,15 +12205,23 @@ fn dispatch_string_substring(
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let len = chars.len() as i32;
 
-    let start_raw = if let Some(&v) = args.first() {
-        js_to_number(v, state, ctx, runtime)?
-    } else {
+    // Spec §22.1.3.22: an omitted or explicitly undefined `start` is 0,
+    // an omitted or explicitly undefined `end` is `len`. Non-undefined
+    // values are coerced via ToIntegerOrInfinity (which accepts NaN ->
+    // 0 *after* clamping, i.e. treat NaN as 0).
+    let start_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let end_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let start_raw = if start_arg.is_undefined() {
         0.0
-    };
-    let end_raw = if let Some(&v) = args.get(1) {
-        js_to_number(v, state, ctx, runtime)?
     } else {
+        let n = js_to_number(start_arg, state, ctx, runtime)?;
+        if n.is_nan() { 0.0 } else { n }
+    };
+    let end_raw = if end_arg.is_undefined() {
         f64::from(len)
+    } else {
+        let n = js_to_number(end_arg, state, ctx, runtime)?;
+        if n.is_nan() { 0.0 } else { n }
     };
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -12309,7 +12325,14 @@ fn dispatch_string_split(
         ));
     }
 
-    let sep = value_to_string(arg0);
+    // Per spec `ToString(separator)` — honour user-defined toString/
+    // @@toPrimitive instead of relying on `value_to_string`'s fast-path.
+    let sep = if arg0.is_object() {
+        let prim = to_primitive_hint(arg0, "string", state, ctx, runtime)?;
+        value_to_string(prim)
+    } else {
+        value_to_string(arg0)
+    };
     let parts: Vec<JsValue> = if limit == 0 {
         Vec::new()
     } else if sep.is_empty() {
@@ -12990,7 +13013,7 @@ fn dispatch_string_replace_all(
                 result.push_str(&value_to_string(ret));
             }
         } else {
-            let repl_str = value_to_string(replace_arg);
+            let repl_str = js_to_string(replace_arg, state, ctx, runtime)?;
             let sub = get_substitution(&repl_str, &s, 0, &search);
             result.push_str(&sub);
             for (i, ch) in chars.iter().enumerate() {
@@ -13001,6 +13024,14 @@ fn dispatch_string_replace_all(
         }
         return Ok(methods::make_string_value(&result));
     }
+    // Spec step 6: coerce replaceValue to string eagerly (once) when
+    // it is not callable, so that user-defined `toString` / @@toPrimitive
+    // side effects fire before any match is performed.
+    let repl_str_eager = if replace_is_fn {
+        None
+    } else {
+        Some(js_to_string(replace_arg, state, ctx, runtime)?)
+    };
     // Find all match positions, then build result
     let mut result = String::with_capacity(s.len());
     let mut last_end = 0;
@@ -13021,10 +13052,10 @@ fn dispatch_string_replace_all(
                 ctx,
                 runtime,
             )?;
-            result.push_str(&value_to_string(ret));
+            result.push_str(&js_to_string(ret, state, ctx, runtime)?);
         } else {
-            let repl_str = value_to_string(replace_arg);
-            let sub = get_substitution(&repl_str, &s, match_pos, &search);
+            let repl_str = repl_str_eager.as_deref().unwrap_or("");
+            let sub = get_substitution(repl_str, &s, match_pos, &search);
             result.push_str(&sub);
         }
         last_end = match_pos + search.len();
@@ -13353,6 +13384,36 @@ fn dispatch_string_match(
 fn dispatch_string_normalize(receiver: JsValue) -> Result<JsValue, JsError> {
     // Return self — full Unicode normalization would require a dependency.
     // NFC is the most common form, and most strings are already NFC.
+    let s = get_receiver_string(receiver);
+    Ok(methods::make_string_value(&s))
+}
+
+/// `String.prototype.isWellFormed()` (ES2024) — returns true iff the
+/// string is well-formed UTF-16 (i.e. has no unpaired surrogates).
+///
+/// rjs stores strings as UTF-8 (where every code unit is part of a valid
+/// code point), so by construction the string is always well-formed —
+/// unpaired surrogates cannot be represented.
+fn dispatch_string_is_well_formed(receiver: JsValue) -> Result<JsValue, JsError> {
+    if receiver.is_null_or_undefined() {
+        return Err(JsError::Type(
+            "String.prototype.isWellFormed called on null or undefined".into(),
+        ));
+    }
+    let _ = get_receiver_string(receiver);
+    Ok(JsValue::TRUE)
+}
+
+/// `String.prototype.toWellFormed()` (ES2024) — returns a copy with
+/// unpaired surrogates replaced by U+FFFD. In rjs's UTF-8 world the
+/// string is always well-formed, so this is effectively
+/// `ToString(this)`.
+fn dispatch_string_to_well_formed(receiver: JsValue) -> Result<JsValue, JsError> {
+    if receiver.is_null_or_undefined() {
+        return Err(JsError::Type(
+            "String.prototype.toWellFormed called on null or undefined".into(),
+        ));
+    }
     let s = get_receiver_string(receiver);
     Ok(methods::make_string_value(&s))
 }
