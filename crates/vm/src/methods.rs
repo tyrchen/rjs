@@ -535,6 +535,10 @@ pub enum MethodId {
     /// `BigInt.prototype.valueOf()` per §21.2.3.4 — returns the primitive
     /// BigInt; throws `TypeError` on non-BigInt receivers.
     BigIntValueOf = 931,
+    /// `get %TypedArray%.prototype[@@toStringTag]` per §23.2.3.32 —
+    /// returns the typed-array kind name ("Int8Array", "Uint8Array", ...)
+    /// or `undefined` when the receiver lacks a `[[TypedArrayName]]` slot.
+    TypedArrayToStringTagGetter = 932,
 }
 
 /// Return the JavaScript name and expected argument count for a built-in
@@ -974,6 +978,7 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::SymbolDescriptionGetter => ("get description", 0),
         MethodId::BigIntToString => ("toString", 1),
         MethodId::BigIntValueOf => ("valueOf", 0),
+        MethodId::TypedArrayToStringTagGetter => ("get [Symbol.toStringTag]", 0),
     }
 }
 
@@ -1393,6 +1398,7 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         929 => Some(MethodId::SymbolDescriptionGetter),
         930 => Some(MethodId::BigIntToString),
         931 => Some(MethodId::BigIntValueOf),
+        932 => Some(MethodId::TypedArrayToStringTagGetter),
         _ => None,
     }
 }

@@ -2995,7 +2995,6 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
         id if id == BuiltinFn::Promise as usize => Some("Promise"),
         id if id == BuiltinFn::ArrayBuffer as usize => Some("ArrayBuffer"),
         id if id == BuiltinFn::DataView as usize => Some("DataView"),
-        id if id == BuiltinFn::TypedArray as usize => Some("TypedArray"),
         id if id == BuiltinFn::Iterator as usize => Some("Iterator"),
         id if id == BuiltinFn::Symbol as usize => Some("Symbol"),
         id if id == BuiltinFn::BigInt as usize => Some("BigInt"),
@@ -3009,6 +3008,21 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
             make_string_value(tag),
             tag_flags,
         );
+    }
+    // `%TypedArray%.prototype[@@toStringTag]` per §23.2.3.32 is a
+    // getter-only accessor that reads the receiver's typed-array kind,
+    // returning `undefined` for receivers without a `[[TypedArrayName]]`
+    // slot. This is distinct from the data-property tag used by other
+    // built-ins.
+    if builtin_id == BuiltinFn::TypedArray as usize {
+        let accessor_flags = rjs_core::PropertyFlags::from_raw(
+            rjs_core::PropertyFlags::CONFIGURABLE.bits() | rjs_core::PropertyFlags::GETSET.bits(),
+        );
+        obj.define_getter(
+            format!("@@symbol_{SYM_TO_STRING_TAG}"),
+            make_method_value(methods::MethodId::TypedArrayToStringTagGetter),
+        );
+        obj.set_property_flags(format!("@@symbol_{SYM_TO_STRING_TAG}"), accessor_flags);
     }
     // Install `[@@toPrimitive]` on `Symbol.prototype` and `Date.prototype`
     // per spec §20.4.3.5 / §21.4.4.45. The descriptor is
@@ -7862,7 +7876,25 @@ fn dispatch_method(
         MethodId::SymbolDescriptionGetter => dispatch_symbol_description_getter(receiver),
         MethodId::BigIntToString => dispatch_bigint_to_string(receiver, args),
         MethodId::BigIntValueOf => dispatch_bigint_value_of(receiver),
+        MethodId::TypedArrayToStringTagGetter => dispatch_typed_array_tostringtag(receiver),
     }
+}
+
+/// `get %TypedArray%.prototype[@@toStringTag]` per §23.2.3.32:
+///   1. If `this` is not Object, return undefined.
+///   2. If `this` has no `[[TypedArrayName]]` internal slot, return undefined.
+///   3. Return the name.
+fn dispatch_typed_array_tostringtag(receiver: JsValue) -> Result<JsValue, JsError> {
+    if let Some(obj) = obj_ref(receiver)
+        && let Some(kind_val) = obj.get_own_property_by_name("$$typed_array_kind")
+        && let Some(kind_i) = kind_val.as_int()
+    {
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        if let Some(kind) = TypedArrayKind::from_u8(kind_i as u8) {
+            return Ok(make_string_value(kind.js_name()));
+        }
+    }
+    Ok(JsValue::UNDEFINED)
 }
 
 /// `BigInt.prototype.toString(radix)` per §21.2.3.3 — decimal or
