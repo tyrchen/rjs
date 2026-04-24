@@ -25976,14 +25976,16 @@ fn dispatch_map_get_or_insert_computed(
 ) -> Result<JsValue, JsError> {
     let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let callback = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    // Spec step 3: callable check runs BEFORE the key lookup, so a
+    // pre-existing key with a non-callable callback still throws.
+    if !is_callable(callback) {
+        return Err(JsError::Type("callback is not a function".to_owned()));
+    }
     let entries = require_map_entries(receiver)?;
     if let Some(idx) = map_find_key(entries, key) {
         return Ok(entries
             .get_own_property_by_name(&(idx + 1).to_string())
             .unwrap_or(JsValue::UNDEFINED));
-    }
-    if !is_callable(callback) {
-        return Err(JsError::Type("callback is not a function".to_owned()));
     }
     let value = call_js_function(callback, &[key], state, ctx, runtime)?;
     let entries = require_map_entries(receiver)?;
@@ -26024,6 +26026,10 @@ fn dispatch_weakmap_get_or_insert_computed(
 ) -> Result<JsValue, JsError> {
     let key = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let callback = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    // Spec step: callable check runs before the key lookup.
+    if !is_callable(callback) {
+        return Err(JsError::Type("callback is not a function".to_owned()));
+    }
     if !key.is_object() {
         return Err(JsError::Type(
             "Invalid value used as weak map key".to_owned(),
@@ -26034,9 +26040,6 @@ fn dispatch_weakmap_get_or_insert_computed(
         return Ok(entries
             .get_own_property_by_name(&(idx + 1).to_string())
             .unwrap_or(JsValue::UNDEFINED));
-    }
-    if !is_callable(callback) {
-        return Err(JsError::Type("callback is not a function".to_owned()));
     }
     let value = call_js_function(callback, &[key], state, ctx, runtime)?;
     weakmap_set_entry(receiver, key, value);
