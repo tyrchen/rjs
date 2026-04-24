@@ -3219,6 +3219,7 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
             ("flatMap", MethodId::ArrayFlatMap),
             ("at", MethodId::ArrayAt),
             ("toString", MethodId::ArrayToString),
+            ("toLocaleString", MethodId::ArrayToLocaleString),
             ("keys", MethodId::ArrayKeys),
             ("values", MethodId::ArrayValues),
             ("entries", MethodId::ArrayEntries),
@@ -3230,7 +3231,7 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
             ("hasOwnProperty", MethodId::HasOwnProperty),
             ("propertyIsEnumerable", MethodId::PropertyIsEnumerable),
             ("isPrototypeOf", MethodId::IsPrototypeOf),
-            ("toLocaleString", MethodId::ToString),
+            ("toLocaleString", MethodId::ObjectToLocaleString),
             // Annex B §B.2.2 legacy accessor helpers.
             ("__defineGetter__", MethodId::ObjectDefineGetter),
             ("__defineSetter__", MethodId::ObjectDefineSetter),
@@ -3251,7 +3252,7 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
             ("valueOf", MethodId::ValueOf),
             ("toPrecision", MethodId::NumberToPrecision),
             ("toExponential", MethodId::NumberToExponential),
-            ("toLocaleString", MethodId::ToString),
+            ("toLocaleString", MethodId::ObjectToLocaleString),
         ]
     } else if builtin_id == BuiltinFn::StringFn as usize {
         &[
@@ -6955,6 +6956,12 @@ fn dispatch_method(
 
     match method_id {
         MethodId::ToString => dispatch_to_string(receiver),
+        MethodId::ObjectToLocaleString => {
+            dispatch_object_to_locale_string(receiver, state, ctx, runtime)
+        }
+        MethodId::ArrayToLocaleString => {
+            dispatch_array_to_locale_string(receiver, state, ctx, runtime)
+        }
         MethodId::BooleanToString => dispatch_boolean_to_string(receiver),
         MethodId::StringWrapperToString => dispatch_string_wrapper_to_string(receiver),
         MethodId::ErrorToString => dispatch_error_to_string(receiver),
@@ -10250,6 +10257,51 @@ fn dispatch_date_to_json(
 }
 
 // -- toString / valueOf / hasOwnProperty --
+
+/// Spec §20.1.3.5 `Object.prototype.toLocaleString()` — returns
+/// `Invoke(O, "toString")`. Used as the base for primitive-type
+/// toLocaleString variants whose spec algorithm is equivalent.
+fn dispatch_object_to_locale_string(
+    receiver: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    invoke_method_by_name(receiver, "toString", &[], state, ctx, runtime)
+}
+
+/// Spec §23.1.3.31 `Array.prototype.toLocaleString()` — iterates via
+/// `Get(O, i)` and invokes `toLocaleString` on each non-nullish
+/// element, joined by `", "`. Accessor-aware get + abrupt completion
+/// propagation through the iteration.
+fn dispatch_array_to_locale_string(
+    receiver: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let obj_val = if receiver.is_object() {
+        receiver
+    } else {
+        to_object_value(runtime, receiver)?
+    };
+    let obj = receiver_as_object(obj_val)?;
+    let len = get_array_length_with_accessors(obj, obj_val, state, ctx, runtime)? as usize;
+    let mut out = String::new();
+    for i in 0..len {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let elem =
+            get_object_property_with_accessors(obj, obj_val, &i.to_string(), state, ctx, runtime)?;
+        if elem.is_null_or_undefined() {
+            continue;
+        }
+        let s = invoke_method_by_name(elem, "toLocaleString", &[], state, ctx, runtime)?;
+        out.push_str(&js_to_string(s, state, ctx, runtime)?);
+    }
+    Ok(methods::make_string_value(&out))
+}
 
 fn dispatch_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
     // Handle null and undefined per spec: Object.prototype.toString.call(null)

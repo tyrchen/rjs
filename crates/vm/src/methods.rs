@@ -65,6 +65,8 @@ pub enum MethodId {
     StringMatchAll = 527,
     StringIsWellFormed = 528,
     StringToWellFormed = 529,
+    ArrayToLocaleString = 530,
+    ObjectToLocaleString = 531,
     // String static methods (additional)
     StringFromCodePoint = 101,
     StringRaw = 102,
@@ -593,6 +595,8 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::StringMatchAll => ("matchAll", 1),
         MethodId::StringIsWellFormed => ("isWellFormed", 0),
         MethodId::StringToWellFormed => ("toWellFormed", 0),
+        MethodId::ArrayToLocaleString => ("toLocaleString", 0),
+        MethodId::ObjectToLocaleString => ("toLocaleString", 0),
         // String static methods
         MethodId::StringFromCharCode => ("fromCharCode", 1),
         MethodId::StringFromCodePoint => ("fromCodePoint", 1),
@@ -1034,6 +1038,8 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         527 => Some(MethodId::StringMatchAll),
         528 => Some(MethodId::StringIsWellFormed),
         529 => Some(MethodId::StringToWellFormed),
+        530 => Some(MethodId::ArrayToLocaleString),
+        531 => Some(MethodId::ObjectToLocaleString),
         50 => Some(MethodId::ObjectKeys),
         51 => Some(MethodId::ObjectValues),
         52 => Some(MethodId::ObjectCreate),
@@ -1954,7 +1960,7 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
     // Common methods on all objects
     match name {
         "toString" => Some(make_method_value(MethodId::ToString)),
-        "toLocaleString" => Some(make_method_value(MethodId::ToString)),
+        "toLocaleString" => Some(make_method_value(MethodId::ObjectToLocaleString)),
         "valueOf" => Some(make_method_value(MethodId::ValueOf)),
         "hasOwnProperty" => Some(make_method_value(MethodId::HasOwnProperty)),
         "propertyIsEnumerable" => Some(make_method_value(MethodId::PropertyIsEnumerable)),
@@ -2113,7 +2119,7 @@ pub fn resolve_number_method(name: &str) -> Option<JsValue> {
         "toFixed" => Some(make_method_value(MethodId::NumberToFixed)),
         "toString" => Some(make_method_value(MethodId::NumberToStringRadix)),
         "valueOf" => Some(make_method_value(MethodId::ValueOf)),
-        "toLocaleString" => Some(make_method_value(MethodId::ToString)),
+        "toLocaleString" => Some(make_method_value(MethodId::ObjectToLocaleString)),
         "toPrecision" => Some(make_method_value(MethodId::NumberToPrecision)),
         "toExponential" => Some(make_method_value(MethodId::NumberToExponential)),
         "constructor" => None,
