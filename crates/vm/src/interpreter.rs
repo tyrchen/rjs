@@ -11048,10 +11048,21 @@ fn dispatch_has_own_property(receiver: JsValue, args: &[JsValue]) -> Result<JsVa
             return Ok(JsValue::new_bool(idx < s.chars().count()));
         }
     }
-    // Function values: check built-in function own properties
+    // Function values: check built-in function own properties plus any
+    // static members (e.g. Date.parse, Number.MAX_VALUE) resolvable
+    // through `resolve_builtin_object_prop`.
     if receiver.tag() == JsTag::FunctionBytecode as i32 {
-        let has = matches!(name.as_str(), "length" | "name" | "prototype");
-        return Ok(JsValue::new_bool(has));
+        if matches!(name.as_str(), "length" | "name" | "prototype") {
+            return Ok(JsValue::TRUE);
+        }
+        let func_idx = receiver.as_ptr().map_or(0, |p| p as usize);
+        if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
+            let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            if resolve_builtin_object_prop(builtin_id, &name).is_some() {
+                return Ok(JsValue::TRUE);
+            }
+        }
+        return Ok(JsValue::FALSE);
     }
     Ok(JsValue::FALSE)
 }
@@ -14880,6 +14891,32 @@ fn populate_builtin_static_props(obj: &mut JsObject, builtin_id: usize) {
             "for",
             "keyFor",
         ]
+    } else if builtin_id == BuiltinFn::Date as usize {
+        &["now", "parse", "UTC"]
+    } else if builtin_id == BuiltinFn::BigInt as usize {
+        &["asIntN", "asUintN"]
+    } else if builtin_id == BuiltinFn::Json as usize {
+        &["parse", "stringify", "rawJSON", "isRawJSON"]
+    } else if builtin_id == BuiltinFn::Reflect as usize {
+        &[
+            "apply",
+            "construct",
+            "defineProperty",
+            "deleteProperty",
+            "get",
+            "getOwnPropertyDescriptor",
+            "getPrototypeOf",
+            "has",
+            "isExtensible",
+            "ownKeys",
+            "preventExtensions",
+            "set",
+            "setPrototypeOf",
+        ]
+    } else if builtin_id == BuiltinFn::ArrayBuffer as usize {
+        &["isView"]
+    } else if builtin_id == BuiltinFn::RegExp as usize {
+        &["escape"]
     } else {
         &[]
     };
