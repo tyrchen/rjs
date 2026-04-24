@@ -7708,7 +7708,11 @@ fn dispatch_method(
             Ok(JsValue::new_float64(tv))
         }
         MethodId::DateSetTime => {
-            let v = to_number(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+            // Spec §21.4.4.27 step 2: ToNumber(time) — invokes user
+            // valueOf / Symbol.toPrimitive and propagates abrupt
+            // completions before any internal slot is mutated.
+            let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+            let v = js_to_number(arg0, state, ctx, runtime)?;
             let clipped = crate::date::time_clip(v);
             set_date_time_value(receiver, clipped)?;
             Ok(JsValue::new_float64(clipped))
