@@ -23983,9 +23983,20 @@ fn get_own_or_inherited_prop(
             }
             return Ok(JsValue::UNDEFINED);
         }
-        if idx >= BUILTIN_FN_MARKER {
+        if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&idx) {
             let builtin_id = idx - BUILTIN_FN_MARKER;
             if let Some(v) = resolve_builtin_object_prop(builtin_id, name) {
+                return Ok(v);
+            }
+        }
+        // Fall through to %Function.prototype% so symbol-keyed inherited
+        // members (e.g. `Function.prototype[@@isConcatSpreadable] = true`)
+        // are visible on user functions.
+        if let Some(proto) = make_builtin_prototype_proxy(BuiltinFn::Function as usize, runtime)
+            && let Some(p) = proto.as_ptr()
+        {
+            let p_obj: &JsObject = unsafe { &*p.cast::<JsObject>() };
+            if let Some(v) = p_obj.get_property_by_name(name) {
                 return Ok(v);
             }
         }
