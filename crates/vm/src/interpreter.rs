@@ -6937,7 +6937,7 @@ fn dispatch_method(
         MethodId::ErrorToString => dispatch_error_to_string(receiver),
         MethodId::ValueOf => Ok(dispatch_value_of(receiver)),
         MethodId::HasOwnProperty => dispatch_has_own_property(receiver, args),
-        MethodId::ArrayPush => dispatch_array_push(receiver, args),
+        MethodId::ArrayPush => dispatch_array_push(receiver, args, state, ctx, runtime),
         MethodId::ArrayPop => dispatch_array_pop(receiver),
         MethodId::ArrayJoin => dispatch_array_join(receiver, args, state, ctx, runtime),
         MethodId::ArrayIndexOf => dispatch_array_index_of(receiver, args, state, ctx, runtime),
@@ -10434,30 +10434,22 @@ fn dispatch_has_own_property(receiver: JsValue, args: &[JsValue]) -> Result<JsVa
 
 // -- Array methods --
 
-fn dispatch_array_push(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_array_push(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let obj = receiver_as_object_mut(receiver)?;
-    // Read raw length; if it's +Infinity and args are non-empty, push must
-    // throw TypeError (spec §23.1.3.23 step 5).
+    // Spec §23.1.3.23 step 2: len = ToLength(? Get(O, "length")) — user
+    // `valueOf` / `toString` on a length-object must run and propagate.
     let raw = obj
         .get_property_by_name("length")
         .unwrap_or(JsValue::UNDEFINED);
-    let raw_num = if let Some(i) = raw.as_int() {
-        f64::from(i)
-    } else if let Some(f) = raw.as_float64() {
-        f
-    } else if let Some(b) = raw.as_bool() {
-        f64::from(u8::from(b))
-    } else if raw.is_null() {
-        0.0
-    } else if raw.is_undefined() {
-        f64::NAN
-    } else if raw.is_string() {
-        let s = methods::js_value_to_rust_string(raw);
-        s.trim().parse::<f64>().unwrap_or(f64::NAN)
-    } else {
-        0.0
-    };
+    let raw_num = js_to_number(raw, state, ctx, runtime)?;
     let base_len = methods::to_length_i32(raw_num);
+    let obj = receiver_as_object_mut(receiver)?;
     if raw_num.is_infinite() && raw_num > 0.0 && !args.is_empty() {
         return Err(JsError::Type(
             "Invalid array length (would exceed Number.MAX_SAFE_INTEGER)".into(),
