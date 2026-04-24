@@ -11207,16 +11207,16 @@ fn dispatch_array_join(
         ",".to_owned()
     };
     let elements = collect_array_elements_with_accessors(obj, receiver, state, ctx, runtime)?;
-    let parts: Vec<String> = elements
-        .iter()
-        .map(|v| {
-            if v.is_null_or_undefined() {
-                String::new()
-            } else {
-                value_to_string(*v)
-            }
-        })
-        .collect();
+    let mut parts = Vec::with_capacity(elements.len());
+    for v in elements {
+        if v.is_null_or_undefined() {
+            parts.push(String::new());
+        } else {
+            // Spec §23.1.3.13 step 6.d: `? ToString(element)` — Symbol /
+            // throwing toString propagates.
+            parts.push(js_to_string(v, state, ctx, runtime)?);
+        }
+    }
     Ok(methods::make_string_value(&parts.join(&sep)))
 }
 
