@@ -10650,6 +10650,12 @@ impl<'a> JsonParserRuntime<'a> {
 
         let shape = rjs_core::Shape::new(None);
         let mut obj = rjs_core::JsObject::new(shape, rjs_core::CLASS_OBJECT);
+        // Per §25.5.2 JSON.parse, returned objects inherit from
+        // `%Object.prototype%`. `__proto__` keys are spec-required to be
+        // stored as ordinary own data properties, not to re-home the object
+        // (that's a §13.2.5.5 parse-time rule for object *literals*, not
+        // JSON parse).
+        set_builtin_proto(&mut obj, BuiltinFn::Object as usize, runtime);
 
         if self.peek() == Some(b'}') {
             self.pos += 1;
