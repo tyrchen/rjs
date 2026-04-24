@@ -2448,11 +2448,24 @@ fn exec_get_prop(
         } else if name == "valueOf" {
             state
                 .stack
-                .push(methods::make_method_value(MethodId::ValueOf));
+                .push(methods::make_method_value(MethodId::BooleanValueOf));
         } else if name == "constructor" {
             state.stack.push(make_builtin_fn_value(BuiltinFn::Boolean));
         } else {
-            state.stack.push(JsValue::UNDEFINED);
+            // Fall through to Boolean.prototype for inherited members.
+            let mut pushed = false;
+            if let Some(proto) = make_builtin_prototype_proxy(BuiltinFn::Boolean as usize, runtime)
+                && let Some(ptr) = proto.as_ptr()
+            {
+                let p: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+                if let Some(v) = p.get_property_by_name(&name) {
+                    state.stack.push(v);
+                    pushed = true;
+                }
+            }
+            if !pushed {
+                state.stack.push(JsValue::UNDEFINED);
+            }
         }
     } else if obj_val.is_big_int() {
         // BigInt property access: toString, valueOf, toLocaleString
