@@ -26209,12 +26209,33 @@ fn get_other_set_entries(other: JsValue) -> Result<Vec<JsValue>, JsError> {
     let has_method = other_obj.get_property_by_name("has");
     let size_prop = other_obj.get_property_by_name("size");
     let keys_method = other_obj.get_property_by_name("keys");
-    if has_method.is_some() && size_prop.is_some() && keys_method.is_some() {
-        return Ok(Vec::new());
+    let all_present = has_method.is_some() && size_prop.is_some() && keys_method.is_some();
+    if !all_present {
+        return Err(JsError::Type(
+            "Set operation requires a Set-like object".into(),
+        ));
     }
-    Err(JsError::Type(
-        "Set operation requires a Set-like object".into(),
-    ))
+    // §24.2.1.2 GetSetRecord step 2–5: if the Set-like object's `size` is
+    // NaN (including undefined coerced to NaN), throw TypeError. Similarly
+    // `has` and `keys` must be callable.
+    let size_val = size_prop.unwrap_or(JsValue::UNDEFINED);
+    let size_num = to_number(size_val);
+    if size_num.is_nan() {
+        return Err(JsError::Type(
+            "Set-like object's 'size' must be a non-NaN number".into(),
+        ));
+    }
+    if !is_callable(has_method.unwrap_or(JsValue::UNDEFINED)) {
+        return Err(JsError::Type(
+            "Set-like object's 'has' must be callable".into(),
+        ));
+    }
+    if !is_callable(keys_method.unwrap_or(JsValue::UNDEFINED)) {
+        return Err(JsError::Type(
+            "Set-like object's 'keys' must be callable".into(),
+        ));
+    }
+    Ok(Vec::new())
 }
 
 fn dispatch_set_union(
