@@ -2608,6 +2608,7 @@ fn to_object_value(runtime: &mut JsRuntime, val: JsValue) -> Result<JsValue, JsE
         let shape = rjs_core::Shape::new(None);
         let mut obj = JsObject::new(shape, rjs_core::CLASS_SYMBOL);
         obj.set_property_by_name("$$primitive_value".to_owned(), val);
+        set_builtin_proto(&mut obj, BuiltinFn::Symbol as usize, runtime);
         return Ok(leak_object(runtime, obj));
     }
     // BigInt and other types: return as-is (wrapper not yet needed)
@@ -7754,7 +7755,7 @@ fn dispatch_method(
         MethodId::JsonParse => dispatch_json_parse(runtime, args, state, ctx),
         MethodId::JsonStringify => dispatch_json_stringify(runtime, args, state, ctx),
         // Symbol static methods
-        MethodId::SymbolFor => dispatch_symbol_for(runtime, args),
+        MethodId::SymbolFor => dispatch_symbol_for(runtime, args, state, ctx),
         MethodId::SymbolKeyFor => dispatch_symbol_key_for(runtime, args),
         // String.prototype.substr (Annex B)
         MethodId::StringSubstr => dispatch_string_substr(receiver, args),
@@ -9720,8 +9721,16 @@ fn json_reviver_walk(
 
 /// `JSON.stringify(value [, replacer [, space]])`
 /// `Symbol.for(key)` — look up or create a symbol in the global registry.
-fn dispatch_symbol_for(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
-    let key = to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+fn dispatch_symbol_for(
+    runtime: &mut JsRuntime,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+) -> Result<JsValue, JsError> {
+    // Spec §20.4.2.2 Symbol.for(key) step 1: `? ToString(key)` runs user
+    // `toString` / `Symbol.toPrimitive` and propagates abrupt completions.
+    let raw = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let key = js_to_string(raw, state, ctx, runtime)?;
     if let Some(&existing) = runtime.global_symbol_registry.get(&key) {
         return Ok(existing);
     }
@@ -17600,7 +17609,9 @@ fn call_builtin(
         }
         id if id == BuiltinFn::Symbol as usize => {
             // Spec §20.4.1.1 step 2: `description` is `ToString`-coerced,
-            // which means `Symbol(aSymbol)` throws `TypeError`.
+            // which means `Symbol(aSymbol)` throws `TypeError` and user
+            // `toString`/`valueOf`/`Symbol.toPrimitive` on an object
+            // description run before the symbol is created.
             let desc = if arg0.is_undefined() {
                 None
             } else if arg0.tag() == JsTag::Symbol as i32 {
@@ -17608,7 +17619,7 @@ fn call_builtin(
                     "Cannot convert a Symbol value to a string".into(),
                 ));
             } else {
-                Some(to_string(arg0))
+                Some(js_to_string(arg0, state, ctx, runtime)?)
             };
             let sym = Box::new(JsSymbol::new(desc));
             let ptr = Box::into_raw(sym).cast::<u8>();
