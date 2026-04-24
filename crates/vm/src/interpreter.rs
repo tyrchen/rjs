@@ -2587,16 +2587,20 @@ fn to_object_value(runtime: &mut JsRuntime, val: JsValue) -> Result<JsValue, JsE
         let shape = rjs_core::Shape::new(None);
         let mut obj = JsObject::new(shape, rjs_core::CLASS_STRING);
         obj.set_property_by_name("$$primitive_value".to_owned(), make_string_value(&s));
-        // String wrapper objects expose indexed character properties and
-        // `length`, matching the behaviour of `new String(...)`.
+        // §22.1.3 String Exotic Object: indexed chars are
+        // `{writable:false, enumerable:true, configurable:false}` and
+        // `length` is `{writable:false, enumerable:false,
+        // configurable:false}`.
+        let char_flags = PropertyFlags::from_raw(PropertyFlags::ENUMERABLE.bits());
+        let len_flags = PropertyFlags::from_raw(0);
         for (i, ch) in s.chars().enumerate() {
             let mut buf = [0u8; 4];
             let ch_str = ch.encode_utf8(&mut buf);
-            obj.set_property_by_name(i.to_string(), make_string_value(ch_str));
+            obj.set_property_with_flags(i.to_string(), make_string_value(ch_str), char_flags);
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let len = s.chars().count() as i32;
-        obj.set_property_by_name("length".to_owned(), JsValue::new_int(len));
+        obj.set_property_with_flags("length".to_owned(), JsValue::new_int(len), len_flags);
         set_builtin_proto(&mut obj, BuiltinFn::StringFn as usize, runtime);
         return Ok(leak_object(runtime, obj));
     }
@@ -17980,16 +17984,20 @@ fn new_builtin(runtime: &mut JsRuntime, id: usize, args: &[JsValue]) -> Result<J
             let shape = rjs_core::Shape::new(None);
             let mut obj = JsObject::new(shape, rjs_core::CLASS_STRING);
             obj.set_property_by_name("$$primitive_value".to_owned(), make_string_value(&str_val));
-            // String wrapper objects expose indexed character properties and
-            // `length`, matching ECMAScript [[StringData]] semantics.
+            // §22.1.3 String Exotic Object: indexed chars are
+            // `{writable:false, enumerable:true, configurable:false}` and
+            // `length` is `{writable:false, enumerable:false,
+            // configurable:false}`.
+            let char_flags = PropertyFlags::from_raw(PropertyFlags::ENUMERABLE.bits());
+            let len_flags = PropertyFlags::from_raw(0);
             for (i, ch) in str_val.chars().enumerate() {
                 let mut buf = [0u8; 4];
                 let ch_str = ch.encode_utf8(&mut buf);
-                obj.set_property_by_name(i.to_string(), make_string_value(ch_str));
+                obj.set_property_with_flags(i.to_string(), make_string_value(ch_str), char_flags);
             }
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             let len = str_val.chars().count() as i32;
-            obj.set_property_by_name("length".to_owned(), JsValue::new_int(len));
+            obj.set_property_with_flags("length".to_owned(), JsValue::new_int(len), len_flags);
             set_builtin_proto(&mut obj, BuiltinFn::StringFn as usize, runtime);
             Ok(leak_object(runtime, obj))
         }
