@@ -666,6 +666,13 @@ pub enum Op {
     /// Stack: ..., obj, key, value -> ..., obj.
     DefineOwnProperty = 186,
 
+    /// Spec `IteratorClose` step 9: pop the value returned by
+    /// `iter.return()` and throw `TypeError` if it is not an Object.
+    /// Otherwise the value is silently discarded. Used by the array
+    /// destructuring close (`[a] = iter`) and the for-of break path.
+    /// Stack: ..., result -> ...
+    IteratorCloseValidate = 187,
+
     /// Halt execution (end of script).
     Halt = 255,
 }
@@ -10305,9 +10312,9 @@ impl<'src> Parser<'src> {
         self.emit_op(Op::Swap);
         self.emit_op(Op::CallMethod);
         self.emit_u16(0); // 0 args
-        // Use SilentPop so iterator-close doesn't clobber the eval
-        // completion value (last_pop) from the loop body.
-        self.emit_op(Op::SilentPop);
+        // Spec §7.4.6 IteratorClose step 9: throw TypeError if the
+        // return value is not an object. The op pops the result.
+        self.emit_op(Op::IteratorCloseValidate);
         let done_label = self.emit_label();
         self.emit_op(Op::Jump);
         self.emit_jump_placeholder(done_label);

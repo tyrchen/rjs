@@ -803,6 +803,14 @@ fn dispatch_op(
         Some(Op::SetToBaseOrLocal) => exec_set_to_base_or_local(state, ctx, runtime)?,
         Some(Op::WithGetLocal) => exec_with_get_local(state, ctx, runtime)?,
         Some(Op::DefineOwnProperty) => exec_define_own_property(state, ctx, runtime)?,
+        Some(Op::IteratorCloseValidate) => {
+            let result = stack_pop(&mut state.stack)?;
+            if !result.is_object() {
+                return Err(JsError::Type(
+                    "iterator close result is not an object".into(),
+                ));
+            }
+        }
         Some(Op::GetVarRef) => {
             let idx = read_u16(state)? as usize;
             if idx >= state.var_refs.len() {
@@ -999,6 +1007,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         184 => Some(Op::SetToBaseOrLocal),
         185 => Some(Op::WithGetLocal),
         186 => Some(Op::DefineOwnProperty),
+        187 => Some(Op::IteratorCloseValidate),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -18739,6 +18748,13 @@ fn call_eval(
         .parse_script()
         .map_err(|e| JsError::Syntax(format!("{e}")))?;
 
+    // Leak the parsed script so any closures, getters/setters, or class
+    // methods created during evaluation keep their bytecode and nested
+    // function tables alive after this `eval` call returns. Without this,
+    // dropping `func` invalidates pointers stored in user-visible objects
+    // and the next call into them reads garbage opcodes.
+    let func: &'static ParsedFunction = Box::leak(Box::new(func));
+
     let mut eval_state = VmState {
         pc: 0,
         stack: Vec::with_capacity(32),
@@ -18772,7 +18788,9 @@ fn call_eval(
         super_called: false,
     };
 
-    run_vm_loop(&mut eval_state, ctx, runtime)
+    let result = run_vm_loop(&mut eval_state, ctx, runtime);
+    drop(eval_state);
+    result
 }
 
 /// Implement `new Function(p1, p2, ..., body)` and `Function(p1, p2, ..., body)`.
