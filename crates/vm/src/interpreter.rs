@@ -13561,10 +13561,16 @@ fn dispatch_string_replace(
         }
     }
 
-    // Per spec, step 6: ToString(searchValue) — must call user-defined
-    // toString() / valueOf() via ToPrimitive.
-    let search_prim = to_primitive_hint(arg0, "string", state, ctx, runtime)?;
-    let search = to_string(search_prim);
+    // Per spec §22.1.3.18 step 6: ? ToString(searchValue) — runs user
+    // toString / valueOf via ToPrimitive.
+    let search = js_to_string(arg0, state, ctx, runtime)?;
+    // Spec step 7: when replaceValue isn't callable, ? ToString(replaceValue)
+    // up-front so its abrupt completions propagate before any matching.
+    let replace_str = if replace_is_fn {
+        None
+    } else {
+        Some(js_to_string(replace_arg, state, ctx, runtime)?)
+    };
     // JS replace() only replaces the first occurrence (without /g flag)
     let result = match s.find(&search) {
         Some(pos) => {
@@ -13582,10 +13588,10 @@ fn dispatch_string_replace(
                     ctx,
                     runtime,
                 )?;
-                r.push_str(&value_to_string(ret));
+                r.push_str(&js_to_string(ret, state, ctx, runtime)?);
             } else {
-                let repl_str = value_to_string(replace_arg);
-                let sub = get_substitution(&repl_str, &s, pos, &search);
+                let repl_str = replace_str.as_deref().unwrap_or("");
+                let sub = get_substitution(repl_str, &s, pos, &search);
                 r.push_str(&sub);
             }
             r.push_str(&s[pos + search.len()..]);
@@ -14312,7 +14318,9 @@ fn dispatch_string_search(
         }
     }
 
-    let search = value_to_string(arg0);
+    // Spec §22.1.3.14 step 4: rx = ? RegExpCreate(R, undefined) where R
+    // = ? ToString(regexp). Use js_to_string so user toString runs.
+    let search = js_to_string(arg0, state, ctx, runtime)?;
     match s.find(&search) {
         Some(byte_pos) => {
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
