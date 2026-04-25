@@ -811,6 +811,7 @@ fn dispatch_op(
                 ));
             }
         }
+        Some(Op::LoadUninitialized) => state.stack.push(JsValue::UNINITIALIZED),
         Some(Op::GetVarRef) => {
             let idx = read_u16(state)? as usize;
             if idx >= state.var_refs.len() {
@@ -1008,6 +1009,7 @@ fn byte_to_op(byte: u8) -> Option<Op> {
         185 => Some(Op::WithGetLocal),
         186 => Some(Op::DefineOwnProperty),
         187 => Some(Op::IteratorCloseValidate),
+        188 => Some(Op::LoadUninitialized),
         255 => Some(Op::Halt),
         _ => None,
     }
@@ -23398,7 +23400,12 @@ fn exec_array_append(state: &mut VmState<'_>) -> Result<(), JsError> {
     {
         let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
         let len = get_array_length(obj);
-        obj.set_property_by_name(len.to_string(), val);
+        // Elision sentinel: bump length without storing the slot, leaving
+        // it as a hole. (Only reachable from the spread-mode array-literal
+        // path emitted for `[...x, ,]` style holes.)
+        if !val.is_uninitialized() {
+            obj.set_property_by_name(len.to_string(), val);
+        }
         obj.set_property_by_name("length".to_owned(), JsValue::new_int(len + 1));
     }
     Ok(())
@@ -23555,6 +23562,11 @@ fn exec_new_array(state: &mut VmState<'_>, runtime: &mut JsRuntime) -> Result<()
     };
     let mut obj = rjs_core::JsObject::with_data(shape, rjs_core::CLASS_ARRAY, data);
     for (i, elem) in elements.into_iter().enumerate() {
+        // Elision holes are pushed as `Uninitialized` — skip them so the
+        // resulting array is sparse (no own property at that index).
+        if elem.is_uninitialized() {
+            continue;
+        }
         obj.set_property_by_name(i.to_string(), elem);
     }
     // Array `length` per spec §23.1.1.1: writable, non-enumerable, non-configurable.

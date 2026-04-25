@@ -673,6 +673,12 @@ pub enum Op {
     /// Stack: ..., result -> ...
     IteratorCloseValidate = 187,
 
+    /// Push the `Uninitialized` sentinel onto the stack. Used by array
+    /// literal codegen for elision holes (`[, 1]`): `NewArray` recognises
+    /// the sentinel and skips storing those slots, so `0 in [, 1]` is
+    /// `false` and inherited indexed accessors fire.
+    LoadUninitialized = 188,
+
     /// Halt execution (end of script).
     Halt = 255,
 }
@@ -8866,13 +8872,16 @@ impl<'src> Parser<'src> {
                 if self.check(&Token::RBracket) {
                     break;
                 }
-                // Elision (hole) before any element
+                // Elision (hole) before any element. Use the
+                // `Uninitialized` sentinel so `NewArray` knows to skip the
+                // slot — i.e. `0 in [,1]` is `false` and the inherited
+                // accessor at index 0 (if any) fires on read.
                 if self.check(&Token::Comma) {
                     if spread_mode {
-                        self.emit_op(Op::LoadUndefined);
+                        self.emit_op(Op::LoadUninitialized);
                         self.emit_op(Op::ArrayAppend);
                     } else {
-                        self.emit_op(Op::LoadUndefined);
+                        self.emit_op(Op::LoadUninitialized);
                         count = count
                             .checked_add(1)
                             .ok_or_else(|| self.error("too many array elements"))?;
