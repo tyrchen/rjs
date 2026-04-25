@@ -7323,7 +7323,7 @@ fn dispatch_method(
         )),
         MethodId::ArrayFrom => dispatch_array_from(runtime, args, state, ctx),
         MethodId::ArrayFromAsync => dispatch_array_from_async(runtime, args, state, ctx),
-        MethodId::ArrayOf => dispatch_array_of(runtime, args),
+        MethodId::ArrayOf => dispatch_array_of(runtime, receiver, args, state, ctx),
         MethodId::StringCharAt => dispatch_string_char_at(receiver, args, state, ctx, runtime),
         MethodId::StringCharCodeAt => {
             dispatch_string_char_code_at(receiver, args, state, ctx, runtime)
@@ -12773,7 +12773,44 @@ fn dispatch_array_from(
     Ok(build_array_from_vec(runtime, &[]))
 }
 
-fn dispatch_array_of(runtime: &mut JsRuntime, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_array_of(
+    runtime: &mut JsRuntime,
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+) -> Result<JsValue, JsError> {
+    // Spec §22.1.2.3 step 4: if `this` (the C constructor) is callable as
+    // a constructor, call `Construct(C, «len»)`, then write each item into
+    // the resulting object via CreateDataPropertyOrThrow and set length.
+    // Otherwise (the default `Array.of` invocation, where `this` is the
+    // Array constructor or a non-constructor value), fall back to building
+    // a plain array.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let len = args.len() as i32;
+    if is_constructor(receiver)
+        && receiver.tag() == JsTag::FunctionBytecode as i32
+        && extract_builtin_id(receiver) != Some(BuiltinFn::Array as usize)
+    {
+        let target = construct_value(
+            receiver,
+            &[JsValue::new_int(len)],
+            receiver,
+            state,
+            ctx,
+            runtime,
+        )?;
+        if let Some(target_ptr) = target.as_ptr()
+            && target.is_object()
+        {
+            let target_obj: &mut JsObject = unsafe { &mut *target_ptr.cast::<JsObject>() };
+            for (i, v) in args.iter().enumerate() {
+                target_obj.set_property_by_name(i.to_string(), *v);
+            }
+            target_obj.set_property_by_name("length".to_owned(), JsValue::new_int(len));
+        }
+        return Ok(target);
+    }
     Ok(build_array_from_vec(runtime, args))
 }
 
@@ -16275,6 +16312,23 @@ fn dispatch_object_set_prototype_of(
         .as_ptr()
         .ok_or_else(|| JsError::Type("not an object".into()))?;
     let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+
+    // Spec §10.1.2 [[SetPrototypeOf]] step 4: if `extensible` is false and
+    // the new prototype differs from the current one, throw TypeError.
+    if !obj.is_extensible() {
+        let same_proto = match (obj.get_proto(), proto_val) {
+            (None, p) if p.is_null() => true,
+            (Some(cur), p) if p.is_object() => p.as_ptr() == Some(cur.cast::<u8>()),
+            _ => false,
+        };
+        if !same_proto {
+            return Err(JsError::Type(
+                "Object.setPrototypeOf: cannot set prototype of non-extensible object".into(),
+            ));
+        }
+        // Same proto on a non-extensible object is a no-op.
+        return Ok(obj_val);
+    }
 
     if proto_val.is_null() {
         obj.clear_proto();
@@ -25014,21 +25068,25 @@ fn invoke_method_by_name(
             .as_ptr()
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-        // Check for accessor
+        // Accessor (getter) — invokes user code which may throw.
         if let Some((getter, _)) = obj.get_accessor(method_name)
             && !getter.is_undefined()
         {
             let method = invoke_callable(getter, receiver, &[], state, ctx, runtime)?;
             return invoke_callable(method, receiver, args, state, ctx, runtime);
         }
-        // Look up method through standard property resolution
-        if let Some(method) = methods::resolve_object_method(obj, method_name) {
-            return invoke_callable(method, receiver, args, state, ctx, runtime);
-        }
-        // Try own property
+        // Own / inherited data property takes precedence over the engine's
+        // synthesized Object.prototype.{toString, toLocaleString, ...}
+        // fallbacks — otherwise a user-defined `toLocaleString` would be
+        // shadowed by the default method when we later call this through
+        // Array.prototype.toLocaleString etc.
         if let Some(method) = obj.get_property_by_name(method_name)
             && is_callable(method)
         {
+            return invoke_callable(method, receiver, args, state, ctx, runtime);
+        }
+        // Fallback: synthesized engine-defined method (e.g. Object.prototype.toString).
+        if let Some(method) = methods::resolve_object_method(obj, method_name) {
             return invoke_callable(method, receiver, args, state, ctx, runtime);
         }
     }
