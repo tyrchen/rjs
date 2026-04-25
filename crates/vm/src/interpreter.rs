@@ -9378,8 +9378,20 @@ fn dispatch_regexp_symbol_replace(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let input = args.first().copied().map(to_string).unwrap_or_default();
+    // Spec §22.2.5.10 step 3: ? ToString(string) — runs user
+    // valueOf / toString and propagates abrupt completions.
+    let input_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let input = js_to_string(input_arg, state, ctx, runtime)?;
     let replace_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    // Spec step 8: ToString(replaceValue) when it isn't callable. Run
+    // the coercion now so user toString errors propagate before any
+    // matching work — and to avoid calling to_string on a function
+    // value (which would yield the function source).
+    let replace_str_val = if !is_callable(replace_val) {
+        Some(js_to_string(replace_val, state, ctx, runtime)?)
+    } else {
+        None
+    };
     let obj_ptr = receiver
         .as_ptr()
         .ok_or_else(|| JsError::Type("not a RegExp object".into()))?;
@@ -9443,11 +9455,11 @@ fn dispatch_regexp_symbol_replace(
                     ctx,
                     runtime,
                 )?;
-                result.push_str(&to_string(rep));
+                result.push_str(&js_to_string(rep, state, ctx, runtime)?);
             } else {
-                let rep_str = to_string(replace_val);
+                let rep_str = replace_str_val.as_deref().unwrap_or("");
                 result.push_str(&get_substitution_with_captures(
-                    &rep_str,
+                    rep_str,
                     &input,
                     *s,
                     matched_str,
