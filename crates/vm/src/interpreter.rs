@@ -22860,9 +22860,14 @@ fn exec_array_append_spread(
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
         // Check for user-defined Symbol.iterator. Generator/iterator-helper
         // instances are themselves iterators (their @@iterator is the
-        // identity from %IteratorPrototype%), so include them here.
+        // identity from %IteratorPrototype%), so include them here. The
+        // accessor-aware lookup runs any user-defined `Object.defineProperty`
+        // getter and propagates abrupt completions per
+        // §12.3.5.1 SpreadElement step 3 GetIterator.
         let sym_key = format!("@@symbol_{SYM_ITERATOR}");
-        let has_symbol_iter = obj.get_property_by_name(&sym_key).is_some()
+        let iter_method =
+            get_object_property_with_accessors(obj, iter_val, &sym_key, state, ctx, runtime)?;
+        let has_symbol_iter = (!iter_method.is_undefined() && !iter_method.is_null())
             || resolve_object_method(obj, &sym_key).is_some()
             || obj.has_own_property_by_name("__is_generator__")
             || obj.has_own_property_by_name("__is_async_generator__")
@@ -22878,25 +22883,29 @@ fn exec_array_append_spread(
             if let Some(arr_ptr) = arr_val.as_ptr()
                 && arr_val.is_object()
             {
-                let arr: &mut JsObject = unsafe { &mut *arr_ptr.cast::<JsObject>() };
-                let mut len = get_array_length(arr);
+                let mut len = get_array_length(unsafe { &*arr_ptr.cast::<JsObject>() });
                 for _ in 0..100_000 {
                     let result = iterator_next(iter, state, ctx, runtime)?;
-                    if let Some(result_obj) = obj_ref(result) {
-                        if let Some(done) = result_obj.get_property_by_name("done")
-                            && done == JsValue::TRUE
-                        {
-                            break;
-                        }
-                        let val = result_obj
-                            .get_property_by_name("value")
-                            .unwrap_or(JsValue::UNDEFINED);
-                        arr.set_property_by_name(len.to_string(), val);
-                        len += 1;
-                    } else {
+                    let Some(result_obj) = obj_ref(result) else {
+                        break;
+                    };
+                    // Spec IteratorComplete / IteratorValue: read `done` and
+                    // `value` via Get, which invokes accessor getters and
+                    // propagates abrupt completions.
+                    let done_v = get_object_property_with_accessors(
+                        result_obj, result, "done", state, ctx, runtime,
+                    )?;
+                    if is_truthy(done_v) {
                         break;
                     }
+                    let val = get_object_property_with_accessors(
+                        result_obj, result, "value", state, ctx, runtime,
+                    )?;
+                    let arr: &mut JsObject = unsafe { &mut *arr_ptr.cast::<JsObject>() };
+                    arr.set_property_by_name(len.to_string(), val);
+                    len += 1;
                 }
+                let arr: &mut JsObject = unsafe { &mut *arr_ptr.cast::<JsObject>() };
                 arr.set_property_by_name("length".to_owned(), JsValue::new_int(len));
             }
             return Ok(());
