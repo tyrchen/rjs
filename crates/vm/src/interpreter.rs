@@ -2573,12 +2573,12 @@ fn exec_get_prop(
             "toString" => {
                 state
                     .stack
-                    .push(methods::make_method_value(MethodId::ToString));
+                    .push(methods::make_method_value(MethodId::SymbolToString));
             }
             "valueOf" => {
                 state
                     .stack
-                    .push(methods::make_method_value(MethodId::ValueOf));
+                    .push(methods::make_method_value(MethodId::SymbolValueOf));
             }
             _ => {
                 // Fall through to Symbol.prototype for inherited members
@@ -3619,6 +3619,11 @@ fn populate_prototype_methods(obj: &mut JsObject, builtin_id: usize) {
             ("toString", MethodId::BigIntToString),
             ("valueOf", MethodId::BigIntValueOf),
             ("toLocaleString", MethodId::BigIntToString),
+        ]
+    } else if builtin_id == BuiltinFn::Symbol as usize {
+        &[
+            ("toString", MethodId::SymbolToString),
+            ("valueOf", MethodId::SymbolValueOf),
         ]
     } else {
         &[]
@@ -8052,7 +8057,56 @@ fn dispatch_method(
         MethodId::BigIntToString => dispatch_bigint_to_string(receiver, args),
         MethodId::BigIntValueOf => dispatch_bigint_value_of(receiver),
         MethodId::TypedArrayToStringTagGetter => dispatch_typed_array_tostringtag(receiver),
+        MethodId::SymbolToString => dispatch_symbol_to_string(receiver),
+        MethodId::SymbolValueOf => dispatch_symbol_value_of(receiver),
     }
+}
+
+/// `Symbol.prototype.toString()` per §20.4.3.3.
+fn dispatch_symbol_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
+    let sym_val = if receiver.tag() == JsTag::Symbol as i32 {
+        receiver
+    } else if receiver.is_object()
+        && let Some(ptr) = receiver.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        match obj.get_own_property_by_name("$$primitive_value") {
+            Some(prim) if prim.tag() == JsTag::Symbol as i32 => prim,
+            _ => {
+                return Err(JsError::Type(
+                    "Symbol.prototype.toString called on non-Symbol receiver".into(),
+                ));
+            }
+        }
+    } else {
+        return Err(JsError::Type(
+            "Symbol.prototype.toString called on non-Symbol receiver".into(),
+        ));
+    };
+    let desc = as_symbol(sym_val)
+        .and_then(|s| s.description.clone())
+        .unwrap_or_default();
+    Ok(make_string_value(&format!("Symbol({desc})")))
+}
+
+/// `Symbol.prototype.valueOf()` per §20.4.3.4.
+fn dispatch_symbol_value_of(receiver: JsValue) -> Result<JsValue, JsError> {
+    if receiver.tag() == JsTag::Symbol as i32 {
+        return Ok(receiver);
+    }
+    if receiver.is_object()
+        && let Some(ptr) = receiver.as_ptr()
+    {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(prim) = obj.get_own_property_by_name("$$primitive_value")
+            && prim.tag() == JsTag::Symbol as i32
+        {
+            return Ok(prim);
+        }
+    }
+    Err(JsError::Type(
+        "Symbol.prototype.valueOf called on non-Symbol receiver".into(),
+    ))
 }
 
 /// `get %TypedArray%.prototype[@@toStringTag]` per §23.2.3.32:

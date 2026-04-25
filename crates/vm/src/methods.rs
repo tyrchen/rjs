@@ -539,6 +539,12 @@ pub enum MethodId {
     /// returns the typed-array kind name ("Int8Array", "Uint8Array", ...)
     /// or `undefined` when the receiver lacks a `[[TypedArrayName]]` slot.
     TypedArrayToStringTagGetter = 932,
+    /// `Symbol.prototype.toString()` per §20.4.3.3 — returns
+    /// `"Symbol(<description>)"` for Symbol primitives and wrappers.
+    SymbolToString = 933,
+    /// `Symbol.prototype.valueOf()` per §20.4.3.4 — returns the primitive
+    /// Symbol; throws `TypeError` on non-Symbol receivers.
+    SymbolValueOf = 934,
 }
 
 /// Return the JavaScript name and expected argument count for a built-in
@@ -976,6 +982,8 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::BooleanValueOf => ("valueOf", 0),
         MethodId::StringValueOf => ("valueOf", 0),
         MethodId::SymbolDescriptionGetter => ("get description", 0),
+        MethodId::SymbolToString => ("toString", 0),
+        MethodId::SymbolValueOf => ("valueOf", 0),
         MethodId::BigIntToString => ("toString", 1),
         MethodId::BigIntValueOf => ("valueOf", 0),
         MethodId::TypedArrayToStringTagGetter => ("get [Symbol.toStringTag]", 0),
@@ -1399,6 +1407,8 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         930 => Some(MethodId::BigIntToString),
         931 => Some(MethodId::BigIntValueOf),
         932 => Some(MethodId::TypedArrayToStringTagGetter),
+        933 => Some(MethodId::SymbolToString),
+        934 => Some(MethodId::SymbolValueOf),
         _ => None,
     }
 }
