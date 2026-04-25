@@ -3065,6 +3065,18 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
     // All builtin prototype methods are non-enumerable per spec.
     populate_prototype_methods(&mut obj, builtin_id);
 
+    // §23.2.6.1: TypedArray.prototype.BYTES_PER_ELEMENT is a non-writable,
+    // non-enumerable, non-configurable data property with the same value
+    // as the constructor's BYTES_PER_ELEMENT.
+    if let Some(kind) = TypedArrayKind::from_builtin(builtin_id) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        obj.set_property_with_flags(
+            "BYTES_PER_ELEMENT".to_owned(),
+            JsValue::new_int(kind.element_size() as i32),
+            rjs_core::PropertyFlags::from_raw(0),
+        );
+    }
+
     // Per spec, these prototypes carry a `Symbol.toStringTag` data
     // property with `{ writable: false, enumerable: false, configurable:
     // true }`. `Object.prototype.toString.call(new Map())` yields
@@ -15969,6 +15981,12 @@ fn is_builtin_constant(builtin_id: usize, prop_name: &str) -> bool {
             prop_name,
             "PI" | "E" | "LN2" | "LN10" | "LOG2E" | "LOG10E" | "SQRT2" | "SQRT1_2"
         )
+    } else if (BuiltinFn::Int8Array as usize..=BuiltinFn::BigUint64Array as usize)
+        .contains(&builtin_id)
+    {
+        // Typed-array constructors: BYTES_PER_ELEMENT is non-writable,
+        // non-enumerable, non-configurable per §23.2.5.1.
+        prop_name == "BYTES_PER_ELEMENT"
     } else if builtin_id == BuiltinFn::Number as usize {
         matches!(
             prop_name,
@@ -19484,6 +19502,22 @@ fn construct_typed_array(
 ) -> Result<JsValue, JsError> {
     let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     let elem_size = kind.element_size();
+
+    // Symbol → TypeError per ToNumber semantics; BigInt likewise unless
+    // the typed array kind is BigInt-flavored. The constructor signature
+    // here treats non-Object first arguments as ToNumber(length).
+    if arg0.tag() == JsTag::Symbol as i32 {
+        return Err(JsError::Type(
+            "Cannot convert a Symbol value to a number".into(),
+        ));
+    }
+    if (arg0.tag() == JsTag::BigInt as i32 || arg0.tag() == JsTag::ShortBigInt as i32)
+        && !arg0.is_object()
+    {
+        return Err(JsError::Type(
+            "Cannot convert a BigInt value to a number".into(),
+        ));
+    }
 
     // new TypedArray() or new TypedArray(length)
     if arg0.is_undefined() || arg0.is_int() || arg0.is_float64() {
