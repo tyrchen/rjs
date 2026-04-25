@@ -27138,9 +27138,15 @@ fn construct_set(
         if done {
             break;
         }
-        let value = result_obj
-            .get_own_property_by_name("value")
-            .unwrap_or(JsValue::UNDEFINED);
+        let value = match get_object_property_with_accessors(
+            result_obj, result, "value", state, ctx, runtime,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = call_iterator_return(iter, state, ctx, runtime);
+                return Err(e);
+            }
+        };
         if let Err(e) = invoke_callable(adder, set, &[value], state, ctx, runtime) {
             let _ = call_iterator_return(iter, state, ctx, runtime);
             return Err(e);
@@ -29913,40 +29919,62 @@ fn construct_weak_map(
     if arg0.is_null_or_undefined() {
         return Ok(wm);
     }
-    // Accept iterable of [key, value] pairs.
+    // Spec §24.4.1.2 step 5: adder = ? Get(map, "set"); must be callable.
+    let adder = get_own_or_inherited_prop(wm, "set", state, ctx, runtime)?;
+    if !is_callable(adder) {
+        return Err(JsError::Type(
+            "WeakMap.prototype.set is not callable".into(),
+        ));
+    }
     let iter = get_iterator(arg0, state, ctx, runtime)?;
     loop {
         let result = iterator_next(iter, state, ctx, runtime)?;
-        let result_obj = match obj_ref(result) {
-            Some(o) => o,
-            None => break,
+        let Some(result_obj) = obj_ref(result) else {
+            let _ = call_iterator_return(iter, state, ctx, runtime);
+            return Err(JsError::Type("Iterator result is not an object".into()));
         };
         let done = result_obj
             .get_own_property_by_name("done")
             .map(is_truthy)
-            .unwrap_or(true);
+            .unwrap_or(false);
         if done {
             break;
         }
-        let entry = result_obj
-            .get_own_property_by_name("value")
-            .unwrap_or(JsValue::UNDEFINED);
-        let entry_obj = match obj_ref(entry) {
-            Some(o) => o,
-            None => continue,
+        let entry = match get_object_property_with_accessors(
+            result_obj, result, "value", state, ctx, runtime,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = call_iterator_return(iter, state, ctx, runtime);
+                return Err(e);
+            }
         };
-        let key = entry_obj
-            .get_own_property_by_name("0")
-            .unwrap_or(JsValue::UNDEFINED);
-        let value = entry_obj
-            .get_own_property_by_name("1")
-            .unwrap_or(JsValue::UNDEFINED);
-        if !is_valid_weak_key(key, runtime) {
+        let Some(entry_obj) = obj_ref(entry) else {
+            let _ = call_iterator_return(iter, state, ctx, runtime);
             return Err(JsError::Type(
-                "Invalid value used as weak map key".to_owned(),
+                "Iterator value is not an entry object".into(),
             ));
+        };
+        let key =
+            match get_object_property_with_accessors(entry_obj, entry, "0", state, ctx, runtime) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = call_iterator_return(iter, state, ctx, runtime);
+                    return Err(e);
+                }
+            };
+        let value =
+            match get_object_property_with_accessors(entry_obj, entry, "1", state, ctx, runtime) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = call_iterator_return(iter, state, ctx, runtime);
+                    return Err(e);
+                }
+            };
+        if let Err(e) = invoke_callable(adder, wm, &[key, value], state, ctx, runtime) {
+            let _ = call_iterator_return(iter, state, ctx, runtime);
+            return Err(e);
         }
-        weakmap_set_entry(wm, key, value);
     }
     Ok(wm)
 }
@@ -29962,27 +29990,40 @@ fn construct_weak_set(
     if arg0.is_null_or_undefined() {
         return Ok(ws);
     }
+    // Spec §24.4.1.2 / §24.5.1.2: adder = ? Get(set, "add"); must be callable.
+    let adder = get_own_or_inherited_prop(ws, "add", state, ctx, runtime)?;
+    if !is_callable(adder) {
+        return Err(JsError::Type(
+            "WeakSet.prototype.add is not callable".into(),
+        ));
+    }
     let iter = get_iterator(arg0, state, ctx, runtime)?;
     loop {
         let result = iterator_next(iter, state, ctx, runtime)?;
-        let result_obj = match obj_ref(result) {
-            Some(o) => o,
-            None => break,
+        let Some(result_obj) = obj_ref(result) else {
+            let _ = call_iterator_return(iter, state, ctx, runtime);
+            return Err(JsError::Type("Iterator result is not an object".into()));
         };
         let done = result_obj
             .get_own_property_by_name("done")
             .map(is_truthy)
-            .unwrap_or(true);
+            .unwrap_or(false);
         if done {
             break;
         }
-        let value = result_obj
-            .get_own_property_by_name("value")
-            .unwrap_or(JsValue::UNDEFINED);
-        if !is_valid_weak_key(value, runtime) {
-            return Err(JsError::Type("Invalid value used in weak set".to_owned()));
+        let value = match get_object_property_with_accessors(
+            result_obj, result, "value", state, ctx, runtime,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = call_iterator_return(iter, state, ctx, runtime);
+                return Err(e);
+            }
+        };
+        if let Err(e) = invoke_callable(adder, ws, &[value], state, ctx, runtime) {
+            let _ = call_iterator_return(iter, state, ctx, runtime);
+            return Err(e);
         }
-        weakset_add_entry(ws, value);
     }
     Ok(ws)
 }
