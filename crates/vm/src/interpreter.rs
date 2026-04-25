@@ -27844,8 +27844,18 @@ fn dispatch_reflect_define_property(
         .as_ptr()
         .ok_or_else(|| JsError::Type("not an object".into()))?;
     let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
-    apply_property_descriptor(obj, &prop_name, desc_val, runtime)?;
-    Ok(JsValue::TRUE)
+    // Spec §28.1.4: Reflect.defineProperty returns the boolean result
+    // of [[DefineOwnProperty]] rather than throwing on failure. Convert
+    // a TypeError raised inside apply_property_descriptor (frozen
+    // target, non-configurable redefinition, etc.) into a `false`
+    // return; other errors (e.g. abrupt completions from accessor
+    // descriptor resolution) still propagate.
+    let result = apply_property_descriptor(obj, &prop_name, desc_val, runtime);
+    match result {
+        Ok(()) => Ok(JsValue::TRUE),
+        Err(JsError::Type(_)) => Ok(JsValue::FALSE),
+        Err(e) => Err(e),
+    }
 }
 
 fn dispatch_reflect_delete_property(
