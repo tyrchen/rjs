@@ -10279,15 +10279,32 @@ fn parse_json_replacer(replacer_val: JsValue) -> JsonReplacer {
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
         if obj.class_id() == rjs_core::CLASS_ARRAY {
             let elements = collect_array_elements(obj);
-            let mut allow_list = Vec::new();
+            let mut allow_list: Vec<String> = Vec::new();
             for elem in &elements {
-                if elem.is_string()
+                let item: Option<String> = if elem.is_string()
                     && let Some(p) = elem.as_ptr()
                 {
                     let s: &JsString = unsafe { &*p.cast::<JsString>() };
-                    allow_list.push(s.to_rust_string());
+                    Some(s.to_rust_string())
                 } else if elem.is_number() {
-                    allow_list.push(to_string(*elem));
+                    Some(to_string(*elem))
+                } else if elem.is_object()
+                    && let Some(prim) = get_primitive_value(*elem)
+                {
+                    if prim.is_string() {
+                        Some(methods::js_value_to_rust_string(prim))
+                    } else if prim.is_number() {
+                        Some(to_string(prim))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(s) = item
+                    && !allow_list.contains(&s)
+                {
+                    allow_list.push(s);
                 }
             }
             return JsonReplacer::AllowList(allow_list);
@@ -10480,12 +10497,23 @@ fn json_stringify_object(
         _ => {
             // Collect own enumerable string keys (data + accessor), sorted
             let all = obj.own_enumerable_keys();
-            let mut k: Vec<String> = all
+            let k: Vec<String> = all
                 .into_iter()
                 .filter(|k| !k.starts_with("$$") && !k.starts_with("@@"))
                 .collect();
-            k.sort();
-            k
+            // Spec OrdinaryOwnPropertyKeys order: array-index keys
+            // in ascending integer order, then string keys in insertion
+            // order. Was alphabetically sorting all keys, which doesn't
+            // match the spec for either group.
+            let (mut numeric, string): (Vec<_>, Vec<_>) = k.into_iter().partition(|s| {
+                s.parse::<u32>()
+                    .ok()
+                    .filter(|n| s == &n.to_string())
+                    .is_some()
+            });
+            numeric.sort_by_key(|s| s.parse::<u32>().unwrap_or(0));
+            numeric.extend(string);
+            numeric
         }
     };
 
