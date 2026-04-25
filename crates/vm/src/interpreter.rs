@@ -320,6 +320,7 @@ impl Interpreter {
             mapped_arg_count: 0,
             new_target: JsValue::UNDEFINED,
             active_class_ctor: JsValue::UNDEFINED,
+            super_called: false,
         };
 
         // Hoist top-level function declarations: scan the bytecode for
@@ -533,9 +534,15 @@ fn route_exception(
         state.last_exception = thrown_val;
         state.pc = handler.catch_pc;
         // A finally handler runs its body with the exception pending on
-        // the frame so that `LeaveFinally` can rethrow it.
+        // the frame so that `LeaveFinally` can rethrow it. A catch
+        // handler, on the other hand, cancels any in-flight pending
+        // throw — otherwise an outer enclosing `LeaveFinally` would
+        // resurrect a stale exception (e.g. inner finally throws a
+        // *new* error that supersedes the original).
         if matches!(handler.kind, HandlerKind::Finally) {
             state.pending_throw = Some(thrown_val);
+        } else {
+            state.pending_throw = None;
         }
         Ok(())
     } else {
@@ -2443,7 +2450,20 @@ fn exec_get_prop(
         } else if name == "constructor" {
             state.stack.push(make_builtin_fn_value(BuiltinFn::StringFn));
         } else {
-            state.stack.push(JsValue::UNDEFINED);
+            // Fall through to String.prototype for user-added inherited members.
+            let mut pushed = false;
+            if let Some(proto) = make_builtin_prototype_proxy(BuiltinFn::StringFn as usize, runtime)
+                && let Some(ptr) = proto.as_ptr()
+            {
+                let p: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+                if let Some(v) = p.get_property_by_name(&name) {
+                    state.stack.push(v);
+                    pushed = true;
+                }
+            }
+            if !pushed {
+                state.stack.push(JsValue::UNDEFINED);
+            }
         }
     } else if obj_val.tag() == JsTag::FunctionBytecode as i32 {
         // Property access on a builtin function (e.g., Object.keys)
@@ -2491,7 +2511,20 @@ fn exec_get_prop(
         } else if name == "constructor" {
             state.stack.push(make_builtin_fn_value(BuiltinFn::Number));
         } else {
-            state.stack.push(JsValue::UNDEFINED);
+            // Fall through to Number.prototype for user-added inherited members.
+            let mut pushed = false;
+            if let Some(proto) = make_builtin_prototype_proxy(BuiltinFn::Number as usize, runtime)
+                && let Some(ptr) = proto.as_ptr()
+            {
+                let p: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+                if let Some(v) = p.get_property_by_name(&name) {
+                    state.stack.push(v);
+                    pushed = true;
+                }
+            }
+            if !pushed {
+                state.stack.push(JsValue::UNDEFINED);
+            }
         }
     } else if obj_val.is_bool() {
         // Boolean property access
@@ -2767,6 +2800,17 @@ fn get_object_property_with_accessors(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    // TypedArray indexed access via CanonicalNumericIndexString: "0", "1",
+    // ... must read the underlying element rather than the synthetic
+    // numeric-keyed property (which we do not store). Without this branch
+    // `Array.prototype.find.call(typedArr, ...)` and similar generic
+    // Array methods read undefined for every element.
+    if obj.has_own_property_by_name("$$is_typed_array")
+        && let Ok(idx) = name.parse::<usize>()
+        && idx.to_string() == name
+    {
+        return Ok(read_typed_array_element(obj, idx).unwrap_or(JsValue::UNDEFINED));
+    }
     // Check own data property first.
     if let Some(val) = obj.get_own_property_by_name(name) {
         return Ok(val);
@@ -4315,7 +4359,10 @@ fn exec_get_elem(
             state.stack.push(result);
             return Ok(());
         }
-        // Typed array indexed access
+        // Typed array indexed access. Per spec [[Get]] for TypedArray uses
+        // CanonicalNumericIndexString — string keys like "0" should resolve
+        // to the typed-array element, not fall through to ordinary lookup
+        // (otherwise `Array.prototype.X.call(ta, ...)` reads undefined).
         if obj.has_own_property_by_name("$$is_typed_array") {
             let idx_opt = if let Some(i) = key.as_int() {
                 if i >= 0 { Some(i as usize) } else { None }
@@ -4326,6 +4373,15 @@ fn exec_get_elem(
                 } else {
                     None
                 }
+            } else if key.is_string()
+                && let Some(ptr) = key.as_ptr()
+            {
+                let s_obj: &JsString = unsafe { &*ptr.cast::<JsString>() };
+                let s = s_obj.to_rust_string();
+                s.parse::<usize>().ok().filter(|_| {
+                    // Reject "01", "+0", " 0", etc. — only canonical decimal.
+                    s == s.parse::<usize>().unwrap().to_string()
+                })
             } else {
                 None
             };
@@ -4548,6 +4604,27 @@ fn exec_set_elem(
         let stored_val = reify_func_value(val, state);
         let globals = unsafe { &mut *state.globals };
         globals.insert(side_key, stored_val);
+    } else if state.is_strict {
+        // Strict-mode assignment to a primitive's property fails with
+        // `TypeError`. Sloppy mode silently no-ops (matching the spec
+        // behaviour where primitive wrappers are non-extensible).
+        let key_name = to_property_key(key, state, ctx, runtime)?;
+        let kind = if obj_val.tag() == JsTag::Symbol as i32 {
+            "symbol"
+        } else if obj_val.is_number() {
+            "number"
+        } else if obj_val.is_string() {
+            "string"
+        } else if obj_val.is_bool() {
+            "boolean"
+        } else if obj_val.is_big_int() {
+            "bigint"
+        } else {
+            "primitive"
+        };
+        return Err(JsError::Type(format!(
+            "Cannot create property '{key_name}' on {kind}"
+        )));
     }
     state.stack.push(val);
     Ok(())
@@ -4985,6 +5062,7 @@ fn call_user_function_with_this(
         mapped_arg_count: 0,
         new_target: JsValue::UNDEFINED,
         active_class_ctor: JsValue::UNDEFINED,
+        super_called: false,
     };
 
     run_vm_loop(&mut child_state, ctx, runtime)
@@ -6630,7 +6708,10 @@ fn dispatch_any_callable(
     if func_val.tag() == JsTag::FunctionBytecode as i32 {
         let func_idx = func_val.as_ptr().map_or(0, |p| p as usize);
         if func_idx >= CLOSURE_PTR_THRESHOLD {
-            let this_val = if state.last_prop_receiver.is_object() {
+            // Receiver is whatever the explicit setter left in
+            // `last_prop_receiver`, or UNDEFINED for free calls.
+            let has_receiver = !state.last_prop_receiver.is_undefined();
+            let this_val = if has_receiver {
                 state.last_prop_receiver
             } else {
                 JsValue::UNDEFINED
@@ -6687,6 +6768,12 @@ fn exec_call(
 
     // Pop the function reference.
     let func_val = stack_pop(&mut state.stack)?;
+
+    // `Op::Call` is a free call. Clear any stale receiver from a previous
+    // `GetProp`/`GetElem` so that `var f = obj.fn; f()` does not pass `obj`
+    // as `this`. Op::CallMethod sets `last_prop_receiver` explicitly before
+    // dispatch, so it is unaffected.
+    state.last_prop_receiver = JsValue::UNDEFINED;
 
     // Promise resolver / aggregate-handler objects are callable.
     if let Some(r) = try_call_resolver(func_val, &args, runtime) {
@@ -6765,7 +6852,14 @@ fn exec_call(
         // Real pointer to a ParsedFunction (closure stored as property)
         if func_idx >= CLOSURE_PTR_THRESHOLD {
             let is_strict = unsafe { resolve_closure_func(func_idx) }.is_strict;
-            let this_val = if state.last_prop_receiver.is_object() {
+            // If a property access just produced this callee, its receiver
+            // becomes `this`. The receiver may be a primitive (e.g. `(5).foo()`)
+            // — `coerce_this_for_call` will box it for sloppy-mode functions.
+            // A bare call (`foo()`) leaves `last_prop_receiver` as the
+            // UNDEFINED sentinel, in which case we fall back to the outer
+            // frame's `this` (non-strict) or undefined (strict).
+            let has_receiver = !state.last_prop_receiver.is_undefined();
+            let this_val = if has_receiver {
                 state.last_prop_receiver
             } else if !is_strict {
                 state.this_val
@@ -6964,6 +7058,7 @@ fn call_parsed_function_with_var_refs(
         // set state.new_target before calling this function.
         new_target: state.new_target,
         active_class_ctor: state.active_class_ctor,
+        super_called: false,
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -7054,7 +7149,9 @@ fn call_user_function(
     // When called as obj.method(), pass the receiver as `this`.
     // For non-strict functions called without a receiver, `this` is the
     // global object per ES2024 sec 10.2.1.1 (OrdinaryCallBindThis).
-    let this_val = if state.last_prop_receiver.is_object() {
+    // A primitive receiver (e.g. `(5).foo()`) is also a real receiver —
+    // `coerce_this_for_call` will box it for sloppy-mode calls.
+    let this_val = if !state.last_prop_receiver.is_undefined() {
         state.last_prop_receiver
     } else if !child_func.is_strict {
         state.this_val
@@ -7113,6 +7210,7 @@ fn call_user_function(
         },
         new_target: JsValue::UNDEFINED,
         active_class_ctor: JsValue::UNDEFINED,
+        super_called: false,
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -13502,7 +13600,7 @@ fn dispatch_string_split(
     let limit: usize = match limit_arg {
         Some(v) if !v.is_undefined() => {
             // Per spec: ToUint32(limit). NaN -> 0, Infinity -> 0xFFFFFFFF.
-            let n = value_to_number(v);
+            let n = js_to_number(v, state, ctx, runtime)?;
             if n.is_nan() || n == 0.0 {
                 0
             } else if n.is_infinite() {
@@ -18677,6 +18775,7 @@ fn call_eval(
         mapped_arg_count: 0,
         new_target: caller_new_target,
         active_class_ctor: JsValue::UNDEFINED,
+        super_called: false,
     };
 
     run_vm_loop(&mut eval_state, ctx, runtime)
@@ -18840,11 +18939,14 @@ fn create_regexp_object(
     // `eval('/' + regex.source + '/' + regex.flags)` reproduces the
     // same matcher. Per §22.2.4 these reflectors are NOT own
     // properties on instances — in the spec they come from getter
-    // accessors on RegExp.prototype — so we install them as
-    // non-enumerable, non-configurable, non-writable own data
-    // properties that still satisfy the fast path without showing
-    // up in `Object.keys(regex)`.
-    let hidden = PropertyFlags::from_raw(0);
+    // accessors on RegExp.prototype. We install them as own data
+    // properties (configurable, writable, non-enumerable) so they
+    // satisfy the fast path AND user code can shadow them via
+    // `Object.defineProperty` per the protocol used by
+    // `String.prototype.replaceAll` etc. when extracting `flags`.
+    let hidden = PropertyFlags::from_raw(
+        PropertyFlags::WRITABLE.bits() | PropertyFlags::CONFIGURABLE.bits(),
+    );
     obj.set_property_with_flags(
         "source".to_owned(),
         make_string_value(&escape_regexp_pattern(source)),
@@ -22829,6 +22931,7 @@ fn exec_call_new(
             },
             new_target: constructor,
             active_class_ctor: JsValue::UNDEFINED,
+            super_called: false,
         };
 
         let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -23101,6 +23204,7 @@ fn exec_call_new_spread(
             },
             new_target: constructor,
             active_class_ctor: JsValue::UNDEFINED,
+            super_called: false,
         };
         let result = run_vm_loop(&mut child_state, ctx, runtime);
         let globals = unsafe { &mut *state.globals };
@@ -23149,6 +23253,9 @@ fn exec_call_spread(
 
     let func_val = stack_pop(&mut state.stack)?;
 
+    // Op::CallSpread is a free call — see exec_call for rationale.
+    state.last_prop_receiver = JsValue::UNDEFINED;
+
     // Bound function: unwrap and invoke target with bound this + prepended args
     if func_val.is_object()
         && let Some(ptr) = func_val.as_ptr()
@@ -23174,7 +23281,7 @@ fn exec_call_spread(
         let func_idx = func_val.as_ptr().map_or(0, |p| p as usize);
         // Real pointer to a ParsedFunction (reified closure)
         if func_idx >= CLOSURE_PTR_THRESHOLD {
-            let this_val = if state.last_prop_receiver.is_object() {
+            let this_val = if !state.last_prop_receiver.is_undefined() {
                 state.last_prop_receiver
             } else {
                 JsValue::UNDEFINED
@@ -30670,6 +30777,15 @@ fn exec_super_call(
     }
     args.reverse();
 
+    // Spec §10.2.2 BindThisValue step 3: super() throws ReferenceError if
+    // `this` was already bound (i.e. super() ran already) in the current
+    // derived constructor frame.
+    if state.super_called {
+        return Err(JsError::Reference(
+            "Super constructor may only be called once".into(),
+        ));
+    }
+
     // Find the parent constructor via the current this object's constructor chain.
     // The class constructor object stores `$$parent_ctor` from ClassSetup.
     // We need to find it from the globals or from the constructor reference.
@@ -30691,10 +30807,13 @@ fn exec_super_call(
     let this_val = state.this_val;
     let result = call_constructor_with_this(parent_ctor, this_val, &args, state, ctx, runtime)?;
 
-    // The result of super() is the new `this`
-    if result.is_object() {
+    // The result of super() is the new `this`. Accept any heap-allocated
+    // value (object, function bytecode, etc.) so subclasses of built-ins
+    // like `class Fn extends Function {}` propagate the function value.
+    if result.is_object() || result.tag() == JsTag::FunctionBytecode as i32 {
         state.this_val = result;
     }
+    state.super_called = true;
     state.stack.push(state.this_val);
     Ok(())
 }
@@ -30717,6 +30836,12 @@ fn exec_super_call_spread(
         Vec::new()
     };
 
+    if state.super_called {
+        return Err(JsError::Reference(
+            "Super constructor may only be called once".into(),
+        ));
+    }
+
     let parent_ctor = find_parent_constructor(state);
 
     if parent_ctor.is_undefined() {
@@ -30728,9 +30853,10 @@ fn exec_super_call_spread(
     let this_val = state.this_val;
     let result = call_constructor_with_this(parent_ctor, this_val, &args, state, ctx, runtime)?;
 
-    if result.is_object() {
+    if result.is_object() || result.tag() == JsTag::FunctionBytecode as i32 {
         state.this_val = result;
     }
+    state.super_called = true;
     state.stack.push(state.this_val);
     Ok(())
 }
@@ -30947,6 +31073,7 @@ fn call_parsed_function_with_this_active(
         } else {
             active_class_ctor
         },
+        super_called: false,
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -30960,15 +31087,33 @@ fn call_parsed_function_with_this_active(
 
     let result = result?;
     // For derived constructors, super() may have replaced child_state.this_val
-    // with the result of the parent constructor (e.g. \`super(42)\` on
-    // \`class Sub extends Array\` swaps \`this\` to a real Array). Use the
+    // with the result of the parent constructor (e.g. `super(42)` on
+    // `class Sub extends Array` swaps `this` to a real Array). Use the
     // (possibly updated) child_state.this_val rather than the passed-in
-    // \`this_val\` parameter, which is the pre-super value.
-    if result.is_object() {
-        Ok(result)
-    } else {
-        Ok(child_state.this_val)
+    // `this_val` parameter, which is the pre-super value.
+    if result.is_object() || result.tag() == JsTag::FunctionBytecode as i32 {
+        return Ok(result);
     }
+    // Spec §10.2.2 [[Construct]] step 13: a derived class constructor that
+    // returns a non-object, non-undefined value triggers a TypeError. Base
+    // constructors fall back to `this` regardless of the return value type.
+    if func.is_class_ctor && func.is_derived_ctor {
+        if !result.is_undefined() {
+            return Err(JsError::Type(
+                "Derived constructors may only return object or undefined".into(),
+            ));
+        }
+        // Step 14: GetThisBinding throws ReferenceError if `super()` was
+        // never called. Spec language: "[[ThisValue]] is uninitialized".
+        if !child_state.super_called {
+            return Err(JsError::Reference(
+                "Must call super constructor in derived class before returning from derived \
+                 constructor"
+                    .into(),
+            ));
+        }
+    }
+    Ok(child_state.this_val)
 }
 
 /// `SuperGet <u32 atom>` — load `super.prop`.
@@ -31308,6 +31453,7 @@ fn exec_class_field_init(
             mapped_arg_count: 0,
             new_target: JsValue::UNDEFINED,
             active_class_ctor: JsValue::UNDEFINED,
+            super_called: false,
         };
         let _ = run_vm_loop(&mut init_state, ctx, runtime);
     }

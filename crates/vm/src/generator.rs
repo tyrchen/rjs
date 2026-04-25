@@ -220,6 +220,7 @@ pub fn resume_generator(
         mapped_arg_count: 0,
         new_target: JsValue::UNDEFINED,
         active_class_ctor: JsValue::UNDEFINED,
+        super_called: false,
     };
 
     let result = crate::interpreter::run_vm_loop(&mut frame, ctx, runtime);
@@ -334,6 +335,7 @@ pub fn resume_generator_abrupt(
         mapped_arg_count: 0,
         new_target: JsValue::UNDEFINED,
         active_class_ctor: JsValue::UNDEFINED,
+        super_called: false,
     };
 
     let result = crate::interpreter::run_vm_loop(&mut frame, ctx, runtime);

@@ -3083,11 +3083,23 @@ impl<'src> Parser<'src> {
         if has_catch {
             self.patch_label(catch_label);
 
+            // Wrap the catch body in a fresh `PushFinally` so that an
+            // exception (or `return`/`break`) inside the catch body still
+            // triggers the finally block before the signal propagates
+            // outward. The original `PushCatch` handler was popped when the
+            // catch handler activated, so without this PushFinally there
+            // is no in-frame handler covering the catch body. When no
+            // finally clause follows, `finally_label` is patched directly
+            // to the trailing `LeaveFinally` we emit unconditionally, so
+            // a throw routes through it and gets rethrown.
+            self.emit_op(Op::PushFinally);
+            self.emit_jump_placeholder(finally_label);
+
             // Re-push the finally scope for the catch block so that
             // break/continue inside the catch body also jump through
-            // the finally block. `needs_pop_catch` is false because
-            // the catch handler was already consumed by entering it.
-            self.finally_scope_stack.push((finally_label, false));
+            // the finally block. The wrapping PushFinally we just emitted
+            // means PopCatch is needed before the abrupt jump.
+            self.finally_scope_stack.push((finally_label, true));
 
             // Save locals state so the catch binding is block-scoped.
             let saved_locals_len = self.locals.len();
@@ -3151,6 +3163,10 @@ impl<'src> Parser<'src> {
 
             // Pop the finally scope we pushed for the catch block.
             self.finally_scope_stack.pop();
+
+            // Match the wrapping `PushFinally` so the catch body's normal
+            // completion falls into the finally block too.
+            self.emit_op(Op::PopCatch);
         } else {
             self.patch_label(catch_label);
         }
@@ -5144,14 +5160,22 @@ impl<'src> Parser<'src> {
                 self.had_newline = saved_nl;
             }
 
+            // Per spec §8.5 SetFunctionName: the displayed name of a private
+            // method/getter/setter includes the `#` prefix, since the lexed
+            // identifier strips it. Public method names use as-is.
+            let displayed = if is_private {
+                format!("#{name}")
+            } else {
+                name.clone()
+            };
             let func_name = if is_ctor {
                 name.clone()
             } else if is_getter {
-                format!("get {name}")
+                format!("get {displayed}")
             } else if is_setter {
-                format!("set {name}")
+                format!("set {displayed}")
             } else {
-                name.clone()
+                displayed
             };
 
             let func =

@@ -222,4 +222,9 @@ pub struct CallFrame<'a> {
     /// (`class C extends B extends A`) walk up one step per `super()`
     /// call instead of recursing forever.
     pub active_class_ctor: JsValue,
+    /// Whether `super()` has been invoked in this frame (only meaningful
+    /// for derived class constructors). Used to throw `ReferenceError`
+    /// when the body completes without calling `super()`, per spec
+    /// §10.2.2 step 14 (`GetThisBinding` on an uninitialized `[[ThisValue]]`).
+    pub super_called: bool,
 }
