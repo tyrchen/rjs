@@ -8647,22 +8647,25 @@ impl<'src> Parser<'src> {
     ) -> Result<(), ParseError> {
         // Handle computed property name: get [expr]() { ... }
         let is_computed = self.check(&Token::LBracket);
-        if is_computed {
+        let prop_name_opt = if is_computed {
             self.advance()?; // skip [
             self.parse_assignment_expr()?;
             self.expect(&Token::RBracket)?;
+            None
         } else {
             let prop_name = self.parse_property_name_string()?;
             let idx = self.add_string_constant(&prop_name);
             self.emit_op(Op::LoadConst);
             self.emit_u32(idx);
-        }
+            Some(prop_name)
+        };
 
-        let func_name = if is_computed {
-            format!("{accessor} <computed>")
-        } else {
-            // Recover the property name from the constant we just emitted
-            accessor.to_string()
+        // Spec §15.4 SetFunctionName(closure, propKey, "get" | "set"):
+        // function name is "get propName" / "set propName" for non-computed
+        // keys; for computed keys it falls through to runtime inference.
+        let func_name = match &prop_name_opt {
+            Some(name) => format!("{accessor} {name}"),
+            None => accessor.to_string(),
         };
         // Validate getter has no params, setter has exactly one param.
         if accessor == "get" {

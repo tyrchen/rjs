@@ -480,7 +480,19 @@ fn run_vm_loop_inner(
                     return Ok(state.yielded.unwrap_or(JsValue::UNDEFINED));
                 }
             }
-            Ok(DispatchResult::Return(val)) => return Ok(val),
+            Ok(DispatchResult::Return(val)) => {
+                // Spec §13.15.7 try/catch/finally: an abrupt `return`
+                // inside the try (or catch) body must run any pending
+                // `finally` blocks before unwinding the frame. Stash the
+                // return value, unwind to the nearest finally handler,
+                // and let `LeaveFinally` resume the abrupt completion.
+                if has_finally_handler(&state.catch_stack) {
+                    state.pending_abrupt_return = Some(val);
+                    unwind_to_finally(state);
+                } else {
+                    return Ok(val);
+                }
+            }
             Ok(DispatchResult::Halt) => break,
             Err(err) => {
                 route_exception(state, ctx, runtime, err)?;
@@ -23118,6 +23130,7 @@ fn exec_define_getter(
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
         let closure = reify_func_value(closure, state);
+        infer_accessor_function_name(closure, key, &name, "get", state);
         obj.define_getter(name, closure);
     }
     Ok(())
@@ -23141,9 +23154,76 @@ fn exec_define_setter(
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
         let closure = reify_func_value(closure, state);
+        infer_accessor_function_name(closure, key, &name, "set", state);
         obj.define_setter(name, closure);
     }
     Ok(())
+}
+
+/// Set a side-channel name override on an anonymous accessor function so
+/// that `Object.getOwnPropertyDescriptor(o, key).get.name` is
+/// "get propKey" / "set propKey" per spec §15.4.4 SetFunctionName step
+/// 4 (the "get"/"set" prefix).
+fn infer_accessor_function_name(
+    func: JsValue,
+    raw_key: JsValue,
+    coerced_name: &str,
+    prefix: &str,
+    state: &VmState<'_>,
+) {
+    if func.tag() != JsTag::FunctionBytecode as i32 {
+        return;
+    }
+    let idx = func.as_ptr().map_or(0, |p| p as usize);
+    if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&idx)
+        || extract_method_id_from_idx(idx).is_some()
+    {
+        return;
+    }
+    // Closures whose static name is the bare `accessor` prefix ("get"
+    // or "set") were emitted by the parser for computed-key accessors
+    // and need runtime inference. A static name like "get id" already
+    // includes the property and should be left alone.
+    let static_name: Option<String> = if idx >= CLOSURE_PTR_THRESHOLD {
+        let f = unsafe { resolve_closure_func(idx) };
+        Some(f.name.clone())
+    } else if idx < state.functions.len() {
+        Some(state.functions[idx].name.clone())
+    } else {
+        None
+    };
+    let needs_infer = match &static_name {
+        None => true,
+        Some(n) => n.is_empty() || n == prefix || n.contains("<computed>"),
+    };
+    if !needs_infer {
+        return;
+    }
+    let globals = unsafe { &mut *state.globals };
+    let key = format!("$$func_prop:{idx}:name");
+    if globals.contains_key(&key) {
+        return;
+    }
+    let prop_str = if raw_key.tag() == JsTag::Symbol as i32 {
+        let desc = as_symbol(raw_key)
+            .and_then(|s| s.description.clone())
+            .unwrap_or_default();
+        if desc.is_empty() {
+            String::new()
+        } else {
+            format!("[{desc}]")
+        }
+    } else if let Some(rest) = coerced_name.strip_prefix("@@symbol_") {
+        let id: u32 = rest.parse().unwrap_or(0);
+        match lookup_symbol_description(id) {
+            Some(desc) if !desc.is_empty() => format!("[{desc}]"),
+            _ => String::new(),
+        }
+    } else {
+        coerced_name.to_owned()
+    };
+    let name_str = format!("{prefix} {prop_str}");
+    globals.insert(key, make_string_value(&name_str));
 }
 
 /// Delete a property from an object.
