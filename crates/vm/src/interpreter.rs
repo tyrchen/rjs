@@ -4834,9 +4834,12 @@ fn ordinary_to_primitive(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    // Try first method.
+    // Try first method. Spec OrdinaryToPrimitive accepts only true
+    // primitives; functions (FunctionBytecode tag) and proxies count as
+    // objects and must fall through to the next method.
     if let Some(result) = try_call_method_on_obj(val, obj, first_name, state, ctx, runtime)?
         && !result.is_object()
+        && result.tag() != JsTag::FunctionBytecode as i32
     {
         return Ok(result);
     }
@@ -4844,6 +4847,7 @@ fn ordinary_to_primitive(
     // Try second method.
     if let Some(result) = try_call_method_on_obj(val, obj, second_name, state, ctx, runtime)?
         && !result.is_object()
+        && result.tag() != JsTag::FunctionBytecode as i32
     {
         return Ok(result);
     }
