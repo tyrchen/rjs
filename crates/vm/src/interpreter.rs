@@ -4754,6 +4754,15 @@ fn to_primitive_hint(
         }
         if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            // Namespace-style builtins (Math, JSON, Reflect) are
+            // semantically Objects, not Functions; their toString
+            // result honors @@toStringTag and yields e.g. "[object Math]".
+            if builtin_has_namespace_tag(builtin_id) {
+                let tag = builtin_to_string_tag(builtin_id);
+                if !tag.is_empty() {
+                    return Ok(make_string_value(&format!("[object {tag}]")));
+                }
+            }
             let name = builtin_constructor_name(builtin_id);
             return Ok(make_string_value(&format_native_function(name)));
         }
@@ -8914,6 +8923,15 @@ fn dispatch_function_to_string(receiver: JsValue, state: &VmState<'_>) -> Result
         }
         if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
+            // Namespace-style builtins (Math, JSON, Reflect) are
+            // semantically Objects, not Functions; their toString
+            // result honors @@toStringTag and yields e.g. "[object Math]".
+            if builtin_has_namespace_tag(builtin_id) {
+                let tag = builtin_to_string_tag(builtin_id);
+                if !tag.is_empty() {
+                    return Ok(make_string_value(&format!("[object {tag}]")));
+                }
+            }
             let name = builtin_constructor_name(builtin_id);
             return Ok(make_string_value(&format_native_function(name)));
         }
