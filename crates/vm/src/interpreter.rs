@@ -7349,7 +7349,7 @@ fn dispatch_method(
         MethodId::ArrayToSorted => dispatch_array_to_sorted(runtime, receiver, args, state, ctx),
         MethodId::ArrayToReversed => dispatch_array_to_reversed(runtime, receiver),
         MethodId::ArrayToSpliced => dispatch_array_to_spliced(runtime, receiver, args),
-        MethodId::ArrayWith => dispatch_array_with(runtime, receiver, args),
+        MethodId::ArrayWith => dispatch_array_with(runtime, receiver, args, state, ctx),
         MethodId::ArrayFlat => dispatch_array_flat(runtime, receiver, args, state, ctx),
         MethodId::ArrayFlatMap => dispatch_array_flat_map(runtime, receiver, args, state, ctx),
         MethodId::ArrayAt => dispatch_array_at(receiver, args, state, ctx, runtime),
@@ -12614,13 +12614,15 @@ fn dispatch_array_with(
     runtime: &mut JsRuntime,
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
     let obj = receiver_as_object(receiver)?;
-    let mut elements = collect_array_elements(obj);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let len = elements.len() as i32;
-
-    let index_raw = args.first().copied().map_or(0.0, value_to_number);
+    // Spec §23.1.3.39 step 2: len = ? LengthOfArrayLike(O) — coerces
+    // length via ToLength which invokes user valueOf / toString.
+    let len = get_array_length_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let index_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let index_raw = js_to_number(index_arg, state, ctx, runtime)?;
     #[allow(clippy::cast_possible_truncation)]
     let mut index = index_raw as i32;
     if index < 0 {
@@ -12630,6 +12632,12 @@ fn dispatch_array_with(
         return Err(JsError::Range("Invalid index".into()));
     }
     let value = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    let mut elements: Vec<JsValue> = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        let v =
+            get_object_property_with_accessors(obj, receiver, &i.to_string(), state, ctx, runtime)?;
+        elements.push(v);
+    }
     elements[index as usize] = value;
     Ok(build_array_from_vec(runtime, &elements))
 }
