@@ -12537,7 +12537,16 @@ fn dispatch_array_to_sorted(
         return Err(JsError::Type("comparefn is not a function".into()));
     }
     let obj = receiver_as_object(receiver)?;
-    let mut elements = collect_array_elements(obj);
+    // Spec §23.1.3.34 step 4: cache len via LengthOfArrayLike before
+    // any element reads, so accessor-driven mutations don't change the
+    // visible element count mid-iteration.
+    let len = get_array_length_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let mut elements: Vec<JsValue> = Vec::with_capacity(len.max(0) as usize);
+    for i in 0..len {
+        let v =
+            get_object_property_with_accessors(obj, receiver, &i.to_string(), state, ctx, runtime)?;
+        elements.push(v);
+    }
 
     // Stable insertion sort (same as sort but on a copy)
     for i in 1..elements.len() {
