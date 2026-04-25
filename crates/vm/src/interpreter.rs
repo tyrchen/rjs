@@ -7501,10 +7501,13 @@ fn dispatch_method(
         MethodId::NumberIsFinite => dispatch_number_is_finite(args),
         MethodId::NumberIsInteger => dispatch_number_is_integer(args),
         MethodId::NumberIsSafeInteger => dispatch_number_is_safe_integer(args),
-        MethodId::NumberParseInt => call_parse_int(args),
-        MethodId::NumberParseFloat => {
-            call_parse_float(args.first().copied().unwrap_or(JsValue::UNDEFINED))
-        }
+        MethodId::NumberParseInt => call_parse_int(args, state, ctx, runtime),
+        MethodId::NumberParseFloat => call_parse_float(
+            args.first().copied().unwrap_or(JsValue::UNDEFINED),
+            state,
+            ctx,
+            runtime,
+        ),
         MethodId::NumberToFixed => dispatch_number_to_fixed(receiver, args, state, ctx, runtime),
         MethodId::NumberToStringRadix => {
             dispatch_number_to_string_radix(receiver, args, state, ctx, runtime)
@@ -18240,8 +18243,8 @@ fn call_builtin(
             let n = js_to_number(arg0, state, ctx, runtime)?;
             Ok(JsValue::new_bool(n.is_finite()))
         }
-        id if id == BuiltinFn::ParseInt as usize => call_parse_int(args),
-        id if id == BuiltinFn::ParseFloat as usize => call_parse_float(arg0),
+        id if id == BuiltinFn::ParseInt as usize => call_parse_int(args, state, ctx, runtime),
+        id if id == BuiltinFn::ParseFloat as usize => call_parse_float(arg0, state, ctx, runtime),
         id if id == BuiltinFn::Boolean as usize => Ok(JsValue::new_bool(is_truthy(arg0))),
         id if id == BuiltinFn::Number as usize => {
             // Spec §21.1.1.1 Number(value):
@@ -21871,15 +21874,34 @@ fn is_error_builtin(id: usize) -> bool {
 }
 
 /// Dispatch `parseInt` built-in.
-fn call_parse_int(args: &[JsValue]) -> Result<JsValue, JsError> {
+fn call_parse_int(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Spec §19.2.5 step 1: ? ToString(string) — runs user
+    // valueOf/toString and propagates abrupt completions.
     let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let s = to_string(arg0);
+    let s = js_to_string(arg0, state, ctx, runtime)?;
     let trimmed = s.trim();
-    let radix = args
-        .get(1)
-        .map(|v| to_number(*v) as u32)
-        .filter(|&r| (2..=36).contains(&r))
-        .unwrap_or(10);
+    // Spec step 7: radix = ? ToInt32(radix). Use js_to_number to invoke
+    // any valueOf/toString.
+    let radix_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let radix_raw = if radix_arg.is_undefined() {
+        10
+    } else {
+        let n = js_to_number(radix_arg, state, ctx, runtime)?;
+        if n.is_nan() || n == 0.0 { 10 } else { n as u32 }
+    };
+    let radix = if (2..=36).contains(&radix_raw) {
+        radix_raw
+    } else if radix_raw == 0 {
+        10
+    } else {
+        return Ok(JsValue::new_float64(f64::NAN));
+    };
 
     let (negative, digits) = if let Some(rest) = trimmed.strip_prefix('-') {
         (true, rest)
@@ -21924,8 +21946,14 @@ fn call_parse_int(args: &[JsValue]) -> Result<JsValue, JsError> {
 }
 
 /// Dispatch `parseFloat` built-in.
-fn call_parse_float(arg0: JsValue) -> Result<JsValue, JsError> {
-    let s = to_string(arg0);
+fn call_parse_float(
+    arg0: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Spec §19.2.4 step 1: ? ToString(string).
+    let s = js_to_string(arg0, state, ctx, runtime)?;
     let trimmed = s.trim();
     // parseFloat should parse as much valid float as possible
     let valid_len = parse_float_prefix_len(trimmed);
