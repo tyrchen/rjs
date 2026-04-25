@@ -24806,10 +24806,19 @@ fn invoke_promise_then(
             "cannot invoke `then` on null or undefined".into(),
         ));
     }
-    // Spec calls `Invoke(p, "then", ...)` which respects user-overridden `.then`.
-    let then_fn = get_own_or_inherited_prop(p, "then", state, ctx, runtime)?;
+    // Spec §27.2.5.1 / §27.2.5.3 / §27.2.5.7: `Invoke(promise, "then", …)`.
+    // For primitive `this` values, ToObject creates a wrapper and the
+    // lookup walks <Type>.prototype, so user-overridden `.then` on
+    // Boolean.prototype / Number.prototype / String.prototype / etc.
+    // is observed.
+    let lookup_target = if p.is_object() || p.tag() == JsTag::FunctionBytecode as i32 {
+        p
+    } else {
+        to_object_value(runtime, p)?
+    };
+    let then_fn = get_own_or_inherited_prop(lookup_target, "then", state, ctx, runtime)?;
     if !then_fn.is_undefined() && is_callable(then_fn) {
-        return invoke_callable(then_fn, p, &[onf, onr], state, ctx, runtime);
+        return invoke_callable(then_fn, lookup_target, &[onf, onr], state, ctx, runtime);
     }
     // Fall back to built-in then for real promises without override.
     if promise_state_ptr(p).is_some() {
