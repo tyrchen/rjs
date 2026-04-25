@@ -7942,10 +7942,10 @@ fn dispatch_method(
             dispatch_object_get_own_property_symbols(runtime, args)
         }
         // URI encoding/decoding
-        MethodId::EncodeURIComponent => dispatch_encode_uri_component(args),
-        MethodId::DecodeURIComponent => dispatch_decode_uri_component(args),
-        MethodId::EncodeURI => dispatch_encode_uri(args),
-        MethodId::DecodeURI => dispatch_decode_uri(args),
+        MethodId::EncodeURIComponent => dispatch_encode_uri_component(args, state, ctx, runtime),
+        MethodId::DecodeURIComponent => dispatch_decode_uri_component(args, state, ctx, runtime),
+        MethodId::EncodeURI => dispatch_encode_uri(args, state, ctx, runtime),
+        MethodId::DecodeURI => dispatch_decode_uri(args, state, ctx, runtime),
         // BigInt static methods
         MethodId::BigIntAsUintN => dispatch_bigint_as_uint_n(args, state, ctx, runtime),
         MethodId::BigIntAsIntN => dispatch_bigint_as_int_n(args, state, ctx, runtime),
@@ -9014,8 +9014,18 @@ fn dispatch_object_get_own_property_symbols(
 }
 
 /// `encodeURIComponent(str)` — encode a URI component.
-fn dispatch_encode_uri_component(args: &[JsValue]) -> Result<JsValue, JsError> {
-    let s = value_to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+fn dispatch_encode_uri_component(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let s = js_to_string(
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+        state,
+        ctx,
+        runtime,
+    )?;
     let mut result = String::with_capacity(s.len());
     for ch in s.chars() {
         if ch.is_ascii_alphanumeric()
@@ -9034,8 +9044,18 @@ fn dispatch_encode_uri_component(args: &[JsValue]) -> Result<JsValue, JsError> {
 }
 
 /// `decodeURIComponent(str)` — decode a URI component.
-fn dispatch_decode_uri_component(args: &[JsValue]) -> Result<JsValue, JsError> {
-    let s = value_to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+fn dispatch_decode_uri_component(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let s = js_to_string(
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+        state,
+        ctx,
+        runtime,
+    )?;
     match decode_percent_encoded(&s, false) {
         Some(decoded) => Ok(make_string_value(&decoded)),
         None => Err(JsError::Uri("URI malformed".into())),
@@ -9043,8 +9063,18 @@ fn dispatch_decode_uri_component(args: &[JsValue]) -> Result<JsValue, JsError> {
 }
 
 /// `encodeURI(str)` — encode a complete URI (preserves reserved chars).
-fn dispatch_encode_uri(args: &[JsValue]) -> Result<JsValue, JsError> {
-    let s = value_to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+fn dispatch_encode_uri(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let s = js_to_string(
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+        state,
+        ctx,
+        runtime,
+    )?;
     let mut result = String::with_capacity(s.len());
     for ch in s.chars() {
         if ch.is_ascii_alphanumeric()
@@ -9084,8 +9114,18 @@ fn dispatch_encode_uri(args: &[JsValue]) -> Result<JsValue, JsError> {
 }
 
 /// `decodeURI(str)` — decode a complete URI (preserves reserved chars).
-fn dispatch_decode_uri(args: &[JsValue]) -> Result<JsValue, JsError> {
-    let s = value_to_string(args.first().copied().unwrap_or(JsValue::UNDEFINED));
+fn dispatch_decode_uri(
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let s = js_to_string(
+        args.first().copied().unwrap_or(JsValue::UNDEFINED),
+        state,
+        ctx,
+        runtime,
+    )?;
     match decode_percent_encoded(&s, true) {
         Some(decoded) => Ok(make_string_value(&decoded)),
         None => Err(JsError::Uri("URI malformed".into())),
