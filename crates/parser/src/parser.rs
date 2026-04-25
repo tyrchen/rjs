@@ -7576,6 +7576,29 @@ impl<'src> Parser<'src> {
                         self.validate_private_name_usage(&pn)?;
                         let atom = self.intern_private_name(&pn);
                         self.advance()?;
+                        // Same treatment as public dot-access: when the
+                        // private get is immediately followed by `(`, emit a
+                        // method-call sequence so the receiver propagates
+                        // explicitly through `CallMethod` instead of being
+                        // recovered from a (possibly cleared) last_prop_receiver.
+                        if self.check(&Token::LParen) {
+                            self.emit_op(Op::Dup);
+                            self.emit_op(Op::PrivateGet);
+                            self.emit_u32(atom);
+                            self.advance()?;
+                            let argc = self.parse_arguments_maybe_spread()?;
+                            self.expect(&Token::RParen)?;
+                            match argc {
+                                Some(n) => {
+                                    self.emit_op(Op::CallMethod);
+                                    self.emit_u16(n);
+                                }
+                                None => {
+                                    self.emit_op(Op::CallMethodSpread);
+                                }
+                            }
+                            continue;
+                        }
                         self.emit_op(Op::PrivateGet);
                         self.emit_u32(atom);
                     } else {

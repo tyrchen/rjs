@@ -6769,12 +6769,6 @@ fn exec_call(
     // Pop the function reference.
     let func_val = stack_pop(&mut state.stack)?;
 
-    // `Op::Call` is a free call. Clear any stale receiver from a previous
-    // `GetProp`/`GetElem` so that `var f = obj.fn; f()` does not pass `obj`
-    // as `this`. Op::CallMethod sets `last_prop_receiver` explicitly before
-    // dispatch, so it is unaffected.
-    state.last_prop_receiver = JsValue::UNDEFINED;
-
     // Promise resolver / aggregate-handler objects are callable.
     if let Some(r) = try_call_resolver(func_val, &args, runtime) {
         state.stack.push(r?);
@@ -23252,9 +23246,6 @@ fn exec_call_spread(
     };
 
     let func_val = stack_pop(&mut state.stack)?;
-
-    // Op::CallSpread is a free call — see exec_call for rationale.
-    state.last_prop_receiver = JsValue::UNDEFINED;
 
     // Bound function: unwrap and invoke target with bound this + prepended args
     if func_val.is_object()
