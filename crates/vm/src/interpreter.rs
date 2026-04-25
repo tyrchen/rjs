@@ -7347,7 +7347,7 @@ fn dispatch_method(
             dispatch_array_find_last_index(receiver, args, state, ctx, runtime)
         }
         MethodId::ArrayToSorted => dispatch_array_to_sorted(runtime, receiver, args, state, ctx),
-        MethodId::ArrayToReversed => dispatch_array_to_reversed(runtime, receiver),
+        MethodId::ArrayToReversed => dispatch_array_to_reversed(runtime, receiver, state, ctx),
         MethodId::ArrayToSpliced => dispatch_array_to_spliced(runtime, receiver, args),
         MethodId::ArrayWith => dispatch_array_with(runtime, receiver, args, state, ctx),
         MethodId::ArrayFlat => dispatch_array_flat(runtime, receiver, args, state, ctx),
@@ -12560,9 +12560,19 @@ fn dispatch_array_to_sorted(
 fn dispatch_array_to_reversed(
     runtime: &mut JsRuntime,
     receiver: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
     let obj = receiver_as_object(receiver)?;
-    let mut elements = collect_array_elements(obj);
+    // Spec §23.1.3.36 step 2: cache len via LengthOfArrayLike before
+    // iterating so user-side mutations don't affect element count.
+    let len = get_array_length_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let mut elements: Vec<JsValue> = Vec::with_capacity(len.max(0) as usize);
+    for i in 0..len {
+        let v =
+            get_object_property_with_accessors(obj, receiver, &i.to_string(), state, ctx, runtime)?;
+        elements.push(v);
+    }
     elements.reverse();
     Ok(build_array_from_vec(runtime, &elements))
 }
