@@ -18273,7 +18273,9 @@ fn call_builtin(
             // Array() as function behaves identically to new Array()
             construct_array(runtime, args)
         }
-        id if id == BuiltinFn::Function as usize => new_function_constructor(runtime, args),
+        id if id == BuiltinFn::Function as usize => {
+            new_function_constructor(runtime, args, state, ctx)
+        }
         id if id == BuiltinFn::RegExp as usize => construct_regexp(runtime, args),
         id if id == BuiltinFn::AggregateError as usize => {
             create_aggregate_error(runtime, args, state, ctx)
@@ -18456,21 +18458,25 @@ fn call_eval(
 /// Constructs a function by concatenating parameters and body into a source
 /// string, parsing it, and returning a closure value.
 fn new_function_constructor(
-    _runtime: &mut JsRuntime,
+    runtime: &mut JsRuntime,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
-    // Build the source: "function anonymous(params) { body }"
+    // Build the source: "function anonymous(params) { body }". Per spec
+    // §20.2.1.1.1, every argument is coerced via ToString which invokes
+    // user valueOf / toString and propagates abrupt completions.
     let (params_str, body_str) = if args.is_empty() {
         (String::new(), String::new())
     } else if args.len() == 1 {
-        (String::new(), to_string(args[0]))
+        (String::new(), js_to_string(args[0], state, ctx, runtime)?)
     } else {
-        let param_parts: Vec<String> = args[..args.len() - 1]
-            .iter()
-            .map(|a| to_string(*a))
-            .collect();
+        let mut param_parts: Vec<String> = Vec::with_capacity(args.len() - 1);
+        for a in &args[..args.len() - 1] {
+            param_parts.push(js_to_string(*a, state, ctx, runtime)?);
+        }
         let params = param_parts.join(",");
-        let body = to_string(args[args.len() - 1]);
+        let body = js_to_string(args[args.len() - 1], state, ctx, runtime)?;
         (params, body)
     };
 
@@ -18796,7 +18802,9 @@ fn new_builtin(
         id if id == BuiltinFn::FinalizationRegistry as usize => {
             construct_finalization_registry(runtime, args)
         }
-        id if id == BuiltinFn::Function as usize => new_function_constructor(runtime, args),
+        id if id == BuiltinFn::Function as usize => {
+            new_function_constructor(runtime, args, state, ctx)
+        }
         id if id == BuiltinFn::Proxy as usize => construct_proxy(runtime, args),
         id if id == BuiltinFn::RegExp as usize => construct_regexp(runtime, args),
         id if id == BuiltinFn::Date as usize => construct_date(runtime, args, state, ctx),
