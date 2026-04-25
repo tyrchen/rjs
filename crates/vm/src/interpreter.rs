@@ -4,7 +4,13 @@
 //! using a stack-based virtual machine. It handles arithmetic, comparisons,
 //! control flow, variable access, and basic object operations.
 
-use std::{cell::RefCell, collections::HashMap, fmt::Write, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    fmt::Write,
+    rc::Rc,
+    sync::{Mutex, OnceLock},
+};
 
 use rjs_core::{
     Job, JsBigInt, JsContext, JsError, JsObject, JsRuntime, JsString, JsSymbol, JsTag, JsValue,
@@ -616,6 +622,15 @@ fn dispatch_op(
         Some(Op::ToPropertyKey) => {
             let val = stack_pop(&mut state.stack)?;
             let key = to_property_key(val, state, ctx, runtime)?;
+            // Remember the original Symbol's description by id so
+            // anonymous-function name inference (which only sees the
+            // coerced "@@symbol_<id>" string) can recover the spec
+            // "[description]" form.
+            if val.tag() == JsTag::Symbol as i32
+                && let Some(sym) = as_symbol(val)
+            {
+                register_symbol_description(sym.id, sym.description.clone());
+            }
             state.stack.push(make_string_value(&key));
         }
         Some(Op::Jump) => exec_jump(state)?,
@@ -15798,7 +15813,14 @@ fn build_function_value_descriptor(
     let func_prop_key = format!("$$func_prop:{func_idx}:{prop_name}");
     let globals_ref = unsafe { &*globals };
     if let Some(val) = globals_ref.get(&func_prop_key) {
-        return make_data_descriptor(*val, true, false, true, runtime);
+        // `name` and `length` keep their spec descriptor flags ({writable:
+        // false, enumerable: false, configurable: true}) when the override
+        // came from anonymous-function name inference; explicit user
+        // defineProperty calls will have already updated the side channel
+        // alongside the descriptor we cannot recover here, so the default
+        // matches the spec behavior in the common case.
+        let writable = !matches!(prop_name, "name" | "length" | "prototype");
+        return make_data_descriptor(*val, writable, false, true, runtime);
     }
 
     // --- Bound method: only `.length` and `.name` ---
@@ -22947,10 +22969,109 @@ fn exec_define_property(
         // closure can be invoked from any frame (e.g. a generator body with
         // its own `functions` slice).
         let stored = reify_func_value(value, state);
+        // Spec §13.2.5.5 PropertyDefinitionEvaluation step 8: for an
+        // anonymous function-valued property, set the function's name to
+        // the property key (with brackets for symbol keys).
+        infer_anonymous_function_name(stored, key, &name, state);
         obj.set_property_by_name(name, stored);
     }
     // The object remains on the stack.
     Ok(())
+}
+
+/// Registry of symbol descriptions indexed by symbol id. Populated lazily
+/// when `Op::ToPropertyKey` coerces a Symbol to its `@@symbol_<id>` form,
+/// so downstream code (notably anonymous-function name inference) can
+/// recover the spec "[description]" representation after the original
+/// Symbol value has been replaced by its internal-key string.
+fn symbol_description_registry() -> &'static Mutex<HashMap<u32, Option<String>>> {
+    static REG: OnceLock<Mutex<HashMap<u32, Option<String>>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_symbol_description(id: u32, description: Option<String>) {
+    if let Ok(mut g) = symbol_description_registry().lock() {
+        g.entry(id).or_insert(description);
+    }
+}
+
+fn lookup_symbol_description(id: u32) -> Option<String> {
+    symbol_description_registry()
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&id).cloned().unwrap_or(None))
+}
+
+/// Set a side-channel name override on an anonymous function value when
+/// it's bound to an object property literal (computed or symbol key).
+fn infer_anonymous_function_name(
+    func: JsValue,
+    raw_key: JsValue,
+    coerced_name: &str,
+    state: &VmState<'_>,
+) {
+    if func.tag() != JsTag::FunctionBytecode as i32 {
+        return;
+    }
+    let idx = func.as_ptr().map_or(0, |p| p as usize);
+    // Real builtins / bound methods carry their own canonical names.
+    if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&idx)
+        || extract_method_id_from_idx(idx).is_some()
+    {
+        return;
+    }
+    // Don't overwrite a name that the function already has via the
+    // closure's static `name` field (e.g. `xId: function x(){}`).
+    let static_name: Option<String> = if idx >= CLOSURE_PTR_THRESHOLD {
+        let f = unsafe { resolve_closure_func(idx) };
+        if f.name.is_empty() {
+            None
+        } else {
+            Some(f.name.clone())
+        }
+    } else if idx < state.functions.len() {
+        let f = &state.functions[idx];
+        if f.name.is_empty() {
+            None
+        } else {
+            Some(f.name.clone())
+        }
+    } else {
+        None
+    };
+    if static_name.is_some() {
+        return;
+    }
+    let globals = unsafe { &mut *state.globals };
+    let key = format!("$$func_prop:{idx}:name");
+    if globals.contains_key(&key) {
+        return;
+    }
+    // Symbol keys: name is "[description]" or "" for anonymous symbols.
+    let name_str = if raw_key.tag() == JsTag::Symbol as i32 {
+        let desc = as_symbol(raw_key)
+            .and_then(|s| s.description.clone())
+            .unwrap_or_default();
+        if desc.is_empty() {
+            String::new()
+        } else {
+            format!("[{desc}]")
+        }
+    } else if let Some(rest) = coerced_name.strip_prefix("@@symbol_") {
+        // The compiler emits Op::ToPropertyKey which coerces a Symbol to
+        // its internal "@@symbol_<id>" string before pushing. Op
+        // ToPropertyKey records the description in a global registry; if
+        // we have it, format as "[description]"; otherwise treat as
+        // anonymous (matches the spec result of "" for `Symbol()` keys).
+        let id: u32 = rest.parse().unwrap_or(0);
+        match lookup_symbol_description(id) {
+            Some(desc) if !desc.is_empty() => format!("[{desc}]"),
+            _ => String::new(),
+        }
+    } else {
+        coerced_name.to_owned()
+    };
+    globals.insert(key, make_string_value(&name_str));
 }
 
 /// Like `exec_define_property` but without the §B.3.1 `__proto__`
@@ -22973,6 +23094,7 @@ fn exec_define_own_property(
             .ok_or_else(|| JsError::Type("not an object".into()))?;
         let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
         let stored = reify_func_value(value, state);
+        infer_anonymous_function_name(stored, key, &name, state);
         obj.set_property_by_name(name, stored);
     }
     Ok(())
