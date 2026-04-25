@@ -7957,9 +7957,15 @@ fn dispatch_method(
         MethodId::RegExpSymbolReplace => {
             dispatch_regexp_symbol_replace(receiver, args, state, ctx, runtime)
         }
-        MethodId::RegExpSymbolSearch => dispatch_regexp_symbol_search(receiver, args, runtime),
-        MethodId::RegExpSymbolSplit => dispatch_regexp_symbol_split(receiver, args, runtime),
-        MethodId::RegExpSymbolMatchAll => dispatch_regexp_symbol_match_all(receiver, args, runtime),
+        MethodId::RegExpSymbolSearch => {
+            dispatch_regexp_symbol_search(receiver, args, state, ctx, runtime)
+        }
+        MethodId::RegExpSymbolSplit => {
+            dispatch_regexp_symbol_split(receiver, args, state, ctx, runtime)
+        }
+        MethodId::RegExpSymbolMatchAll => {
+            dispatch_regexp_symbol_match_all(receiver, args, state, ctx, runtime)
+        }
         // Reflect static methods
         MethodId::ReflectApply => dispatch_reflect_apply(args, state, ctx, runtime),
         MethodId::ReflectConstruct => dispatch_reflect_construct(args, state, ctx, runtime),
@@ -9289,8 +9295,9 @@ fn dispatch_regexp_symbol_match(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    // This delegates to exec and handles global/non-global cases.
-    let input = args.first().copied().map(to_string).unwrap_or_default();
+    // Spec §22.2.5.6 step 4: ? ToString(string) — runs user toString.
+    let input_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let input = js_to_string(input_arg, state, ctx, runtime)?;
     let obj_ptr = receiver
         .as_ptr()
         .ok_or_else(|| JsError::Type("not a RegExp object".into()))?;
@@ -9493,9 +9500,14 @@ fn dispatch_regexp_symbol_replace(
 fn dispatch_regexp_symbol_search(
     receiver: JsValue,
     args: &[JsValue],
-    _runtime: &mut JsRuntime,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let input = args.first().copied().map(to_string).unwrap_or_default();
+    // Spec §22.2.5.11 step 4: ? ToString(string).
+    let input_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let input = js_to_string(input_arg, state, ctx, runtime)?;
+    let _ = runtime;
     let obj_ptr = receiver
         .as_ptr()
         .ok_or_else(|| JsError::Type("not a RegExp object".into()))?;
@@ -9527,15 +9539,20 @@ fn dispatch_regexp_symbol_search(
 fn dispatch_regexp_symbol_split(
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let input = args.first().copied().map(to_string).unwrap_or_default();
+    // Spec §22.2.5.13 step 4: ? ToString(string).
+    let input_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let input = js_to_string(input_arg, state, ctx, runtime)?;
     let limit_val = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
     let limit = if limit_val.is_undefined() {
         u32::MAX
     } else {
+        // Spec step 18.b: limit = ? ToUint32(limit).
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let n = value_to_number(limit_val) as u32;
+        let n = js_to_number(limit_val, state, ctx, runtime)? as u32;
         n
     };
 
@@ -9597,10 +9614,13 @@ fn dispatch_regexp_symbol_split(
 fn dispatch_regexp_symbol_match_all(
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    // Simplified: return all match result arrays as an array
-    let input = args.first().copied().map(to_string).unwrap_or_default();
+    // Spec §22.2.5.8 step 4: ? ToString(string).
+    let input_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let input = js_to_string(input_arg, state, ctx, runtime)?;
     let obj_ptr = receiver
         .as_ptr()
         .ok_or_else(|| JsError::Type("not a RegExp object".into()))?;
