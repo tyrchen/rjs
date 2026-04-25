@@ -10215,7 +10215,22 @@ fn dispatch_json_stringify(
     // Build circular reference detection stack
     let mut stack: Vec<*const u8> = Vec::new();
 
-    let result = json_stringify_value(value, &replacer, &gap, "", &mut stack, runtime, state, ctx)?;
+    // Spec §25.5.2 step 11–13: wrap the value in `{"": value}` and call
+    // SerializeJSONProperty with key="" so a replacer function receives
+    // the root value with key="".
+    let shape = rjs_core::Shape::new(None);
+    let mut wrapper_obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    wrapper_obj.set_property_by_name(String::new(), value);
+    let wrapper = leak_object(runtime, wrapper_obj);
+    let mut root_value = value;
+    if let JsonReplacer::Function(func) = &replacer {
+        let key_val = methods::make_string_value("");
+        root_value = invoke_callable(*func, wrapper, &[key_val, value], state, ctx, runtime)?;
+    }
+
+    let result = json_stringify_value(
+        root_value, &replacer, &gap, "", &mut stack, runtime, state, ctx,
+    )?;
 
     match result {
         Some(s) => Ok(methods::make_string_value(&s)),
