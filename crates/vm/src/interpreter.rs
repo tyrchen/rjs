@@ -3049,6 +3049,17 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
         );
     }
 
+    // `Array.prototype` is itself an Array exotic object: spec §22.1.3
+    // says `Array.prototype` has `length = 0` with `{writable:true,
+    // enumerable:false, configurable:false}`.
+    if builtin_id == BuiltinFn::Array as usize {
+        obj.set_property_with_flags(
+            "length".to_owned(),
+            JsValue::new_int(0),
+            rjs_core::PropertyFlags::from_raw(rjs_core::PropertyFlags::WRITABLE.bits()),
+        );
+    }
+
     // Populate prototype with method values so that e.g.
     // `Map.prototype.get` resolves to the correct built-in method.
     // All builtin prototype methods are non-enumerable per spec.
@@ -4127,7 +4138,13 @@ fn exec_set_prop(
             .map(|g| g.as_ptr() == obj_val.as_ptr())
             .unwrap_or(false);
         if obj.class_id() == rjs_core::CLASS_ARRAY && name == "length" {
-            array_set_length(obj, val, state.is_strict)?;
+            // Spec §10.4.2.4 ArraySetLength step 3.b: coerce the candidate
+            // length through ToUint32(ToNumber(...)) before any mutation.
+            // js_to_number invokes user valueOf/Symbol.toPrimitive and
+            // unwraps wrapper objects, so `arr.length = new Number(2)`
+            // works as expected.
+            let len_num = js_to_number(val, state, ctx, runtime)?;
+            array_set_length(obj, JsValue::new_float64(len_num), state.is_strict)?;
             if is_global_this {
                 let globals = unsafe { &mut *state.globals };
                 globals.insert(name, val);
@@ -12155,11 +12172,19 @@ fn dispatch_array_last_index_of(
     let len = raw_len.max(0);
     let from = if args.len() >= 2 {
         let raw = js_to_number(args[1], state, ctx, runtime)?;
-        if raw.is_nan() {
+        // Spec §22.1.3.18 step 5: -Infinity → return -1.
+        if raw == f64::NEG_INFINITY {
             return Ok(JsValue::new_int(-1));
         }
+        // ToIntegerOrInfinity: NaN → 0; +∞ → len-1; otherwise truncate.
         #[allow(clippy::cast_possible_truncation)]
-        let idx = raw as i32;
+        let idx = if raw.is_nan() {
+            0
+        } else if raw == f64::INFINITY {
+            len - 1
+        } else {
+            raw.trunc() as i32
+        };
         if idx < 0 { len + idx } else { idx.min(len - 1) }
     } else {
         len - 1
@@ -12678,8 +12703,16 @@ fn dispatch_array_from(
     {
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
         let sym_key = format!("@@symbol_{SYM_ITERATOR}");
-        let has_iter = obj.get_property_by_name(&sym_key).is_some()
-            || resolve_object_method(obj, &sym_key).is_some();
+        // Spec step 4: GetMethod(items, @@iterator) — invokes accessor
+        // getters and propagates any abrupt completion before falling
+        // back to the array-like path.
+        let iter_method =
+            get_object_property_with_accessors(obj, source, &sym_key, state, ctx, runtime)?;
+        let has_iter = if !iter_method.is_undefined() && !iter_method.is_null() {
+            true
+        } else {
+            resolve_object_method(obj, &sym_key).is_some()
+        };
 
         if has_iter {
             // Use iterator protocol
@@ -22637,10 +22670,20 @@ fn exec_array_append_spread(
         && let Some(ptr) = iter_val.as_ptr()
     {
         let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
-        // Check for user-defined Symbol.iterator
+        // Check for user-defined Symbol.iterator. Generator/iterator-helper
+        // instances are themselves iterators (their @@iterator is the
+        // identity from %IteratorPrototype%), so include them here.
         let sym_key = format!("@@symbol_{SYM_ITERATOR}");
         let has_symbol_iter = obj.get_property_by_name(&sym_key).is_some()
-            || resolve_object_method(obj, &sym_key).is_some();
+            || resolve_object_method(obj, &sym_key).is_some()
+            || obj.has_own_property_by_name("__is_generator__")
+            || obj.has_own_property_by_name("__is_async_generator__")
+            || obj.has_own_property_by_name("$$iter_kind")
+            || obj.has_own_property_by_name("$$iter_helper_kind")
+            || obj.has_own_property_by_name("$$is_arguments")
+            || obj.has_own_property_by_name("$$is_typed_array")
+            || obj.has_own_property_by_name("$$map_data")
+            || obj.has_own_property_by_name("$$set_data");
         if has_symbol_iter && obj.class_id() != rjs_core::CLASS_ARRAY {
             // Use the iterator protocol
             let iter = get_iterator(iter_val, state, ctx, runtime)?;
