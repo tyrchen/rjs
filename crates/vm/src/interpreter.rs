@@ -7382,7 +7382,7 @@ fn dispatch_method(
             ITER_KIND_ARRAY_ENTRIES,
             receiver,
         )),
-        MethodId::ArrayFrom => dispatch_array_from(runtime, args, state, ctx),
+        MethodId::ArrayFrom => dispatch_array_from(runtime, receiver, args, state, ctx),
         MethodId::ArrayFromAsync => dispatch_array_from_async(runtime, args, state, ctx),
         MethodId::ArrayOf => dispatch_array_of(runtime, receiver, args, state, ctx),
         MethodId::StringCharAt => dispatch_string_char_at(receiver, args, state, ctx, runtime),
@@ -12941,6 +12941,7 @@ fn dispatch_array_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
 
 fn dispatch_array_from(
     runtime: &mut JsRuntime,
+    receiver: JsValue,
     args: &[JsValue],
     state: &mut VmState<'_>,
     ctx: &mut JsContext,
@@ -13003,6 +13004,16 @@ fn dispatch_array_from(
         if has_iter {
             // Use iterator protocol
             let iter = get_iterator(source, state, ctx, runtime)?;
+            // Spec §22.1.2.1 step 5: if IsConstructor(C), Construct(C, [])
+            // for the result; otherwise use ArrayCreate(0).
+            let is_user_ctor = is_constructor(receiver)
+                && (receiver.tag() != JsTag::FunctionBytecode as i32
+                    || extract_builtin_id(receiver) != Some(BuiltinFn::Array as usize));
+            let target = if is_user_ctor {
+                construct_value(receiver, &[], receiver, state, ctx, runtime)?
+            } else {
+                build_array_from_vec(runtime, &[])
+            };
             let mut result = Vec::new();
             let mut k: i32 = 0;
             for _ in 0..100_000 {
@@ -13028,17 +13039,82 @@ fn dispatch_array_from(
                     break;
                 }
             }
+            // Write into the target; for user constructors we set as
+            // own properties; for the default Array we just rebuild.
+            if is_user_ctor
+                && let Some(target_ptr) = target.as_ptr()
+                && target.is_object()
+            {
+                let target_obj: &mut JsObject = unsafe { &mut *target_ptr.cast::<JsObject>() };
+                for (i, v) in result.iter().enumerate() {
+                    target_obj.set_property_by_name(i.to_string(), *v);
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                target_obj.set_property_by_name(
+                    "length".to_owned(),
+                    JsValue::new_int(result.len() as i32),
+                );
+                return Ok(target);
+            }
             return Ok(build_array_from_vec(runtime, &result));
         }
 
         // Array-like: use length property
-        let len = get_array_length(obj);
+        let len = get_array_length_with_accessors(obj, source, state, ctx, runtime)?;
 
-        let mut result = Vec::with_capacity(len as usize);
+        // Spec §22.1.2.1 step 12-13: if this is a constructor, call
+        // Construct(C, [len]); else create a plain array.
+        let is_user_ctor = is_constructor(receiver)
+            && (receiver.tag() != JsTag::FunctionBytecode as i32
+                || extract_builtin_id(receiver) != Some(BuiltinFn::Array as usize));
+        if is_user_ctor {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let target = construct_value(
+                receiver,
+                &[JsValue::new_int(len)],
+                receiver,
+                state,
+                ctx,
+                runtime,
+            )?;
+            if let Some(target_ptr) = target.as_ptr()
+                && target.is_object()
+            {
+                for i in 0..len {
+                    let val = get_object_property_with_accessors(
+                        obj,
+                        source,
+                        &i.to_string(),
+                        state,
+                        ctx,
+                        runtime,
+                    )?;
+                    let mapped = if let Some(mf) = map_fn {
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                        let idx = JsValue::new_int(i);
+                        call_js_function_with_this(mf, this_arg, &[val, idx], state, ctx, runtime)?
+                    } else {
+                        val
+                    };
+                    let target_obj: &mut JsObject = unsafe { &mut *target_ptr.cast::<JsObject>() };
+                    target_obj.set_property_by_name(i.to_string(), mapped);
+                }
+                let target_obj: &mut JsObject = unsafe { &mut *target_ptr.cast::<JsObject>() };
+                target_obj.set_property_by_name("length".to_owned(), JsValue::new_int(len));
+            }
+            return Ok(target);
+        }
+
+        let mut result = Vec::with_capacity(len.max(0) as usize);
         for i in 0..len {
-            let val = obj
-                .get_property_by_name(&i.to_string())
-                .unwrap_or(JsValue::UNDEFINED);
+            let val = get_object_property_with_accessors(
+                obj,
+                source,
+                &i.to_string(),
+                state,
+                ctx,
+                runtime,
+            )?;
             let mapped = if let Some(mf) = map_fn {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
                 let idx = JsValue::new_int(i);
@@ -13117,7 +13193,7 @@ fn dispatch_array_from_async(
     // implement true asynchronous wait, so we just route the value through
     // a `.then` callback chain. For the common case where the source is an
     // ordinary iterable, dispatch_array_from succeeds immediately.
-    let result = dispatch_array_from(runtime, args, state, ctx);
+    let result = dispatch_array_from(runtime, JsValue::UNDEFINED, args, state, ctx);
     match result {
         Ok(arr) => promise_resolve(runtime, promise, arr),
         Err(e) => {
