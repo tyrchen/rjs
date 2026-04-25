@@ -7348,7 +7348,7 @@ fn dispatch_method(
         }
         MethodId::ArrayToSorted => dispatch_array_to_sorted(runtime, receiver, args, state, ctx),
         MethodId::ArrayToReversed => dispatch_array_to_reversed(runtime, receiver, state, ctx),
-        MethodId::ArrayToSpliced => dispatch_array_to_spliced(runtime, receiver, args),
+        MethodId::ArrayToSpliced => dispatch_array_to_spliced(runtime, receiver, args, state, ctx),
         MethodId::ArrayWith => dispatch_array_with(runtime, receiver, args, state, ctx),
         MethodId::ArrayFlat => dispatch_array_flat(runtime, receiver, args, state, ctx),
         MethodId::ArrayFlatMap => dispatch_array_flat_map(runtime, receiver, args, state, ctx),
@@ -12581,13 +12581,14 @@ fn dispatch_array_to_spliced(
     runtime: &mut JsRuntime,
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
     let obj = receiver_as_object(receiver)?;
-    let elements = collect_array_elements(obj);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let len = elements.len() as i32;
-
-    let start_raw = args.first().copied().map_or(0.0, value_to_number);
+    // Spec §23.1.3.37 step 2: cache len via LengthOfArrayLike.
+    let len = get_array_length_with_accessors(obj, receiver, state, ctx, runtime)?;
+    let start_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let start_raw = js_to_number(start_arg, state, ctx, runtime)?;
     #[allow(clippy::cast_possible_truncation)]
     let start = if start_raw.is_nan() {
         0
@@ -12599,11 +12600,18 @@ fn dispatch_array_to_spliced(
     let delete_count = if args.len() < 2 {
         len - start
     } else {
-        let dc = args.get(1).copied().map_or(0.0, value_to_number);
+        let dc_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+        let dc = js_to_number(dc_arg, state, ctx, runtime)?;
         #[allow(clippy::cast_possible_truncation)]
         let dc_i = (dc as i32).max(0).min(len - start);
         dc_i
     };
+    let mut elements: Vec<JsValue> = Vec::with_capacity(len.max(0) as usize);
+    for i in 0..len {
+        let v =
+            get_object_property_with_accessors(obj, receiver, &i.to_string(), state, ctx, runtime)?;
+        elements.push(v);
+    }
 
     let items = if args.len() > 2 { &args[2..] } else { &[] };
 
