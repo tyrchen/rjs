@@ -14319,16 +14319,25 @@ fn dispatch_string_search(
     }
 
     // Spec §22.1.3.14 step 4: rx = ? RegExpCreate(R, undefined) where R
-    // = ? ToString(regexp). Use js_to_string so user toString runs.
-    let search = js_to_string(arg0, state, ctx, runtime)?;
-    match s.find(&search) {
-        Some(byte_pos) => {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let char_pos = s[..byte_pos].chars().count() as i32;
-            Ok(JsValue::new_int(char_pos))
-        }
-        None => Ok(JsValue::new_int(-1)),
+    // = ? ToString(regexp). Compile the resulting string as a regex and
+    // search for the first match.
+    let pattern = if arg0.is_undefined() {
+        String::new()
+    } else {
+        js_to_string(arg0, state, ctx, runtime)?
+    };
+    let flags = rjs_regexp::RegExpFlags::default();
+    let compiled = rjs_regexp::compile(&pattern, &flags)
+        .map_err(|e| JsError::Syntax(format!("Invalid regular expression: {e:?}")))?;
+    let result = rjs_regexp::exec(&compiled, &s, 0);
+    if result.matched
+        && let Some(Some((start, _))) = result.captures.first()
+    {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let char_pos = s[..*start].chars().count() as i32;
+        return Ok(JsValue::new_int(char_pos));
     }
+    Ok(JsValue::new_int(-1))
 }
 
 /// Spec `GetMethod(V, P)` for a well-known symbol. Walks the prototype
