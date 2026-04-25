@@ -5018,6 +5018,12 @@ fn call_user_function_with_this(
         )));
     }
     let child_func = &state.functions[func_idx];
+    // Arrow functions: lexical `this` — ignore the caller-provided thisArg.
+    let this_val = if child_func.is_arrow {
+        state.this_val
+    } else {
+        this_val
+    };
     let this_val = coerce_this_for_call(this_val, child_func.is_strict, state.globals, runtime);
     let mut child_locals = vec![JsValue::UNDEFINED; child_func.var_count as usize];
     for (i, arg) in args.iter().enumerate() {
@@ -6970,6 +6976,15 @@ fn call_parsed_function_with_var_refs(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
+    // Arrow functions have lexical `this`: ignore the caller's thisArg
+    // (e.g. `Array.prototype.forEach(arrow, thisArg)`) and inherit from
+    // the enclosing frame instead. Per spec §10.2.1.1, OrdinaryCallBindThis
+    // is a no-op when [[ThisMode]] is "lexical".
+    let this_val = if func.is_arrow {
+        state.this_val
+    } else {
+        this_val
+    };
     let this_val = coerce_this_for_call(this_val, func.is_strict, state.globals, runtime);
     let mut child_locals = vec![JsValue::UNDEFINED; func.var_count as usize];
     for (i, arg) in args.iter().enumerate() {
@@ -7154,7 +7169,10 @@ fn call_user_function(
     // global object per ES2024 sec 10.2.1.1 (OrdinaryCallBindThis).
     // A primitive receiver (e.g. `(5).foo()`) is also a real receiver —
     // `coerce_this_for_call` will box it for sloppy-mode calls.
-    let this_val = if !state.last_prop_receiver.is_undefined() {
+    // Arrow functions ignore both — they capture `this` lexically.
+    let this_val = if child_func.is_arrow {
+        state.this_val
+    } else if !state.last_prop_receiver.is_undefined() {
         state.last_prop_receiver
     } else if !child_func.is_strict {
         state.this_val
