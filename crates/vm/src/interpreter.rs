@@ -2732,7 +2732,20 @@ fn to_object_value(runtime: &mut JsRuntime, val: JsValue) -> Result<JsValue, JsE
         set_builtin_proto(&mut obj, BuiltinFn::Symbol as usize, runtime);
         return Ok(leak_object(runtime, obj));
     }
-    // BigInt and other types: return as-is (wrapper not yet needed)
+    if val.is_big_int() {
+        // BigInt wrapper: no dedicated class id; use CLASS_OBJECT and rely
+        // on the `$$primitive_value` slot for `valueOf`/`toString` and
+        // `instanceof BigInt` (which walks the prototype chain).
+        let shape = rjs_core::Shape::new(None);
+        let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+        obj.set_property_with_flags(
+            "$$primitive_value".to_owned(),
+            val,
+            PropertyFlags::from_raw(0),
+        );
+        set_builtin_proto(&mut obj, BuiltinFn::BigInt as usize, runtime);
+        return Ok(leak_object(runtime, obj));
+    }
     Ok(val)
 }
 
@@ -11607,44 +11620,74 @@ fn dispatch_array_push(
         .get_property_by_name("length")
         .unwrap_or(JsValue::UNDEFINED);
     let raw_num = js_to_number(raw, state, ctx, runtime)?;
-    let base_len = methods::to_length_i32(raw_num);
+    // Spec ToLength: clamp to [0, 2^53 - 1] but track as f64 so values
+    // beyond i32 range round-trip correctly (the test262 push tests set
+    // `length = 4294967296` and expect `length === 4294967299` after
+    // pushing 3 elements).
+    const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
+    let base_len = if raw_num.is_nan() || raw_num <= 0.0 {
+        0.0
+    } else {
+        raw_num.trunc().min(MAX_SAFE)
+    };
     let obj = receiver_as_object_mut(receiver)?;
-    if raw_num.is_infinite() && raw_num > 0.0 && !args.is_empty() {
-        return Err(JsError::Type(
-            "Invalid array length (would exceed Number.MAX_SAFE_INTEGER)".into(),
-        ));
-    }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let arg_count = args.len() as i64;
-    let new_len = i64::from(base_len) + arg_count;
-    if new_len > 0x1F_FFFF_FFFF_FFFF_i64 {
+    let arg_count = args.len() as f64;
+    let new_len = base_len + arg_count;
+    if new_len > MAX_SAFE {
         return Err(JsError::Type(
             "Invalid array length (would exceed Number.MAX_SAFE_INTEGER)".into(),
         ));
     }
     let mut len = base_len;
     for arg in args {
-        obj.set_property_by_name(len.to_string(), *arg);
-        len = len.saturating_add(1);
+        obj.set_property_by_name(len_to_key(len), *arg);
+        len += 1.0;
     }
-    obj.set_property_by_name("length".to_owned(), JsValue::new_int(len));
-    Ok(JsValue::new_int(len))
+    obj.set_property_by_name("length".to_owned(), number_value(len));
+    Ok(number_value(len))
+}
+
+/// Format an array index `f64` as a property key. Whole-number values
+/// inside the i32 range render as plain decimal (matching `obj.set_property_by_name`
+/// fast paths); larger values render in standard `Number.toString` form.
+fn len_to_key(len: f64) -> String {
+    #[allow(clippy::cast_possible_truncation)]
+    if len >= 0.0 && len <= f64::from(i32::MAX) && len.fract() == 0.0 {
+        return (len as i64).to_string();
+    }
+    methods::value_to_string(JsValue::new_float64(len))
 }
 
 fn dispatch_array_pop(receiver: JsValue) -> Result<JsValue, JsError> {
     let obj = receiver_as_object_mut(receiver)?;
-    let len = get_array_length(obj);
-    if len == 0 {
+    // Spec ToLength: clamp to [0, 2^53 - 1] (`length` may exceed i32 range
+    // on Array-like objects that store huge sparse data).
+    const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
+    let raw = obj
+        .get_own_property_by_name("length")
+        .or_else(|| obj.get_property_by_name("length"))
+        .unwrap_or(JsValue::UNDEFINED);
+    let raw_num = raw
+        .as_int()
+        .map(f64::from)
+        .or_else(|| raw.as_float64())
+        .unwrap_or(0.0);
+    let len = if raw_num.is_nan() || raw_num <= 0.0 {
+        0.0
+    } else {
+        raw_num.trunc().min(MAX_SAFE)
+    };
+    if len == 0.0 {
         obj.set_property_by_name("length".to_owned(), JsValue::new_int(0));
         return Ok(JsValue::UNDEFINED);
     }
-    let last_key = (len - 1).to_string();
+    let last_idx = len - 1.0;
+    let last_key = len_to_key(last_idx);
     let val = obj
         .get_own_property_by_name(&last_key)
         .unwrap_or(JsValue::UNDEFINED);
-    // Per spec, pop() deletes the last element and shrinks `length`.
     obj.remove_data_property(&last_key);
-    obj.set_property_by_name("length".to_owned(), JsValue::new_int(len - 1));
+    obj.set_property_by_name("length".to_owned(), number_value(last_idx));
     Ok(val)
 }
 
