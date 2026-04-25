@@ -14413,11 +14413,14 @@ fn dispatch_string_match(
         }
     }
 
-    // Per spec: if arg is undefined, treat as empty regex pattern
+    // Per spec §22.1.3.10 step 4: rx = ? RegExpCreate(R, undefined),
+    // where R = ? ToString(regexp). Use js_to_string so user toString /
+    // valueOf runs (the test262 case wraps the pattern in an object
+    // with a custom toString).
     let pattern = if arg0.is_undefined() {
         String::new()
     } else {
-        value_to_string(arg0)
+        js_to_string(arg0, state, ctx, runtime)?
     };
     match s.find(&pattern) {
         Some(byte_pos) => {
