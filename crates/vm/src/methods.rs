@@ -2474,6 +2474,13 @@ pub fn value_to_string(val: JsValue) -> String {
         t if t == JsTag::Null as i32 => "null".to_owned(),
         t if t == JsTag::Undefined as i32 => "undefined".to_owned(),
         t if t == JsTag::Object as i32 => object_to_string(val),
+        t if t == JsTag::ShortBigInt as i32 => val
+            .as_short_big_int()
+            .map_or_else(String::new, |i| i.to_string()),
+        t if t == JsTag::BigInt as i32 => val.as_ptr().map_or_else(String::new, |p| {
+            let bi: &rjs_core::JsBigInt = unsafe { &*p.cast::<rjs_core::JsBigInt>() };
+            bi.value.to_string()
+        }),
         _ => String::new(),
     }
 }

@@ -2785,14 +2785,19 @@ fn coerce_object_to_string(
 }
 
 /// Spec-compliant `ToString(argument)` that calls user-defined `toString()`
-/// / `valueOf()` for objects (ToPrimitive with hint "string").
-/// For primitives, falls back to the Rust-level `value_to_string`.
+/// / `valueOf()` for objects (ToPrimitive with hint "string"). Throws
+/// `TypeError` for primitive Symbol values per §7.1.17.
 fn js_to_string(
     val: JsValue,
     state: &mut VmState<'_>,
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<String, JsError> {
+    if val.tag() == JsTag::Symbol as i32 {
+        return Err(JsError::Type(
+            "Cannot convert a Symbol value to a string".into(),
+        ));
+    }
     if val.is_object() || val.tag() == JsTag::FunctionBytecode as i32 {
         coerce_object_to_string(val, state, ctx, runtime)
     } else {
@@ -4704,11 +4709,6 @@ fn to_primitive_hint(
         }
         return Ok(make_string_value(&format_native_function("")));
     }
-    // Wrapper objects (e.g. new Number(42)) — unwrap the inner primitive.
-    if let Some(prim) = get_primitive_value(val) {
-        return Ok(prim);
-    }
-
     let obj_ptr = match val.as_ptr() {
         Some(p) => p,
         None => return Ok(val),
@@ -7346,7 +7346,9 @@ fn dispatch_method(
         MethodId::StringCodePointAt => {
             dispatch_string_code_point_at(receiver, args, state, ctx, runtime)
         }
-        MethodId::StringLocaleCompare => dispatch_string_locale_compare(receiver, args),
+        MethodId::StringLocaleCompare => {
+            dispatch_string_locale_compare(receiver, args, state, ctx, runtime)
+        }
         MethodId::ObjectKeys => dispatch_object_keys(runtime, args, state, ctx),
         MethodId::ObjectValues => dispatch_object_values(runtime, args, state, ctx),
         MethodId::ObjectEntries => dispatch_object_entries(runtime, args, state, ctx),
@@ -13350,6 +13352,53 @@ fn dispatch_string_replace(
     Ok(methods::make_string_value(&result))
 }
 
+/// Coerce an f64 position to [0, len] following ToIntegerOrInfinity:
+/// NaN→0, negative or -∞→0, +∞→len, otherwise truncate toward zero
+/// and clamp to len.
+fn clamp_to_length(n: f64, len: usize) -> usize {
+    if n.is_nan() || n <= 0.0 {
+        return 0;
+    }
+    if n >= len as f64 {
+        return len;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let n = n.trunc() as usize;
+    n.min(len)
+}
+
+/// Spec §7.2.8 IsRegExp(argument).
+fn is_regexp(
+    arg: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<bool, JsError> {
+    if !arg.is_object() {
+        return Ok(false);
+    }
+    if let Some(matcher) = get_well_known_symbol_method(arg, SYM_MATCH, state, ctx, runtime)? {
+        return Ok(is_truthy(matcher));
+    }
+    // Look up @@match directly: `is_truthy(matcher)` follows ToBoolean
+    // semantics. Some engines distinguish between undefined (skip) and
+    // explicit false (skip too) — `get_well_known_symbol_method` already
+    // filters callable methods, so for non-callable values we re-check.
+    let key = format!("@@symbol_{SYM_MATCH}");
+    if let Some(ptr) = arg.as_ptr() {
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(matcher) = obj.get_property_by_name(&key)
+            && !matcher.is_undefined()
+        {
+            return Ok(is_truthy(matcher));
+        }
+        if has_regexp_internal_slots(obj) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn dispatch_string_includes(
     receiver: JsValue,
     args: &[JsValue],
@@ -13358,23 +13407,20 @@ fn dispatch_string_includes(
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    let search = if let Some(&arg) = args.first() {
-        js_to_string(arg, state, ctx, runtime)?
-    } else {
-        "undefined".to_owned()
-    };
-    // Per spec: position = ToIntegerOrInfinity(position), clamped to [0, len].
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let search_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if is_regexp(search_arg, state, ctx, runtime)? {
+        return Err(JsError::Type(
+            "First argument to String.prototype.includes must not be a regular expression".into(),
+        ));
+    }
+    let search = js_to_string(search_arg, state, ctx, runtime)?;
+    let chars: Vec<char> = s.chars().collect();
     let pos = if let Some(&v) = args.get(1) {
         let n = js_to_number(v, state, ctx, runtime)?;
-        if n.is_nan() || n < 0.0 { 0 } else { n as usize }
+        clamp_to_length(n, chars.len())
     } else {
         0
     };
-    let chars: Vec<char> = s.chars().collect();
-    if pos > chars.len() {
-        return Ok(JsValue::FALSE);
-    }
     let search_from: String = chars[pos..].iter().collect();
     Ok(JsValue::new_bool(search_from.contains(&search)))
 }
@@ -13387,20 +13433,17 @@ fn dispatch_string_starts_with(
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    let prefix = if let Some(&arg) = args.first() {
-        js_to_string(arg, state, ctx, runtime)?
-    } else {
-        "undefined".to_owned()
-    };
+    let search_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if is_regexp(search_arg, state, ctx, runtime)? {
+        return Err(JsError::Type(
+            "First argument to String.prototype.startsWith must not be a regular expression".into(),
+        ));
+    }
+    let prefix = js_to_string(search_arg, state, ctx, runtime)?;
     let chars: Vec<char> = s.chars().collect();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let pos = if let Some(&v) = args.get(1) {
         let n = js_to_number(v, state, ctx, runtime)?;
-        if n.is_nan() || n < 0.0 {
-            0
-        } else {
-            (n as usize).min(chars.len())
-        }
+        clamp_to_length(n, chars.len())
     } else {
         0
     };
@@ -13416,24 +13459,20 @@ fn dispatch_string_ends_with(
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
     let s = get_receiver_string(receiver);
-    let suffix = if let Some(&arg) = args.first() {
-        js_to_string(arg, state, ctx, runtime)?
-    } else {
-        "undefined".to_owned()
-    };
+    let search_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    if is_regexp(search_arg, state, ctx, runtime)? {
+        return Err(JsError::Type(
+            "First argument to String.prototype.endsWith must not be a regular expression".into(),
+        ));
+    }
+    let suffix = js_to_string(search_arg, state, ctx, runtime)?;
     let chars: Vec<char> = s.chars().collect();
-    // Per spec: endPosition defaults to length of string
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let end_pos = if let Some(&v) = args.get(1) {
         if v.is_undefined() {
             chars.len()
         } else {
             let n = js_to_number(v, state, ctx, runtime)?;
-            if n.is_nan() || n < 0.0 {
-                0
-            } else {
-                (n as usize).min(chars.len())
-            }
+            clamp_to_length(n, chars.len())
         }
     } else {
         chars.len()
@@ -14303,12 +14342,22 @@ fn dispatch_string_code_point_at(
     }
 }
 
-fn dispatch_string_locale_compare(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
-    let s = get_receiver_string(receiver);
-    let other = args
-        .first()
-        .copied()
-        .map_or_else(|| "undefined".to_owned(), value_to_string);
+fn dispatch_string_locale_compare(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    // Spec §22.1.3.10 step 1: RequireObjectCoercible(this value).
+    if receiver.is_null_or_undefined() {
+        return Err(JsError::Type(
+            "String.prototype.localeCompare called on null or undefined".into(),
+        ));
+    }
+    let s = js_to_string(receiver, state, ctx, runtime)?;
+    let other_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let other = js_to_string(other_arg, state, ctx, runtime)?;
     let result = s.cmp(&other);
     Ok(JsValue::new_int(match result {
         std::cmp::Ordering::Less => -1,
