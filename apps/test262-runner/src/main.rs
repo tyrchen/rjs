@@ -92,8 +92,8 @@ const MINIMAL_HARNESS: &str = concat!(
      String(name);\n",
     "  var actual = Object.getOwnPropertyDescriptor(obj, name);\n",
     "  if (desc === undefined) {\n",
-    "    if (actual !== undefined) { throw new Test262Error(\"property \" + nameStr + \" \
-     should not exist\"); }\n",
+    "    if (actual !== undefined) { throw new Test262Error(\"property \" + nameStr + \" should \
+     not exist\"); }\n",
     "    return true;\n",
     "  }\n",
     "  if (actual === undefined) { throw new Test262Error(\"property \" + nameStr + \" not \

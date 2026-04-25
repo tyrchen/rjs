@@ -2439,6 +2439,21 @@ fn exec_get_prop(
         }
         // Handle function property access (e.g., assert.sameValue)
         // by looking up properties stored via the globals-based side channel.
+        // Accessor properties: invoke the getter with the function as `this`.
+        let getter_key = format!("$$func_prop:{func_idx}:$$get_{name}");
+        let getter = {
+            let g = unsafe { &*state.globals };
+            g.get(&getter_key).copied()
+        };
+        if let Some(getter) = getter {
+            if is_callable(getter) {
+                let result = invoke_callable(getter, obj_val, &[], state, ctx, runtime)?;
+                state.stack.push(result);
+            } else {
+                state.stack.push(JsValue::UNDEFINED);
+            }
+            return Ok(());
+        }
         let resolved = resolve_function_property(&name, func_idx, state, runtime)?;
         state.stack.push(resolved);
     } else if obj_val.is_number() {
@@ -2602,7 +2617,11 @@ fn to_object_value(runtime: &mut JsRuntime, val: JsValue) -> Result<JsValue, JsE
     if val.is_number() {
         let shape = rjs_core::Shape::new(None);
         let mut obj = JsObject::new(shape, rjs_core::CLASS_NUMBER);
-        obj.set_property_by_name("$$primitive_value".to_owned(), val);
+        obj.set_property_with_flags(
+            "$$primitive_value".to_owned(),
+            val,
+            PropertyFlags::from_raw(0),
+        );
         set_builtin_proto(&mut obj, BuiltinFn::Number as usize, runtime);
         return Ok(leak_object(runtime, obj));
     }
@@ -2610,7 +2629,11 @@ fn to_object_value(runtime: &mut JsRuntime, val: JsValue) -> Result<JsValue, JsE
         let s = to_string(val);
         let shape = rjs_core::Shape::new(None);
         let mut obj = JsObject::new(shape, rjs_core::CLASS_STRING);
-        obj.set_property_by_name("$$primitive_value".to_owned(), make_string_value(&s));
+        obj.set_property_with_flags(
+            "$$primitive_value".to_owned(),
+            make_string_value(&s),
+            PropertyFlags::from_raw(0),
+        );
         // §22.1.3 String Exotic Object: indexed chars are
         // `{writable:false, enumerable:true, configurable:false}` and
         // `length` is `{writable:false, enumerable:false,
@@ -2631,7 +2654,11 @@ fn to_object_value(runtime: &mut JsRuntime, val: JsValue) -> Result<JsValue, JsE
     if val.is_symbol() {
         let shape = rjs_core::Shape::new(None);
         let mut obj = JsObject::new(shape, rjs_core::CLASS_SYMBOL);
-        obj.set_property_by_name("$$primitive_value".to_owned(), val);
+        obj.set_property_with_flags(
+            "$$primitive_value".to_owned(),
+            val,
+            PropertyFlags::from_raw(0),
+        );
         set_builtin_proto(&mut obj, BuiltinFn::Symbol as usize, runtime);
         return Ok(leak_object(runtime, obj));
     }
@@ -2978,12 +3005,25 @@ fn make_builtin_prototype_proxy(builtin_id: usize, runtime: &mut JsRuntime) -> O
     // Per spec, certain prototypes carry internal primitive data:
     // Number.prototype.[[NumberData]] = +0, Boolean.prototype.[[BooleanData]] = false,
     // String.prototype.[[StringData]] = ""
+    let internal_flags = PropertyFlags::from_raw(0);
     if builtin_id == BuiltinFn::Number as usize {
-        obj.set_property_by_name("$$primitive_value".to_owned(), JsValue::new_int(0));
+        obj.set_property_with_flags(
+            "$$primitive_value".to_owned(),
+            JsValue::new_int(0),
+            internal_flags,
+        );
     } else if builtin_id == BuiltinFn::Boolean as usize {
-        obj.set_property_by_name("$$primitive_value".to_owned(), JsValue::FALSE);
+        obj.set_property_with_flags(
+            "$$primitive_value".to_owned(),
+            JsValue::FALSE,
+            internal_flags,
+        );
     } else if builtin_id == BuiltinFn::StringFn as usize {
-        obj.set_property_by_name("$$primitive_value".to_owned(), make_string_value(""));
+        obj.set_property_with_flags(
+            "$$primitive_value".to_owned(),
+            make_string_value(""),
+            internal_flags,
+        );
     }
     // `%Function.prototype%` itself is a callable built-in function object
     // that accepts any arguments and returns `undefined`. It has
@@ -7708,9 +7748,8 @@ fn dispatch_method(
             Ok(JsValue::new_float64(tv))
         }
         MethodId::DateSetTime => {
-            // Spec §21.4.4.27 step 2: ToNumber(time) — invokes user
-            // valueOf / Symbol.toPrimitive and propagates abrupt
-            // completions before any internal slot is mutated.
+            // Spec §21.4.4.27: thisTimeValue precedes ToNumber(time).
+            get_date_time_value(receiver)?;
             let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
             let v = js_to_number(arg0, state, ctx, runtime)?;
             let clipped = crate::date::time_clip(v);
@@ -10799,16 +10838,24 @@ fn dispatch_date_setter(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<JsValue, JsError> {
-    let tv = get_date_time_value(receiver)?;
-    // Per spec, each setXxx reads `this`'s [[DateValue]] once, then coerces
-    // its arguments left-to-right via `ToNumber` — which invokes user
-    // `valueOf` / `Symbol.toPrimitive` on object arguments. Abrupt
-    // completions from these coercions propagate before the write.
+    // Spec (e.g. §21.4.4.20 setDate): step 3 reads [[DateValue]], step 4
+    // coerces the argument(s) via ToNumber, step 5 returns NaN early if
+    // the captured t was NaN. This means a `valueOf` that mutates the
+    // receiver via `setTime(0)` IS observable in `getTime()` afterward,
+    // even though the setter itself returns NaN and does NOT overwrite
+    // the new value with NaN.
+    let tv_at_entry = get_date_time_value(receiver)?;
     let mut nums: Vec<f64> = Vec::with_capacity(args.len());
     for arg in args {
         nums.push(js_to_number(*arg, state, ctx, runtime)?);
     }
-    let new_tv = crate::date::set_fields(tv, first_field, end_field, is_local, &nums);
+    if tv_at_entry.is_nan() && first_field != 0 {
+        // setFullYear (first_field == 0) treats NaN as +0, but every
+        // other setter short-circuits to NaN here without overwriting
+        // the (possibly-mutated) [[DateValue]] slot.
+        return Ok(JsValue::new_float64(f64::NAN));
+    }
+    let new_tv = crate::date::set_fields(tv_at_entry, first_field, end_field, is_local, &nums);
     set_date_time_value(receiver, new_tv)?;
     Ok(JsValue::new_float64(new_tv))
 }
@@ -11058,7 +11105,7 @@ fn dispatch_string_wrapper_to_string(receiver: JsValue) -> Result<JsValue, JsErr
     ))
 }
 
-/// `Error.prototype.toString()` - returns "name: message" format.
+/// `Error.prototype.toString()` per spec §20.5.4.4.
 fn dispatch_error_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
     if receiver.is_object()
         && let Some(ptr) = receiver.as_ptr()
@@ -11071,17 +11118,13 @@ fn dispatch_error_to_string(receiver: JsValue) -> Result<JsValue, JsError> {
         let msg = obj
             .get_property_by_name("message")
             .filter(|v| !v.is_undefined())
-            .map(value_to_string);
-        return if let Some(m) = msg {
-            if name.is_empty() {
-                Ok(make_string_value(&m))
-            } else {
-                Ok(make_string_value(&format!("{name}: {m}")))
-            }
-        } else if name.is_empty() {
-            Ok(make_string_value(""))
-        } else {
+            .map_or_else(String::new, value_to_string);
+        return if name.is_empty() {
+            Ok(make_string_value(&msg))
+        } else if msg.is_empty() {
             Ok(make_string_value(&name))
+        } else {
+            Ok(make_string_value(&format!("{name}: {msg}")))
         };
     }
     Err(JsError::Type("not an Error object".into()))
@@ -14621,8 +14664,19 @@ fn dispatch_object_create(
         if props_val.is_null() {
             return Err(JsError::Type("Cannot convert null to object".into()));
         }
-        if props_val.is_object() {
-            define_properties_from(created, props_val, state, ctx, runtime)?;
+        // Functions are objects in JS; materialize into a JsObject so
+        // define_properties_from can read accessor descriptors. The
+        // original FunctionBytecode value is preserved as the getter
+        // receiver so `this` inside accessor descriptors matches the
+        // user-visible identity (e.g. `Math`).
+        let (props_obj_val, receiver) = if props_val.tag() == JsTag::FunctionBytecode as i32 {
+            let m = materialize_func_as_object(props_val, state.globals, runtime);
+            (m, props_val)
+        } else {
+            (props_val, props_val)
+        };
+        if props_obj_val.is_object() {
+            define_properties_from(created, props_obj_val, receiver, state, ctx, runtime)?;
         }
         // Non-object primitives: ToObject creates a wrapper with no
         // own enumerable descriptor properties, so nothing to define.
@@ -14632,10 +14686,14 @@ fn dispatch_object_create(
 
 /// Apply `Object.defineProperties`-style bulk property definition. For each
 /// own enumerable property of `props_val`, treat the value as a property
-/// descriptor and apply it to `target`.
+/// descriptor and apply it to `target`. `receiver` is the value passed as
+/// `this` when invoking accessor getters (typically equals `props_val`,
+/// but differs when `props_val` is a materialized view of a
+/// FunctionBytecode/builtin namespace).
 fn define_properties_from(
     target: JsValue,
     props_val: JsValue,
+    receiver: JsValue,
     state: &mut VmState<'_>,
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
@@ -14648,13 +14706,19 @@ fn define_properties_from(
         .ok_or_else(|| JsError::Type("not an object".into()))?;
     let props_obj: &JsObject = unsafe { &*props_ptr.cast::<JsObject>() };
     // Collect keys first so the mutable target borrow is disjoint.
-    let keys: Vec<String> = props_obj.own_enumerable_keys();
+    // Internal markers (`$$…`) and well-known symbols (`@@symbol_…`) are
+    // engine-private and never participate in user-visible iteration.
+    let keys: Vec<String> = props_obj
+        .own_enumerable_keys()
+        .into_iter()
+        .filter(|k| !k.starts_with("$$") && !k.starts_with("@@symbol_"))
+        .collect();
     // Spec §19.1.2.4 (ObjectDefineProperties) step 3b: for each enumerable own
     // property key, invoke [[Get]] to resolve the descriptor so accessor
     // descriptors on the Properties object are honored.
     for key in keys {
         let desc_raw =
-            get_object_property_with_accessors(props_obj, props_val, &key, state, ctx, runtime)?;
+            get_object_property_with_accessors(props_obj, receiver, &key, state, ctx, runtime)?;
         if desc_raw.is_undefined() {
             continue;
         }
@@ -14831,12 +14895,40 @@ fn materialize_func_as_object(
     // Copy user-defined properties from the globals side-channel.
     let prefix = format!("$$func_prop:{func_idx}:");
     let g = unsafe { &*globals };
-    let props: Vec<(String, JsValue)> = g
-        .iter()
-        .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|name| (name.to_owned(), *v)))
-        .collect();
-    for (name, val) in props {
+    // Three kinds of entries: plain "name" (data), "$$get_name" (getter),
+    // and "$$set_name" (setter). Group accessor halves together.
+    let mut data_props: Vec<(String, JsValue)> = Vec::new();
+    let mut accessors: HashMap<String, (Option<JsValue>, Option<JsValue>)> = HashMap::new();
+    for (k, v) in g.iter() {
+        let Some(name) = k.strip_prefix(&prefix) else {
+            continue;
+        };
+        if let Some(getter_name) = name.strip_prefix("$$get_") {
+            accessors.entry(getter_name.to_owned()).or_default().0 = Some(*v);
+        } else if let Some(setter_name) = name.strip_prefix("$$set_") {
+            accessors.entry(setter_name.to_owned()).or_default().1 = Some(*v);
+        } else {
+            data_props.push((name.to_owned(), *v));
+        }
+    }
+    for (name, val) in data_props {
         obj.set_property_by_name(name, val);
+    }
+    for (name, (getter, setter)) in accessors {
+        let g = getter.unwrap_or(JsValue::UNDEFINED);
+        let s = setter.unwrap_or(JsValue::UNDEFINED);
+        if !g.is_undefined() {
+            obj.define_getter(name.clone(), g);
+        }
+        if !s.is_undefined() {
+            obj.define_setter(name.clone(), s);
+        }
+        let flags = PropertyFlags::from_raw(
+            PropertyFlags::GETSET.bits()
+                | PropertyFlags::ENUMERABLE.bits()
+                | PropertyFlags::CONFIGURABLE.bits(),
+        );
+        obj.set_property_flags(name, flags);
     }
 
     // Per spec: `length` and `name` on function objects are
@@ -15044,7 +15136,12 @@ fn populate_builtin_static_props(obj: &mut JsObject, builtin_id: usize) {
         if !obj.has_own_property_by_name(name)
             && let Some(val) = resolve_builtin_object_prop(builtin_id, name)
         {
-            obj.set_property_by_name(name.to_owned(), val);
+            if is_builtin_constant(builtin_id, name) {
+                let flags = PropertyFlags::from_raw(0);
+                obj.set_property_with_flags(name.to_owned(), val, flags);
+            } else {
+                obj.set_property_by_name(name.to_owned(), val);
+            }
         }
     }
 }
@@ -15440,13 +15537,18 @@ fn dispatch_object_define_properties(
             "Cannot convert undefined or null to object".into(),
         ));
     }
-    if !props_val.is_object() {
+    let (props_obj_val, receiver) = if props_val.tag() == JsTag::FunctionBytecode as i32 {
+        let m = materialize_func_as_object(props_val, state.globals, runtime);
+        (m, props_val)
+    } else if props_val.is_object() {
+        (props_val, props_val)
+    } else {
         // Primitive wrappers have no own enumerable descriptor properties,
         // so there's nothing to define.
         return Ok(obj_val);
-    }
+    };
 
-    define_properties_from(obj_val, props_val, state, ctx, runtime)?;
+    define_properties_from(obj_val, props_obj_val, receiver, state, ctx, runtime)?;
     Ok(obj_val)
 }
 
@@ -17188,19 +17290,72 @@ fn dispatch_number_to_exponential(
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let frac = frac_int as usize;
-        let result = format!("{num:.frac$e}");
-        let result = if let Some(pos) = result.find('e') {
-            let (mantissa, exp) = result.split_at(pos);
-            if exp.starts_with("e-") {
-                result
-            } else {
-                format!("{mantissa}e+{}", &exp[1..])
-            }
-        } else {
-            result
-        };
-        Ok(make_string_value(&result))
+        Ok(make_string_value(&format_exponential(num, frac)))
     }
+}
+
+/// Format `num` as exponential with `frac` digits after the decimal point,
+/// per spec §21.1.3.2. Uses round-half-away-from-zero for ties (the spec
+/// "choose the larger n" rule) — which differs from Rust's default
+/// banker's rounding.
+fn format_exponential(num: f64, frac: usize) -> String {
+    if num == 0.0 {
+        let mantissa = if frac == 0 {
+            "0".to_owned()
+        } else {
+            format!("0.{}", "0".repeat(frac))
+        };
+        return format!("{mantissa}e+0");
+    }
+    let neg = num < 0.0;
+    let sign = if neg { "-" } else { "" };
+    let x = num.abs();
+    // Format with enough precision to capture all f64 significant digits
+    // (≈17 decimal digits), then round explicitly at position `frac`. This
+    // avoids the double-rounding artefacts of `{:.*e}` (which uses
+    // banker's rounding internally).
+    let raw_prec = frac + 20;
+    let raw = format!("{x:.*e}", raw_prec);
+    let (mant, exp_str) = raw.split_once('e').unwrap_or((raw.as_str(), "0"));
+    let mut exp: i32 = exp_str.parse().unwrap_or(0);
+    let all_digits: Vec<u8> = mant.bytes().filter(u8::is_ascii_digit).collect();
+    // We want frac+1 digits in the mantissa (1 integer digit + frac
+    // fractional digits). The next digit decides rounding.
+    let keep = frac + 1;
+    let mut digits = all_digits[..keep.min(all_digits.len())].to_vec();
+    while digits.len() < keep {
+        digits.push(b'0');
+    }
+    let next = all_digits.get(keep).copied().unwrap_or(b'0');
+    // ECMAScript's "choose larger n" rule means round half away from
+    // zero, so `next == b'5'` (with or without trailing nonzero digits)
+    // rounds up.
+    let round_up = next >= b'5';
+    if round_up {
+        let mut i = digits.len();
+        while i > 0 {
+            i -= 1;
+            if digits[i] < b'9' {
+                digits[i] += 1;
+                break;
+            }
+            digits[i] = b'0';
+            if i == 0 {
+                digits.insert(0, b'1');
+                exp += 1;
+                digits.pop();
+                break;
+            }
+        }
+    }
+    let digit_str: String = digits.iter().map(|&b| b as char).collect();
+    let mantissa = if frac == 0 {
+        digit_str
+    } else {
+        format!("{}.{}", &digit_str[..1], &digit_str[1..])
+    };
+    let exp_sign = if exp >= 0 { "+" } else { "-" };
+    format!("{sign}{mantissa}e{exp_sign}{}", exp.abs())
 }
 
 /// `Number.prototype.toString(radix)` — convert number to string with optional radix.
@@ -17292,25 +17447,7 @@ fn radix_digit(digit: u32) -> char {
 
 /// Format a number as a display string (like JS Number.prototype.toString()).
 fn number_to_display_string(val: f64) -> String {
-    if val.is_nan() {
-        return "NaN".into();
-    }
-    if val.is_infinite() {
-        return if val > 0.0 {
-            "Infinity".into()
-        } else {
-            "-Infinity".into()
-        };
-    }
-    if val == 0.0 {
-        return "0".into();
-    }
-    if val.trunc() == val && val.abs() < 1e18 {
-        #[allow(clippy::cast_possible_truncation)]
-        let i = val as i64;
-        return i.to_string();
-    }
-    format!("{val}")
+    js_format_number(val)
 }
 
 /// `Number.prototype.toPrecision(precision)`.
@@ -17356,8 +17493,60 @@ fn dispatch_number_to_precision(
     }
     #[allow(clippy::cast_sign_loss)]
     let prec = prec_i as usize;
-    let result = format!("{num:.*}", prec.saturating_sub(1));
-    Ok(make_string_value(&result))
+    Ok(make_string_value(&number_to_precision_string(num, prec)))
+}
+
+/// Format `x` with `p` significant digits per spec §21.1.3.5 (toPrecision).
+fn number_to_precision_string(x: f64, p: usize) -> String {
+    if x == 0.0 {
+        if p == 1 {
+            return "0".to_owned();
+        }
+        return format!("0.{}", "0".repeat(p - 1));
+    }
+    let (sign, ax) = if x < 0.0 { ("-", -x) } else { ("", x) };
+    // Format to p significant digits using exponential, then post-process.
+    let sci = format!("{:.*e}", p - 1, ax);
+    // Parse "<mantissa>e<exp>"
+    let (mant, exp_str) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
+    let exp: i32 = exp_str.parse().unwrap_or(0);
+    // Build digit string `m` (length p, no decimal point).
+    let mut digits = String::with_capacity(p);
+    for c in mant.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        }
+    }
+    while digits.len() < p {
+        digits.push('0');
+    }
+    let digits: String = digits.chars().take(p).collect();
+    // Use scientific notation when e < -6 or e >= p.
+    #[allow(clippy::cast_possible_truncation)]
+    let p_i = p as i32;
+    if exp < -6 || exp >= p_i {
+        let mantissa = if p == 1 {
+            digits
+        } else {
+            format!("{}.{}", &digits[0..1], &digits[1..])
+        };
+        let exp_sign = if exp >= 0 { "+" } else { "-" };
+        return format!("{sign}{mantissa}e{exp_sign}{}", exp.abs());
+    }
+    // e == p-1: just the integer.
+    if exp == p_i - 1 {
+        return format!("{sign}{digits}");
+    }
+    // e >= 0: insert decimal point.
+    if exp >= 0 {
+        #[allow(clippy::cast_sign_loss)]
+        let split = (exp + 1) as usize;
+        return format!("{sign}{}.{}", &digits[..split], &digits[split..]);
+    }
+    // e < 0: leading "0." + zeros + digits.
+    #[allow(clippy::cast_sign_loss)]
+    let zeros = (-(exp + 1)) as usize;
+    format!("{sign}0.{}{}", "0".repeat(zeros), digits)
 }
 
 /// Extract the numeric value from a receiver (handles both primitives and wrapper objects).
@@ -18164,9 +18353,10 @@ fn new_builtin(
             let arg0 = args.first().copied().unwrap_or(JsValue::UNDEFINED);
             let shape = rjs_core::Shape::new(None);
             let mut obj = JsObject::new(shape, rjs_core::CLASS_BOOLEAN);
-            obj.set_property_by_name(
+            obj.set_property_with_flags(
                 "$$primitive_value".to_owned(),
                 JsValue::new_bool(is_truthy(arg0)),
+                PropertyFlags::from_raw(0),
             );
             set_builtin_proto(&mut obj, BuiltinFn::Boolean as usize, runtime);
             Ok(leak_object(runtime, obj))
@@ -18183,7 +18373,11 @@ fn new_builtin(
             };
             let shape = rjs_core::Shape::new(None);
             let mut obj = JsObject::new(shape, rjs_core::CLASS_NUMBER);
-            obj.set_property_by_name("$$primitive_value".to_owned(), number_value(num_val));
+            obj.set_property_with_flags(
+                "$$primitive_value".to_owned(),
+                number_value(num_val),
+                PropertyFlags::from_raw(0),
+            );
             set_builtin_proto(&mut obj, BuiltinFn::Number as usize, runtime);
             Ok(leak_object(runtime, obj))
         }
@@ -18202,7 +18396,11 @@ fn new_builtin(
             };
             let shape = rjs_core::Shape::new(None);
             let mut obj = JsObject::new(shape, rjs_core::CLASS_STRING);
-            obj.set_property_by_name("$$primitive_value".to_owned(), make_string_value(&str_val));
+            obj.set_property_with_flags(
+                "$$primitive_value".to_owned(),
+                make_string_value(&str_val),
+                PropertyFlags::from_raw(0),
+            );
             // §22.1.3 String Exotic Object: indexed chars are
             // `{writable:false, enumerable:true, configurable:false}` and
             // `length` is `{writable:false, enumerable:false,
@@ -21444,7 +21642,11 @@ pub(crate) fn create_arguments_object(
     obj.set_property_by_name("length".to_owned(), JsValue::new_int(args.len() as i32));
     obj.set_property_flags("length".to_owned(), wc_flags);
     // Tag so `GetIterator` can iterate it with the array iterator kind.
-    obj.set_property_by_name("$$is_arguments".to_owned(), JsValue::TRUE);
+    obj.set_property_with_flags(
+        "$$is_arguments".to_owned(),
+        JsValue::TRUE,
+        PropertyFlags::from_raw(0),
+    );
     // In sloppy mode, set `callee` to the function itself.
     // Per spec, `callee` is {writable: true, enumerable: false, configurable: true}
     // In strict mode, `callee` is a poison pill (TypeError accessor).
@@ -21470,30 +21672,46 @@ fn create_error_object(
 ) -> Result<JsValue, JsError> {
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_ERROR);
+    let writable_configurable = PropertyFlags::from_raw(
+        PropertyFlags::WRITABLE.bits() | PropertyFlags::CONFIGURABLE.bits(),
+    );
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let id_i32 = error_type_id as i32;
-    obj.set_property_by_name("$$error_type".to_owned(), JsValue::new_int(id_i32));
+    obj.set_property_with_flags(
+        "$$error_type".to_owned(),
+        JsValue::new_int(id_i32),
+        PropertyFlags::from_raw(0),
+    );
+    // Spec §20.5.3 / §20.5.6.3: `name` and `constructor` live on the
+    // prototype with `{writable:true, enumerable:false, configurable:true}`.
+    // Error instances inherit them — but Error.prototype.name is not an
+    // instance own property. We store them on the instance for fast access
+    // but mark them non-enumerable so `Object.keys(new Error())` doesn't
+    // expose them.
     let name = error_builtin_name(error_type_id);
-    obj.set_property_by_name("name".to_owned(), make_string_value(name));
+    obj.set_property_with_flags(
+        "name".to_owned(),
+        make_string_value(name),
+        writable_configurable,
+    );
     let marker = BUILTIN_FN_MARKER + error_type_id;
     #[allow(clippy::cast_possible_truncation)]
     let ctor = JsValue::new_ptr(JsTag::FunctionBytecode, marker as *mut u8);
-    obj.set_property_with_flags(
-        "constructor".to_owned(),
-        ctor,
-        PropertyFlags::from_raw(
-            PropertyFlags::WRITABLE.bits() | PropertyFlags::CONFIGURABLE.bits(),
-        ),
-    );
+    obj.set_property_with_flags("constructor".to_owned(), ctor, writable_configurable);
     // Spec §20.5.1.1: `message` runs through ToString, so user
     // `toString` / `Symbol.toPrimitive` errors propagate before the cause
-    // step.
+    // step. The message data property is `{writable:true,
+    // enumerable:false, configurable:true}` per §20.5.6.4.
     let mut msg_str = String::new();
     if let Some(msg) = args.first()
         && !msg.is_undefined()
     {
         msg_str = js_to_string(*msg, state, ctx, runtime)?;
-        obj.set_property_by_name("message".to_owned(), make_string_value(&msg_str));
+        obj.set_property_with_flags(
+            "message".to_owned(),
+            make_string_value(&msg_str),
+            writable_configurable,
+        );
     }
     // InstallErrorCause per §20.5.8.1: only if options is an Object AND
     // HasProperty(options, "cause") is true; then create a non-enumerable
@@ -21527,7 +21745,13 @@ fn create_error_object(
     } else {
         format!("{name}: {msg_str}\n    at <anonymous>:0:0")
     };
-    obj.set_property_by_name("stack".to_owned(), make_string_value(&stack_str));
+    // `stack` is a non-spec extension; keep it non-enumerable so it doesn't
+    // pollute `Object.keys(error)`.
+    obj.set_property_with_flags(
+        "stack".to_owned(),
+        make_string_value(&stack_str),
+        writable_configurable,
+    );
     set_builtin_proto(&mut obj, error_type_id, runtime);
     Ok(leak_object(runtime, obj))
 }
@@ -21642,30 +21866,43 @@ fn create_error_object_internal(
 ) -> JsValue {
     let shape = rjs_core::Shape::new(None);
     let mut obj = JsObject::new(shape, rjs_core::CLASS_ERROR);
+    let writable_configurable = PropertyFlags::from_raw(
+        PropertyFlags::WRITABLE.bits() | PropertyFlags::CONFIGURABLE.bits(),
+    );
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let id_i32 = error_type_id as i32;
-    obj.set_property_by_name("$$error_type".to_owned(), JsValue::new_int(id_i32));
+    obj.set_property_with_flags(
+        "$$error_type".to_owned(),
+        JsValue::new_int(id_i32),
+        PropertyFlags::from_raw(0),
+    );
     let name = error_builtin_name(error_type_id);
-    obj.set_property_by_name("name".to_owned(), make_string_value(name));
+    obj.set_property_with_flags(
+        "name".to_owned(),
+        make_string_value(name),
+        writable_configurable,
+    );
     let marker = BUILTIN_FN_MARKER + error_type_id;
     #[allow(clippy::cast_possible_truncation)]
     let ctor = JsValue::new_ptr(JsTag::FunctionBytecode, marker as *mut u8);
-    obj.set_property_with_flags(
-        "constructor".to_owned(),
-        ctor,
-        PropertyFlags::from_raw(
-            PropertyFlags::WRITABLE.bits() | PropertyFlags::CONFIGURABLE.bits(),
-        ),
-    );
+    obj.set_property_with_flags("constructor".to_owned(), ctor, writable_configurable);
     if !message.is_empty() {
-        obj.set_property_by_name("message".to_owned(), make_string_value(message));
+        obj.set_property_with_flags(
+            "message".to_owned(),
+            make_string_value(message),
+            writable_configurable,
+        );
     }
     let stack_str = if message.is_empty() {
         format!("{name}\n    at <anonymous>:0:0")
     } else {
         format!("{name}: {message}\n    at <anonymous>:0:0")
     };
-    obj.set_property_by_name("stack".to_owned(), make_string_value(&stack_str));
+    obj.set_property_with_flags(
+        "stack".to_owned(),
+        make_string_value(&stack_str),
+        writable_configurable,
+    );
     set_builtin_proto(&mut obj, error_type_id, runtime);
     leak_object(runtime, obj)
 }
