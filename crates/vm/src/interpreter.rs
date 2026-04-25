@@ -7553,15 +7553,19 @@ fn dispatch_method(
             ))
         }
         MethodId::SetForEach => dispatch_set_foreach(receiver, args, state, ctx, runtime),
-        MethodId::SetUnion => dispatch_set_union(runtime, receiver, args),
-        MethodId::SetIntersection => dispatch_set_intersection(runtime, receiver, args),
-        MethodId::SetDifference => dispatch_set_difference(runtime, receiver, args),
+        MethodId::SetUnion => dispatch_set_union(runtime, receiver, args, state, ctx),
+        MethodId::SetIntersection => dispatch_set_intersection(runtime, receiver, args, state, ctx),
+        MethodId::SetDifference => dispatch_set_difference(runtime, receiver, args, state, ctx),
         MethodId::SetSymmetricDifference => {
-            dispatch_set_symmetric_difference(runtime, receiver, args)
+            dispatch_set_symmetric_difference(runtime, receiver, args, state, ctx)
         }
-        MethodId::SetIsSubsetOf => dispatch_set_is_subset_of(receiver, args),
-        MethodId::SetIsSupersetOf => dispatch_set_is_superset_of(receiver, args),
-        MethodId::SetIsDisjointFrom => dispatch_set_is_disjoint_from(receiver, args),
+        MethodId::SetIsSubsetOf => dispatch_set_is_subset_of(receiver, args, state, ctx, runtime),
+        MethodId::SetIsSupersetOf => {
+            dispatch_set_is_superset_of(receiver, args, state, ctx, runtime)
+        }
+        MethodId::SetIsDisjointFrom => {
+            dispatch_set_is_disjoint_from(receiver, args, state, ctx, runtime)
+        }
         // WeakMap instance methods
         MethodId::WeakMapGet => dispatch_weakmap_get(receiver, args),
         MethodId::WeakMapSet => dispatch_weakmap_set(receiver, args, runtime),
@@ -16516,9 +16520,17 @@ fn dispatch_object_from_entries(
         if done {
             break;
         }
-        let entry = result_obj
-            .get_own_property_by_name("value")
-            .unwrap_or(JsValue::UNDEFINED);
+        // Spec: ? IteratorValue(next) uses Get(next, "value") which
+        // invokes accessor getters and propagates abrupt completions.
+        let entry = match get_object_property_with_accessors(
+            result_obj, result, "value", state, ctx, runtime,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = call_iterator_return(iter, state, ctx, runtime);
+                return Err(e);
+            }
+        };
         // Spec: entry must be an object; otherwise throw TypeError + close.
         let entry_obj = match obj_ref(entry) {
             Some(o) => o,
@@ -26373,9 +26385,17 @@ fn construct_map(
         if done {
             break;
         }
-        let entry = result_obj
-            .get_own_property_by_name("value")
-            .unwrap_or(JsValue::UNDEFINED);
+        // Spec: ? IteratorValue(next) uses Get(next, "value") which
+        // invokes accessor getters and propagates abrupt completions.
+        let entry = match get_object_property_with_accessors(
+            result_obj, result, "value", state, ctx, runtime,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = call_iterator_return(iter, state, ctx, runtime);
+                return Err(e);
+            }
+        };
         // Spec: entry must be an object; otherwise throw TypeError + close.
         let entry_obj = match obj_ref(entry) {
             Some(o) => o,
@@ -26829,7 +26849,12 @@ fn collect_set_values(entries: &JsObject) -> Vec<JsValue> {
 /// Get the entries of an "other" set-like argument.
 /// Per the spec, accepts any Set-like object (one with `has`, `size`, and
 /// `keys` methods), not just internal Set instances.
-fn get_other_set_entries(other: JsValue) -> Result<Vec<JsValue>, JsError> {
+fn get_other_set_entries(
+    other: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<Vec<JsValue>, JsError> {
     let other_obj = obj_ref(other)
         .ok_or_else(|| JsError::Type("Set operation requires a Set-like object".into()))?;
     // Fast path: internal Set
@@ -26853,50 +26878,67 @@ fn get_other_set_entries(other: JsValue) -> Result<Vec<JsValue>, JsError> {
         }
         return Ok(vals);
     }
-    // Set-like protocol: confirm has + size + keys are present so we can
-    // surface a meaningful TypeError if the argument is not Set-like, but
-    // currently we cannot iterate arbitrary JS-defined keys() iterators here.
-    let has_method = other_obj.get_property_by_name("has");
-    let size_prop = other_obj.get_property_by_name("size");
-    let keys_method = other_obj.get_property_by_name("keys");
-    let all_present = has_method.is_some() && size_prop.is_some() && keys_method.is_some();
-    if !all_present {
-        return Err(JsError::Type(
-            "Set operation requires a Set-like object".into(),
-        ));
-    }
-    // §24.2.1.2 GetSetRecord step 2–5: if the Set-like object's `size` is
-    // NaN (including undefined coerced to NaN), throw TypeError. Similarly
-    // `has` and `keys` must be callable.
-    let size_val = size_prop.unwrap_or(JsValue::UNDEFINED);
-    let size_num = to_number(size_val);
+    // §24.2.1.2 GetSetRecord: enforce the set-like protocol — `size` must
+    // coerce to a non-NaN number, and `has` / `keys` must be callable.
+    let size_prop =
+        get_object_property_with_accessors(other_obj, other, "size", state, ctx, runtime)?;
+    let size_num = js_to_number(size_prop, state, ctx, runtime)?;
     if size_num.is_nan() {
         return Err(JsError::Type(
             "Set-like object's 'size' must be a non-NaN number".into(),
         ));
     }
-    if !is_callable(has_method.unwrap_or(JsValue::UNDEFINED)) {
+    let has_method =
+        get_object_property_with_accessors(other_obj, other, "has", state, ctx, runtime)?;
+    if !is_callable(has_method) {
         return Err(JsError::Type(
             "Set-like object's 'has' must be callable".into(),
         ));
     }
-    if !is_callable(keys_method.unwrap_or(JsValue::UNDEFINED)) {
+    let keys_method =
+        get_object_property_with_accessors(other_obj, other, "keys", state, ctx, runtime)?;
+    if !is_callable(keys_method) {
         return Err(JsError::Type(
             "Set-like object's 'keys' must be callable".into(),
         ));
     }
-    Ok(Vec::new())
+    // Invoke keys() to obtain an iterator and drain it.
+    let iter = invoke_callable(keys_method, other, &[], state, ctx, runtime)?;
+    let mut vals = Vec::new();
+    for _ in 0..1_000_000 {
+        let next = iterator_next(iter, state, ctx, runtime)?;
+        let Some(next_obj) = obj_ref(next) else {
+            break;
+        };
+        let done = get_object_property_with_accessors(next_obj, next, "done", state, ctx, runtime)?;
+        if is_truthy(done) {
+            break;
+        }
+        let mut value =
+            get_object_property_with_accessors(next_obj, next, "value", state, ctx, runtime)?;
+        // §24.2.1.x: -0 is normalized to +0 for Set membership.
+        if let Some(f) = value.as_float64()
+            && f == 0.0
+            && f.is_sign_negative()
+        {
+            value = JsValue::new_int(0);
+        }
+        vals.push(value);
+    }
+    Ok(vals)
 }
 
 fn dispatch_set_union(
     runtime: &mut JsRuntime,
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
     let entries = require_set_entries(receiver)?;
     let self_vals = collect_set_values(entries);
     let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let other_vals = get_other_set_entries(other)?;
+    let other_vals = get_other_set_entries(other, state, ctx, runtime)?;
     // Build result: all self values + other values not in self
     let mut result_vals = self_vals.clone();
     for ov in &other_vals {
@@ -26911,11 +26953,13 @@ fn dispatch_set_intersection(
     runtime: &mut JsRuntime,
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
     let entries = require_set_entries(receiver)?;
     let self_vals = collect_set_values(entries);
     let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let other_vals = get_other_set_entries(other)?;
+    let other_vals = get_other_set_entries(other, state, ctx, runtime)?;
     let result_vals: Vec<JsValue> = self_vals
         .iter()
         .filter(|sv| other_vals.iter().any(|ov| same_value_zero(**sv, *ov)))
@@ -26928,11 +26972,13 @@ fn dispatch_set_difference(
     runtime: &mut JsRuntime,
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
     let entries = require_set_entries(receiver)?;
     let self_vals = collect_set_values(entries);
     let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let other_vals = get_other_set_entries(other)?;
+    let other_vals = get_other_set_entries(other, state, ctx, runtime)?;
     let result_vals: Vec<JsValue> = self_vals
         .iter()
         .filter(|sv| !other_vals.iter().any(|ov| same_value_zero(**sv, *ov)))
@@ -26945,11 +26991,13 @@ fn dispatch_set_symmetric_difference(
     runtime: &mut JsRuntime,
     receiver: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
 ) -> Result<JsValue, JsError> {
     let entries = require_set_entries(receiver)?;
     let self_vals = collect_set_values(entries);
     let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let other_vals = get_other_set_entries(other)?;
+    let other_vals = get_other_set_entries(other, state, ctx, runtime)?;
     // Elements in self but not in other, plus elements in other but not in self
     let mut result_vals: Vec<JsValue> = self_vals
         .iter()
@@ -26964,33 +27012,51 @@ fn dispatch_set_symmetric_difference(
     Ok(build_new_set(runtime, &result_vals))
 }
 
-fn dispatch_set_is_subset_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_set_is_subset_of(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let entries = require_set_entries(receiver)?;
     let self_vals = collect_set_values(entries);
     let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let other_vals = get_other_set_entries(other)?;
+    let other_vals = get_other_set_entries(other, state, ctx, runtime)?;
     let all_in_other = self_vals
         .iter()
         .all(|sv| other_vals.iter().any(|ov| same_value_zero(*sv, *ov)));
     Ok(JsValue::new_bool(all_in_other))
 }
 
-fn dispatch_set_is_superset_of(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_set_is_superset_of(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let entries = require_set_entries(receiver)?;
     let self_vals = collect_set_values(entries);
     let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let other_vals = get_other_set_entries(other)?;
+    let other_vals = get_other_set_entries(other, state, ctx, runtime)?;
     let all_in_self = other_vals
         .iter()
         .all(|ov| self_vals.iter().any(|sv| same_value_zero(*sv, *ov)));
     Ok(JsValue::new_bool(all_in_self))
 }
 
-fn dispatch_set_is_disjoint_from(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
+fn dispatch_set_is_disjoint_from(
+    receiver: JsValue,
+    args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
     let entries = require_set_entries(receiver)?;
     let self_vals = collect_set_values(entries);
     let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let other_vals = get_other_set_entries(other)?;
+    let other_vals = get_other_set_entries(other, state, ctx, runtime)?;
     let disjoint = !self_vals
         .iter()
         .any(|sv| other_vals.iter().any(|ov| same_value_zero(*sv, *ov)));
