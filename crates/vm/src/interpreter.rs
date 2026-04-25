@@ -18694,9 +18694,18 @@ fn new_builtin(
             // new Number() with no arguments wraps +0, not NaN. Per
             // §21.1.1.1 the value argument runs through ToNumber, which
             // invokes user valueOf/Symbol.toPrimitive and propagates
-            // abrupt completions.
+            // abrupt completions. BigInt arguments are coerced to a
+            // Number (the wrapper variant accepts BigInt where the
+            // function-call form would throw).
             let num_val = if args.is_empty() {
                 0.0
+            } else if args[0].tag() == JsTag::BigInt as i32
+                || args[0].tag() == JsTag::ShortBigInt as i32
+            {
+                #[allow(clippy::cast_precision_loss)]
+                {
+                    get_bigint_value(args[0]).map_or(0.0, |v| v as f64)
+                }
             } else {
                 js_to_number(args[0], state, ctx, runtime)?
             };
