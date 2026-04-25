@@ -16549,6 +16549,46 @@ fn dispatch_object_get_own_property_names(
             "Cannot convert undefined or null to object".into(),
         ));
     }
+    // Builtin function values (Object, Array, Math, ...) are stored as
+    // FunctionBytecode tag. Materialize them into a real object so
+    // their static members and constructor properties show up.
+    if obj_val.tag() == JsTag::FunctionBytecode as i32 {
+        let materialized = materialize_func_as_object(obj_val, state.globals, runtime);
+        let Some(ptr) = materialized.as_ptr() else {
+            return Ok(build_array_from_vec(runtime, &[]));
+        };
+        let obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        let mut numeric_keys: Vec<usize> = Vec::new();
+        let mut string_keys: Vec<String> = Vec::new();
+        for k in obj.simple_props().keys() {
+            if k.starts_with("$$") || k.starts_with("@@symbol_") {
+                continue;
+            }
+            if let Ok(n) = k.parse::<usize>() {
+                numeric_keys.push(n);
+            } else {
+                string_keys.push(k.clone());
+            }
+        }
+        if let Some(accessors) = obj.accessor_keys() {
+            for k in accessors {
+                if k.starts_with("$$")
+                    || k.starts_with("@@symbol_")
+                    || obj.simple_props().contains_key(k)
+                {
+                    continue;
+                }
+                string_keys.push(k.clone());
+            }
+        }
+        numeric_keys.sort_unstable();
+        let mut names: Vec<JsValue> = numeric_keys
+            .iter()
+            .map(|n| methods::make_string_value(&n.to_string()))
+            .collect();
+        names.extend(string_keys.iter().map(|k| methods::make_string_value(k)));
+        return Ok(build_array_from_vec(runtime, &names));
+    }
     if !obj_val.is_object() {
         return Ok(build_array_from_vec(runtime, &[]));
     }
