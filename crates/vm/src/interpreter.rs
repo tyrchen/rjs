@@ -29670,13 +29670,48 @@ fn construct_value(
         }
         if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
             let builtin_id = func_idx - BUILTIN_FN_MARKER;
-            if builtin_id == BuiltinFn::Promise as usize {
-                return construct_promise(args, state, ctx, runtime);
+            let result = if builtin_id == BuiltinFn::Promise as usize {
+                construct_promise(args, state, ctx, runtime)?
+            } else if builtin_id == BuiltinFn::Proxy as usize {
+                construct_proxy(runtime, args)?
+            } else {
+                new_builtin(runtime, builtin_id, args, state, ctx)?
+            };
+            // Spec OrdinaryCreateFromConstructor: when invoked from a
+            // subclass via super(), the resulting instance's [[Prototype]]
+            // should come from new_target.prototype, not the builtin's
+            // own prototype. This makes `class Sub extends Error {}; new
+            // Sub()` carry Sub.prototype on its proto chain so
+            // user-added prototype properties are visible.
+            let nt_differs = !new_target.is_undefined()
+                && (new_target.tag() != JsTag::FunctionBytecode as i32
+                    || extract_builtin_id(new_target) != Some(builtin_id));
+            if nt_differs
+                && let Some(result_ptr) = result.as_ptr()
+                && result.is_object()
+            {
+                let proto = if new_target.tag() == JsTag::FunctionBytecode as i32 {
+                    // Builtin or user function — read its `prototype`.
+                    get_own_or_inherited_prop(new_target, "prototype", state, ctx, runtime)
+                        .unwrap_or(JsValue::UNDEFINED)
+                } else if new_target.is_object()
+                    && let Some(nt_ptr) = new_target.as_ptr()
+                {
+                    let nt_obj: &JsObject = unsafe { &*nt_ptr.cast::<JsObject>() };
+                    nt_obj
+                        .get_own_property_by_name("prototype")
+                        .unwrap_or(JsValue::UNDEFINED)
+                } else {
+                    JsValue::UNDEFINED
+                };
+                if proto.is_object()
+                    && let Some(proto_ptr) = proto.as_ptr()
+                {
+                    let result_obj: &mut JsObject = unsafe { &mut *result_ptr.cast::<JsObject>() };
+                    result_obj.set_proto(proto_ptr.cast::<JsObject>());
+                }
             }
-            if builtin_id == BuiltinFn::Proxy as usize {
-                return construct_proxy(runtime, args);
-            }
-            return new_builtin(runtime, builtin_id, args, state, ctx);
+            return Ok(result);
         }
         if func_idx >= state.functions.len() {
             return Err(JsError::Internal(format!(
@@ -30678,8 +30713,16 @@ fn call_constructor_with_this(
         }
         // Builtin constructor: delegate to construct_value so that
         // `class Sub extends Promise { ... super(executor) ... }` works.
+        // Spec OrdinaryCreateFromConstructor: pass `state.new_target`
+        // as the [[NewTarget]] so the resulting instance's proto comes
+        // from the subclass's prototype, not the builtin's.
         if (BUILTIN_FN_MARKER..CLOSURE_PTR_THRESHOLD).contains(&func_idx) {
-            return construct_value(ctor, args, ctor, state, ctx, runtime);
+            let new_target = if state.new_target.is_undefined() {
+                ctor
+            } else {
+                state.new_target
+            };
+            return construct_value(ctor, args, new_target, state, ctx, runtime);
         }
         if func_idx < state.functions.len() {
             let func = &state.functions[func_idx];
