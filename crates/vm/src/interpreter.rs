@@ -30799,10 +30799,15 @@ fn call_parsed_function_with_this_active(
     }
 
     let result = result?;
+    // For derived constructors, super() may have replaced child_state.this_val
+    // with the result of the parent constructor (e.g. \`super(42)\` on
+    // \`class Sub extends Array\` swaps \`this\` to a real Array). Use the
+    // (possibly updated) child_state.this_val rather than the passed-in
+    // \`this_val\` parameter, which is the pre-super value.
     if result.is_object() {
         Ok(result)
     } else {
-        Ok(this_val)
+        Ok(child_state.this_val)
     }
 }
 
