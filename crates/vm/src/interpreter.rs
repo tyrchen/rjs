@@ -9194,7 +9194,9 @@ fn dispatch_regexp_exec(
     let compiled =
         get_compiled_regexp(obj).ok_or_else(|| JsError::Type("not a RegExp object".into()))?;
 
-    let input = args.first().copied().map(to_string).unwrap_or_default();
+    // Spec §22.2.7.2 step 4: ? ToString(string).
+    let input_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let input = js_to_string(input_arg, state, ctx, runtime)?;
 
     let is_global = compiled.flags.global;
     let is_sticky = compiled.flags.sticky;
