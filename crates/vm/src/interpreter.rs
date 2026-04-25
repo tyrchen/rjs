@@ -10531,7 +10531,7 @@ fn json_stringify_value(
 /// Stringify a JS array.
 #[allow(clippy::too_many_arguments)]
 fn json_stringify_array(
-    _arr_val: JsValue,
+    arr_val: JsValue,
     obj: &JsObject,
     replacer: &JsonReplacer,
     gap: &str,
@@ -10555,9 +10555,17 @@ fn json_stringify_array(
 
     let mut parts = Vec::with_capacity(len);
     for i in 0..len {
-        let elem = obj
-            .get_property_by_name(&i.to_string())
-            .unwrap_or(JsValue::UNDEFINED);
+        let key_str = i.to_string();
+        let mut elem =
+            get_object_property_with_accessors(obj, arr_val, &key_str, state, ctx, runtime)?;
+        // Spec §25.5.2 SerializeJSONArray loop step b: invoke the
+        // replacer function with the array as `this` and the index
+        // (string) as the key — array elements run through the replacer
+        // exactly like object properties.
+        if let JsonReplacer::Function(func) = replacer {
+            let key_val = methods::make_string_value(&key_str);
+            elem = invoke_callable(*func, arr_val, &[key_val, elem], state, ctx, runtime)?;
+        }
         let serialized =
             json_stringify_value(elem, replacer, gap, &new_indent, stack, runtime, state, ctx)?;
         parts.push(serialized.unwrap_or_else(|| "null".to_owned()));
