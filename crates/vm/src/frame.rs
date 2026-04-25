@@ -214,4 +214,12 @@ pub struct CallFrame<'a> {
     /// The `new.target` value for this call frame. Set to the constructor
     /// function when invoked via `new`; `undefined` for regular calls.
     pub new_target: JsValue,
+    /// The active class constructor for this frame. When a class
+    /// constructor body is currently executing, this is the class
+    /// object itself (carrying `$$parent_ctor`). Used by `super()` so
+    /// the parent lookup tracks the active frame's class — not the
+    /// instance's constructor — which lets multi-level extends chains
+    /// (`class C extends B extends A`) walk up one step per `super()`
+    /// call instead of recursing forever.
+    pub active_class_ctor: JsValue,
 }

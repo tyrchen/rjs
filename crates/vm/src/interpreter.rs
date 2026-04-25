@@ -319,6 +319,7 @@ impl Interpreter {
             mapped_arguments_obj: JsValue::UNDEFINED,
             mapped_arg_count: 0,
             new_target: JsValue::UNDEFINED,
+            active_class_ctor: JsValue::UNDEFINED,
         };
 
         // Hoist top-level function declarations: scan the bytecode for
@@ -4983,6 +4984,7 @@ fn call_user_function_with_this(
         mapped_arguments_obj: JsValue::UNDEFINED,
         mapped_arg_count: 0,
         new_target: JsValue::UNDEFINED,
+        active_class_ctor: JsValue::UNDEFINED,
     };
 
     run_vm_loop(&mut child_state, ctx, runtime)
@@ -6961,6 +6963,7 @@ fn call_parsed_function_with_var_refs(
         // Inherit new_target from the parent frame. Constructor call sites
         // set state.new_target before calling this function.
         new_target: state.new_target,
+        active_class_ctor: state.active_class_ctor,
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -7109,6 +7112,7 @@ fn call_user_function(
             0
         },
         new_target: JsValue::UNDEFINED,
+        active_class_ctor: JsValue::UNDEFINED,
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -18596,6 +18600,7 @@ fn call_eval(
         mapped_arguments_obj: JsValue::UNDEFINED,
         mapped_arg_count: 0,
         new_target: caller_new_target,
+        active_class_ctor: JsValue::UNDEFINED,
     };
 
     run_vm_loop(&mut eval_state, ctx, runtime)
@@ -22567,8 +22572,15 @@ fn exec_call_new(
 
             let saved_new_target = state.new_target;
             state.new_target = constructor;
-            let result =
-                call_parsed_function_with_this(func, this_val, &args, state, ctx, runtime)?;
+            let result = call_parsed_function_with_this_active(
+                func,
+                this_val,
+                &args,
+                constructor,
+                state,
+                ctx,
+                runtime,
+            )?;
             state.new_target = saved_new_target;
             state.stack.push(result);
             return Ok(());
@@ -22740,6 +22752,7 @@ fn exec_call_new(
                 0
             },
             new_target: constructor,
+            active_class_ctor: JsValue::UNDEFINED,
         };
 
         let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -22895,8 +22908,15 @@ fn exec_call_new_spread(
             }
             let saved_new_target = state.new_target;
             state.new_target = constructor;
-            let result =
-                call_parsed_function_with_this(func, this_val, &args, state, ctx, runtime)?;
+            let result = call_parsed_function_with_this_active(
+                func,
+                this_val,
+                &args,
+                constructor,
+                state,
+                ctx,
+                runtime,
+            )?;
             state.new_target = saved_new_target;
             state.stack.push(result);
             return Ok(());
@@ -23004,6 +23024,7 @@ fn exec_call_new_spread(
                 0
             },
             new_target: constructor,
+            active_class_ctor: JsValue::UNDEFINED,
         };
         let result = run_vm_loop(&mut child_state, ctx, runtime);
         let globals = unsafe { &mut *state.globals };
@@ -30564,9 +30585,21 @@ fn exec_super_call_spread(
 
 /// Find the parent constructor for a super() call.
 fn find_parent_constructor(state: &VmState<'_>) -> JsValue {
-    // Look up the current constructor's $$parent_ctor property.
-    // The constructor is accessible via globals (class name -> constructor object).
-    // Check if `this` has a constructor with $$parent_ctor
+    // Preferred path: use the active class constructor for the current
+    // frame. This makes a chain like `class C extends B extends A` walk
+    // up exactly one level per super() call instead of always finding
+    // the leaf class via `this.constructor`.
+    if state.active_class_ctor.is_object()
+        && let Some(ptr) = state.active_class_ctor.as_ptr()
+    {
+        let ctor_obj: &JsObject = unsafe { &*ptr.cast::<JsObject>() };
+        if let Some(parent) = ctor_obj.get_property_by_name("$$parent_ctor") {
+            return parent;
+        }
+    }
+    // Fallback: walk this.proto.constructor.$$parent_ctor (legacy path,
+    // works for the common single-level extends case where the active
+    // class wasn't propagated).
     if state.this_val.is_object()
         && let Some(this_ptr) = state.this_val.as_ptr()
     {
@@ -30625,7 +30658,10 @@ fn call_constructor_with_this(
             // SAFETY: The pointer was stored by exec_class_create and points
             // to a ParsedFunction that lives for the duration of execution.
             let func: &ParsedFunction = unsafe { &*raw_ptr.cast::<ParsedFunction>() };
-            return call_parsed_function_with_this(func, this_val, args, state, ctx, runtime);
+            // Track the active class constructor for super() lookup.
+            return call_parsed_function_with_this_active(
+                func, this_val, args, ctor, state, ctx, runtime,
+            );
         }
     }
 
@@ -30659,6 +30695,31 @@ fn call_parsed_function_with_this(
     func: &ParsedFunction,
     this_val: JsValue,
     args: &[JsValue],
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    call_parsed_function_with_this_active(
+        func,
+        this_val,
+        args,
+        JsValue::UNDEFINED,
+        state,
+        ctx,
+        runtime,
+    )
+}
+
+/// Like [`call_parsed_function_with_this`] but with an explicit
+/// `active_class_ctor` for the new frame (used by super() dispatch so
+/// the parent constructor's frame knows which class is currently
+/// executing — distinct from `new.target`, which stays pinned to the
+/// original instance ctor across the whole chain).
+fn call_parsed_function_with_this_active(
+    func: &ParsedFunction,
+    this_val: JsValue,
+    args: &[JsValue],
+    active_class_ctor: JsValue,
     state: &mut VmState<'_>,
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
@@ -30717,6 +30778,15 @@ fn call_parsed_function_with_this(
         },
         // Inherit new_target from parent frame for constructor delegation.
         new_target: state.new_target,
+        // For class constructors, track the currently-executing class so
+        // super() can look up the parent without recursing forever; for
+        // ordinary calls inherit the caller's active class so that a
+        // method called inside a class constructor can still use super.
+        active_class_ctor: if active_class_ctor.is_undefined() {
+            state.active_class_ctor
+        } else {
+            active_class_ctor
+        },
     };
 
     let result = run_vm_loop(&mut child_state, ctx, runtime);
@@ -31072,6 +31142,7 @@ fn exec_class_field_init(
             mapped_arguments_obj: JsValue::UNDEFINED,
             mapped_arg_count: 0,
             new_target: JsValue::UNDEFINED,
+            active_class_ctor: JsValue::UNDEFINED,
         };
         let _ = run_vm_loop(&mut init_state, ctx, runtime);
     }

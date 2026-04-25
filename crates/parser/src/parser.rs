@@ -5444,9 +5444,18 @@ impl<'src> Parser<'src> {
 
         if is_derived {
             // default derived: constructor(...args) { super(...args); }
-            // Simplified: just emit return undefined since super forwarding
-            // is handled by the ClassCreate runtime
-            self.emit_op(Op::LoadUndefined);
+            // Equivalent to:
+            //   GetGlobal "arguments"  ; per-frame binding set up by the
+            //                            runtime
+            //   SuperCallSpread        ; calls the parent (resolved via
+            //                            state.active_class_ctor) with
+            //                            the elements of `arguments`
+            //   Return                 ; constructor returns the
+            //                            resulting object
+            let args_idx = self.add_string_constant("arguments");
+            self.emit_op(Op::GetGlobal);
+            self.emit_u32(args_idx);
+            self.emit_op(Op::SuperCallSpread);
             self.emit_op(Op::Return);
         } else {
             // default base: constructor() {}
