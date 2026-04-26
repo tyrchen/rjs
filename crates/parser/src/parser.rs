@@ -1337,6 +1337,38 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// Compile the pattern at parse time so that malformed regex literals
+    /// raise a `SyntaxError` during the parse phase rather than at first
+    /// runtime evaluation. Per spec §22.2.7.5 PatternEarlyErrors, any
+    /// regex literal that cannot be parsed produces a SyntaxError early
+    /// error; test262 reflects this with `negative.phase: parse`.
+    fn validate_regex_literal(&self, pattern: &str, flags: &str) -> Result<(), ParseError> {
+        let mut rflags = rjs_regexp::RegExpFlags::default();
+        let mut seen = [false; 128];
+        for ch in flags.chars() {
+            let idx = ch as usize;
+            if idx < 128 {
+                if seen[idx] {
+                    return Err(self.error(&format!("duplicate regular expression flag '{ch}'")));
+                }
+                seen[idx] = true;
+            }
+            match ch {
+                'g' => rflags.global = true,
+                'i' => rflags.ignore_case = true,
+                'm' => rflags.multiline = true,
+                's' => rflags.dot_all = true,
+                'u' => rflags.unicode = true,
+                'y' => rflags.sticky = true,
+                'd' => rflags.has_indices = true,
+                _ => return Err(self.error(&format!("invalid regular expression flag '{ch}'"))),
+            }
+        }
+        rjs_regexp::compile(pattern, &rflags)
+            .map(drop)
+            .map_err(|e| self.error(&format!("invalid regular expression: {e}")))
+    }
+
     fn error_expected(&self, what: &str) -> ParseError {
         self.error(&format!("expected {what}, got {:?}", self.current))
     }
@@ -8058,6 +8090,7 @@ impl<'src> Parser<'src> {
                     // Replace current token with the next one from the lexer.
                     self.current = self.lexer.next_token()?;
                     self.had_newline = self.lexer.had_newline();
+                    self.validate_regex_literal(&pattern, &flags)?;
                     // Emit pattern and flags as string constants, then Regexp op.
                     let pat_idx = self.add_string_constant(&pattern);
                     self.emit_op(Op::LoadConst);
@@ -8077,6 +8110,7 @@ impl<'src> Parser<'src> {
             Token::RegExp { .. } => {
                 if let Token::RegExp { pattern, flags } = self.current.clone() {
                     self.advance()?;
+                    self.validate_regex_literal(&pattern, &flags)?;
                     let pat_idx = self.add_string_constant(&pattern);
                     self.emit_op(Op::LoadConst);
                     self.emit_u32(pat_idx);
