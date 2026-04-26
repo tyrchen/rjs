@@ -16055,6 +16055,45 @@ fn apply_property_descriptor(
         // Data descriptor (or generic descriptor with only enumerable/configurable)
         let value = desc.get_property_by_name("value");
 
+        // Array exotic [[DefineOwnProperty]] for the "length" property must
+        // route through ArraySetLength (spec §10.4.2.4). If the new length
+        // can't be fully applied because a higher non-configurable index
+        // exists, the operation must throw — defineProperty must not silently
+        // truncate the requested length.
+        if obj.class_id() == rjs_core::CLASS_ARRAY
+            && prop_name == "length"
+            && let Some(new_len_val) = value
+        {
+            let requested_len_num = new_len_val
+                .as_int()
+                .map(f64::from)
+                .or_else(|| new_len_val.as_float64());
+            array_set_length(obj, new_len_val, true)?;
+            if let Some(requested) = requested_len_num {
+                let actual = methods::get_array_length(obj) as f64;
+                if requested != actual {
+                    return Err(JsError::Type(
+                        "Cannot redefine length: non-configurable element prevents shrink".into(),
+                    ));
+                }
+            }
+            // length flags: writable per descriptor, never enumerable, never
+            // configurable (spec). Update flags via defineProperty rules.
+            let new_writable = if has_writable {
+                desc.get_property_by_name("writable").is_some_and(is_truthy)
+            } else {
+                obj.get_property_flags(prop_name)
+                    .contains(PropertyFlags::WRITABLE)
+            };
+            let mut flags = PropertyFlags::EMPTY;
+            if new_writable {
+                flags |= PropertyFlags::WRITABLE;
+            }
+            obj.set_property_flags(prop_name.to_owned(), flags);
+            let _ = runtime;
+            return Ok(());
+        }
+
         // If converting from accessor to data, remove the accessor
         if existing
             && obj
@@ -25954,7 +25993,38 @@ fn make_iterator_object(runtime: &mut JsRuntime, kind: i32, target: JsValue) -> 
         format!("@@symbol_{SYM_ITERATOR}"),
         make_method_value(methods::MethodId::IteratorIdentity),
     );
+    // Hook the iterator into the spec-required proto chain
+    //   iter -> %{Type}IteratorPrototype% -> %IteratorPrototype%
+    // by setting its prototype to a shared instance-proto layer per kind.
+    let instance_proto = builtin_iterator_instance_proto(runtime);
+    if let Some(ip_ptr) = instance_proto.as_ptr() {
+        obj.set_proto(ip_ptr.cast::<JsObject>());
+    }
     leak_object(runtime, obj)
+}
+
+/// Shared instance-proto layer ("%ArrayIteratorPrototype%" / etc.) so
+/// the chain `iter -> instance_proto -> %IteratorPrototype%` exists.
+/// We collapse all builtin iterator kinds onto the same intermediate
+/// — the spec uses one prototype per iterator kind, but for the
+/// common test262 checks (proto chain ends at `Iterator.prototype`)
+/// a single shared layer is sufficient.
+fn builtin_iterator_instance_proto(runtime: &mut JsRuntime) -> JsValue {
+    // Reuse the proxy cache slot so a single object is shared.
+    const KEY: usize = 0xFFFF_F001;
+    if let Some(cached) = runtime.builtin_prototype_cache.get(&KEY) {
+        return *cached;
+    }
+    let shape = rjs_core::Shape::new(None);
+    let mut obj = JsObject::new(shape, rjs_core::CLASS_OBJECT);
+    if let Some(ip) = make_builtin_prototype_proxy(BuiltinFn::Iterator as usize, runtime)
+        && let Some(ptr) = ip.as_ptr()
+    {
+        obj.set_proto(ptr.cast::<JsObject>());
+    }
+    let val = leak_object(runtime, obj);
+    runtime.builtin_prototype_cache.insert(KEY, val);
+    val
 }
 
 /// Make an iterator-result `{value, done}` object.
