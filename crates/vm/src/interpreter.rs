@@ -4560,24 +4560,27 @@ fn exec_set_elem(
             return Ok(());
         }
         let obj: &mut JsObject = unsafe { &mut *obj_ptr.cast::<JsObject>() };
-        if obj.has_own_property_by_name("$$is_typed_array") {
-            let idx_opt = if let Some(i) = key.as_int() {
-                if i >= 0 { Some(i as usize) } else { None }
-            } else if key.is_float64() {
-                let f = to_number(key);
-                if f >= 0.0 && f.fract() == 0.0 {
-                    Some(f as usize)
-                } else {
-                    None
-                }
+        // Per spec §10.4.5.1 TypedArray [[Set]]: when the key is a
+        // CanonicalNumericIndexString, route to the typed-array element
+        // setter which validates the index and silently no-ops when
+        // out-of-range/non-integer/etc. The store must NOT fall back to
+        // an ordinary property write — `Reflect.set(ta, "1.1", v)` must
+        // leave `ta.hasOwnProperty("1.1")` false.
+        if obj.has_own_property_by_name("$$is_typed_array")
+            && let Some(numeric) = canonical_numeric_index(key)
+        {
+            let idx_opt = if numeric >= 0.0 && numeric.fract() == 0.0 && numeric.is_finite() {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let i = numeric as usize;
+                Some(i)
             } else {
                 None
             };
             if let Some(i) = idx_opt {
                 write_typed_array_element(obj_val, i, val);
-                state.stack.push(val);
-                return Ok(());
             }
+            state.stack.push(val);
+            return Ok(());
         }
         // Enforce writable flag: if property exists and is non-writable, skip
         if obj.has_own_property_by_name(&key_name) {
@@ -15487,6 +15490,56 @@ fn dispatch_object_define_property(
     // by invoking the getters and create a flattened data-only descriptor.
     let desc_val = resolve_descriptor_accessors(desc_val, state, ctx, runtime)?;
 
+    // TypedArray exotic [[DefineOwnProperty]] — see
+    // `dispatch_reflect_define_property` for the spec walk-through.
+    // Object.defineProperty throws when [[DefineOwnProperty]] returns false.
+    if obj.has_own_property_by_name("$$is_typed_array")
+        && let Some(numeric) = canonical_numeric_index(prop_key)
+    {
+        let len = typed_array_effective_length(obj) as f64;
+        let is_valid_index = numeric.is_finite()
+            && numeric.fract() == 0.0
+            && (numeric != 0.0 || numeric.is_sign_positive())
+            && numeric >= 0.0
+            && numeric < len;
+        if !is_valid_index {
+            return Err(JsError::Type(format!(
+                "Cannot redefine property: {prop_name}"
+            )));
+        }
+        if let Some(dptr) = desc_val.as_ptr()
+            && desc_val.is_object()
+        {
+            let desc: &JsObject = unsafe { &*dptr.cast::<JsObject>() };
+            if desc.get_own_property_by_name("get").is_some()
+                || desc.get_own_property_by_name("set").is_some()
+            {
+                return Err(JsError::Type(format!(
+                    "Cannot redefine property: {prop_name}"
+                )));
+            }
+            for (k, expect_true) in [
+                ("configurable", true),
+                ("enumerable", true),
+                ("writable", true),
+            ] {
+                if let Some(v) = desc.get_own_property_by_name(k)
+                    && is_truthy(v) != expect_true
+                {
+                    return Err(JsError::Type(format!(
+                        "Cannot redefine property: {prop_name}"
+                    )));
+                }
+            }
+            if let Some(value) = desc.get_own_property_by_name("value") {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let i = numeric as usize;
+                write_typed_array_element(obj_val, i, value);
+            }
+        }
+        return Ok(obj_val);
+    }
+
     apply_property_descriptor(obj, &prop_name, desc_val, runtime)?;
     Ok(obj_val)
 }
@@ -20587,6 +20640,35 @@ fn read_element(bytes: &[u8], o: usize, kind: TypedArrayKind) -> JsValue {
 }
 
 /// Write an element into a typed array view at the given index.
+/// Spec §7.1.21 CanonicalNumericIndexString: returns the numeric value
+/// represented by the property key when treated as `ToString(ToNumber(P))`,
+/// or `None` when the key is not a canonical-numeric form.
+///
+/// `"0"`, `"1"`, `"1.1"`, `"-0"`, `"Infinity"`, `"NaN"`, `"1e10"` are
+/// canonical. `"01"`, `" 0"`, `"+0"` are not.
+fn canonical_numeric_index(key: JsValue) -> Option<f64> {
+    if let Some(i) = key.as_int() {
+        return Some(f64::from(i));
+    }
+    if let Some(f) = key.as_float64() {
+        return Some(f);
+    }
+    if !key.is_string() {
+        return None;
+    }
+    let ptr = key.as_ptr()?;
+    let s_obj: &JsString = unsafe { &*ptr.cast::<JsString>() };
+    let s = s_obj.to_rust_string();
+    // "-0" is the only round-trip-distinct case that needs special handling.
+    if s == "-0" {
+        return Some(-0.0);
+    }
+    let n: f64 = s.parse().ok()?;
+    // ToString(n) must equal s for the key to be canonical.
+    let canon = methods::value_to_string(JsValue::new_float64(n));
+    if canon == s { Some(n) } else { None }
+}
+
 fn write_typed_array_element(view_val: JsValue, idx: usize, value: JsValue) {
     let view = match obj_ref(view_val) {
         Some(v) => v,
@@ -28274,6 +28356,51 @@ fn dispatch_reflect_define_property(
         .as_ptr()
         .ok_or_else(|| JsError::Type("not an object".into()))?;
     let obj: &mut JsObject = unsafe { &mut *ptr.cast::<JsObject>() };
+    // TypedArray [[DefineOwnProperty]] §10.4.5.3: when the key is a
+    // CanonicalNumericIndexString, validate against the spec's
+    // integer-index requirements and either set the slot or return false.
+    if obj.has_own_property_by_name("$$is_typed_array")
+        && let Some(numeric) = canonical_numeric_index(key)
+    {
+        let len = typed_array_effective_length(obj) as f64;
+        let is_valid_index = numeric.is_finite()
+            && numeric.fract() == 0.0
+            && (numeric != 0.0 || numeric.is_sign_positive())
+            && numeric >= 0.0
+            && numeric < len;
+        if !is_valid_index {
+            return Ok(JsValue::FALSE);
+        }
+        // Reject accessor / non-configurable / non-enumerable / non-writable
+        // descriptors against an in-bounds index.
+        if let Some(dptr) = desc_val.as_ptr()
+            && desc_val.is_object()
+        {
+            let desc: &JsObject = unsafe { &*dptr.cast::<JsObject>() };
+            if desc.get_own_property_by_name("get").is_some()
+                || desc.get_own_property_by_name("set").is_some()
+            {
+                return Ok(JsValue::FALSE);
+            }
+            for (k, expect_true) in [
+                ("configurable", true),
+                ("enumerable", true),
+                ("writable", true),
+            ] {
+                if let Some(v) = desc.get_own_property_by_name(k)
+                    && is_truthy(v) != expect_true
+                {
+                    return Ok(JsValue::FALSE);
+                }
+            }
+            if let Some(value) = desc.get_own_property_by_name("value") {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let i = numeric as usize;
+                write_typed_array_element(target, i, value);
+            }
+        }
+        return Ok(JsValue::TRUE);
+    }
     // Spec §28.1.4: Reflect.defineProperty returns the boolean result
     // of [[DefineOwnProperty]] rather than throwing on failure. Convert
     // a TypeError raised inside apply_property_descriptor (frozen
@@ -28564,6 +28691,20 @@ fn dispatch_reflect_set(
         Some(o) => o,
         None => return Ok(JsValue::FALSE),
     };
+    // TypedArray [[Set]] §10.4.5.1: when the key is a CanonicalNumericIndex
+    // string, route to the typed-array element setter. Out-of-bounds /
+    // non-integer / negative-zero indices are silently ignored — but the
+    // assignment still must NOT spill onto an ordinary property.
+    if obj.has_own_property_by_name("$$is_typed_array")
+        && let Some(numeric) = canonical_numeric_index(key)
+    {
+        if numeric >= 0.0 && numeric.fract() == 0.0 && numeric.is_finite() {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let i = numeric as usize;
+            write_typed_array_element(target, i, value);
+        }
+        return Ok(JsValue::TRUE);
+    }
     // Accessor: invoke the setter with `receiver` as `this`.
     if let Some((_getter, setter)) = obj.get_accessor(&name) {
         if setter.is_undefined() {
