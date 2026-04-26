@@ -28056,37 +28056,23 @@ fn collect_set_values(entries: &JsObject) -> Vec<JsValue> {
 /// Get the entries of an "other" set-like argument.
 /// Per the spec, accepts any Set-like object (one with `has`, `size`, and
 /// `keys` methods), not just internal Set instances.
-fn get_other_set_entries(
+/// Spec §24.2.1.2 GetSetRecord: validate that `other` is a Set-like
+/// object (numeric size + callable has/keys) and return them. The
+/// caller decides whether to invoke keys() based on size comparison.
+struct SetRecord {
+    size: f64,
+    has: JsValue,
+    keys: JsValue,
+}
+
+fn get_set_record(
     other: JsValue,
     state: &mut VmState<'_>,
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
-) -> Result<Vec<JsValue>, JsError> {
+) -> Result<SetRecord, JsError> {
     let other_obj = obj_ref(other)
         .ok_or_else(|| JsError::Type("Set operation requires a Set-like object".into()))?;
-    // Fast path: internal Set
-    if let Some(entries_val) = other_obj.get_own_property_by_name("$$set_data")
-        && let Some(entries) = obj_ref(entries_val)
-    {
-        return Ok(collect_set_values(entries));
-    }
-    // Map-like (has $$map_data): yield its keys.
-    if let Some(map_entries_val) = other_obj.get_own_property_by_name("$$map_data")
-        && let Some(map_entries) = obj_ref(map_entries_val)
-    {
-        let len = get_array_length(map_entries);
-        let mut vals = Vec::new();
-        let mut i = 0;
-        while i < len {
-            if let Some(k) = map_entries.get_own_property_by_name(&i.to_string()) {
-                vals.push(k);
-            }
-            i += 2; // skip values
-        }
-        return Ok(vals);
-    }
-    // §24.2.1.2 GetSetRecord: enforce the set-like protocol — `size` must
-    // coerce to a non-NaN number, and `has` / `keys` must be callable.
     let size_prop =
         get_object_property_with_accessors(other_obj, other, "size", state, ctx, runtime)?;
     let size_num = js_to_number(size_prop, state, ctx, runtime)?;
@@ -28095,22 +28081,32 @@ fn get_other_set_entries(
             "Set-like object's 'size' must be a non-NaN number".into(),
         ));
     }
-    let has_method =
-        get_object_property_with_accessors(other_obj, other, "has", state, ctx, runtime)?;
-    if !is_callable(has_method) {
+    let size = if size_num < 0.0 { 0.0 } else { size_num };
+    let has = get_object_property_with_accessors(other_obj, other, "has", state, ctx, runtime)?;
+    if !is_callable(has) {
         return Err(JsError::Type(
             "Set-like object's 'has' must be callable".into(),
         ));
     }
-    let keys_method =
-        get_object_property_with_accessors(other_obj, other, "keys", state, ctx, runtime)?;
-    if !is_callable(keys_method) {
+    let keys = get_object_property_with_accessors(other_obj, other, "keys", state, ctx, runtime)?;
+    if !is_callable(keys) {
         return Err(JsError::Type(
             "Set-like object's 'keys' must be callable".into(),
         ));
     }
-    // Invoke keys() to obtain an iterator and drain it.
-    let iter = invoke_callable(keys_method, other, &[], state, ctx, runtime)?;
+    Ok(SetRecord { size, has, keys })
+}
+
+/// Iterate the keys() method of a Set-like object, yielding each key
+/// (with -0 normalised to +0 to match Set membership semantics).
+fn drain_set_record_keys(
+    other: JsValue,
+    record: &SetRecord,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<Vec<JsValue>, JsError> {
+    let iter = invoke_callable(record.keys, other, &[], state, ctx, runtime)?;
     let mut vals = Vec::new();
     for _ in 0..1_000_000 {
         let next = iterator_next(iter, state, ctx, runtime)?;
@@ -28123,7 +28119,6 @@ fn get_other_set_entries(
         }
         let mut value =
             get_object_property_with_accessors(next_obj, next, "value", state, ctx, runtime)?;
-        // §24.2.1.x: -0 is normalized to +0 for Set membership.
         if let Some(f) = value.as_float64()
             && f == 0.0
             && f.is_sign_negative()
@@ -28133,6 +28128,62 @@ fn get_other_set_entries(
         vals.push(value);
     }
     Ok(vals)
+}
+
+/// Call `record.has(value)` and return the truthy boolean result.
+fn set_record_has(
+    other: JsValue,
+    record: &SetRecord,
+    value: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<bool, JsError> {
+    let result = invoke_callable(record.has, other, &[value], state, ctx, runtime)?;
+    Ok(is_truthy(result))
+}
+
+/// For internal Set / Map fast paths and the generic protocol, return
+/// (a-ready-to-use values vector, optional set record). Fast-path
+/// callers get the values directly without invoking the protocol.
+fn try_collect_internal_set_values(other: JsValue) -> Option<Vec<JsValue>> {
+    let other_obj = obj_ref(other)?;
+    if let Some(entries_val) = other_obj.get_own_property_by_name("$$set_data")
+        && let Some(entries) = obj_ref(entries_val)
+    {
+        return Some(collect_set_values(entries));
+    }
+    if let Some(map_entries_val) = other_obj.get_own_property_by_name("$$map_data")
+        && let Some(map_entries) = obj_ref(map_entries_val)
+    {
+        let len = get_array_length(map_entries);
+        let mut vals = Vec::new();
+        let mut i = 0;
+        while i < len {
+            if let Some(k) = map_entries.get_own_property_by_name(&i.to_string()) {
+                vals.push(k);
+            }
+            i += 2;
+        }
+        return Some(vals);
+    }
+    None
+}
+
+/// Legacy helper retained for callers that still want the full
+/// values list regardless of the spec-prescribed iteration strategy
+/// (e.g. union, which always walks `other.keys()`).
+fn get_other_set_entries(
+    other: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<Vec<JsValue>, JsError> {
+    if let Some(vals) = try_collect_internal_set_values(other) {
+        return Ok(vals);
+    }
+    let record = get_set_record(other, state, ctx, runtime)?;
+    drain_set_record_keys(other, &record, state, ctx, runtime)
 }
 
 fn dispatch_set_union(
@@ -28166,12 +28217,39 @@ fn dispatch_set_intersection(
     let entries = require_set_entries(receiver)?;
     let self_vals = collect_set_values(entries);
     let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let other_vals = get_other_set_entries(other, state, ctx, runtime)?;
-    let result_vals: Vec<JsValue> = self_vals
-        .iter()
-        .filter(|sv| other_vals.iter().any(|ov| same_value_zero(**sv, *ov)))
-        .copied()
-        .collect();
+    // Spec §24.2.4.7: when this.size <= other.size, iterate self and
+    // call other.has(v); else iterate other.keys() and check self.
+    let result_vals = if let Some(other_vals) = try_collect_internal_set_values(other) {
+        self_vals
+            .iter()
+            .filter(|sv| other_vals.iter().any(|ov| same_value_zero(**sv, *ov)))
+            .copied()
+            .collect()
+    } else {
+        let record = get_set_record(other, state, ctx, runtime)?;
+        if (self_vals.len() as f64) <= record.size {
+            let mut out = Vec::new();
+            for sv in &self_vals {
+                if set_record_has(other, &record, *sv, state, ctx, runtime)? {
+                    out.push(*sv);
+                }
+            }
+            out
+        } else {
+            let other_vals = drain_set_record_keys(other, &record, state, ctx, runtime)?;
+            // Iterate other to preserve order from other; only include
+            // values that are in self (dedup).
+            let mut out: Vec<JsValue> = Vec::new();
+            for ov in &other_vals {
+                if self_vals.iter().any(|sv| same_value_zero(*sv, *ov))
+                    && !out.iter().any(|x| same_value_zero(*x, *ov))
+                {
+                    out.push(*ov);
+                }
+            }
+            out
+        }
+    };
     Ok(build_new_set(runtime, &result_vals))
 }
 
@@ -28185,12 +28263,33 @@ fn dispatch_set_difference(
     let entries = require_set_entries(receiver)?;
     let self_vals = collect_set_values(entries);
     let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let other_vals = get_other_set_entries(other, state, ctx, runtime)?;
-    let result_vals: Vec<JsValue> = self_vals
-        .iter()
-        .filter(|sv| !other_vals.iter().any(|ov| same_value_zero(**sv, *ov)))
-        .copied()
-        .collect();
+    // Spec §24.2.4.3: when this.size <= other.size, iterate self and
+    // call other.has(v); else iterate other.keys() and remove matches.
+    let result_vals = if let Some(other_vals) = try_collect_internal_set_values(other) {
+        self_vals
+            .iter()
+            .filter(|sv| !other_vals.iter().any(|ov| same_value_zero(**sv, *ov)))
+            .copied()
+            .collect()
+    } else {
+        let record = get_set_record(other, state, ctx, runtime)?;
+        if (self_vals.len() as f64) <= record.size {
+            let mut out = Vec::new();
+            for sv in &self_vals {
+                if !set_record_has(other, &record, *sv, state, ctx, runtime)? {
+                    out.push(*sv);
+                }
+            }
+            out
+        } else {
+            let other_vals = drain_set_record_keys(other, &record, state, ctx, runtime)?;
+            self_vals
+                .iter()
+                .filter(|sv| !other_vals.iter().any(|ov| same_value_zero(**sv, *ov)))
+                .copied()
+                .collect()
+        }
+    };
     Ok(build_new_set(runtime, &result_vals))
 }
 
@@ -28229,11 +28328,24 @@ fn dispatch_set_is_subset_of(
     let entries = require_set_entries(receiver)?;
     let self_vals = collect_set_values(entries);
     let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let other_vals = get_other_set_entries(other, state, ctx, runtime)?;
-    let all_in_other = self_vals
-        .iter()
-        .all(|sv| other_vals.iter().any(|ov| same_value_zero(*sv, *ov)));
-    Ok(JsValue::new_bool(all_in_other))
+    // Spec §24.2.4.10: if this.size > other.size, return false (no
+    // iteration needed). Otherwise call other.has(v) for each v in this.
+    if let Some(other_vals) = try_collect_internal_set_values(other) {
+        let ok = self_vals
+            .iter()
+            .all(|sv| other_vals.iter().any(|ov| same_value_zero(*sv, *ov)));
+        return Ok(JsValue::new_bool(ok));
+    }
+    let record = get_set_record(other, state, ctx, runtime)?;
+    if (self_vals.len() as f64) > record.size {
+        return Ok(JsValue::FALSE);
+    }
+    for sv in &self_vals {
+        if !set_record_has(other, &record, *sv, state, ctx, runtime)? {
+            return Ok(JsValue::FALSE);
+        }
+    }
+    Ok(JsValue::TRUE)
 }
 
 fn dispatch_set_is_superset_of(
@@ -28246,11 +28358,23 @@ fn dispatch_set_is_superset_of(
     let entries = require_set_entries(receiver)?;
     let self_vals = collect_set_values(entries);
     let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let other_vals = get_other_set_entries(other, state, ctx, runtime)?;
-    let all_in_self = other_vals
+    if let Some(other_vals) = try_collect_internal_set_values(other) {
+        let ok = other_vals
+            .iter()
+            .all(|ov| self_vals.iter().any(|sv| same_value_zero(*sv, *ov)));
+        return Ok(JsValue::new_bool(ok));
+    }
+    // Spec §24.2.4.11: if this.size < other.size, return false. Else
+    // iterate other.keys() and check membership in self.
+    let record = get_set_record(other, state, ctx, runtime)?;
+    if (self_vals.len() as f64) < record.size {
+        return Ok(JsValue::FALSE);
+    }
+    let other_vals = drain_set_record_keys(other, &record, state, ctx, runtime)?;
+    let ok = other_vals
         .iter()
         .all(|ov| self_vals.iter().any(|sv| same_value_zero(*sv, *ov)));
-    Ok(JsValue::new_bool(all_in_self))
+    Ok(JsValue::new_bool(ok))
 }
 
 fn dispatch_set_is_disjoint_from(
@@ -28263,11 +28387,29 @@ fn dispatch_set_is_disjoint_from(
     let entries = require_set_entries(receiver)?;
     let self_vals = collect_set_values(entries);
     let other = args.first().copied().unwrap_or(JsValue::UNDEFINED);
-    let other_vals = get_other_set_entries(other, state, ctx, runtime)?;
-    let disjoint = !self_vals
-        .iter()
-        .any(|sv| other_vals.iter().any(|ov| same_value_zero(*sv, *ov)));
-    Ok(JsValue::new_bool(disjoint))
+    if let Some(other_vals) = try_collect_internal_set_values(other) {
+        let disjoint = !self_vals
+            .iter()
+            .any(|sv| other_vals.iter().any(|ov| same_value_zero(*sv, *ov)));
+        return Ok(JsValue::new_bool(disjoint));
+    }
+    // Spec §24.2.4.6: if this.size <= other.size, iterate self and call
+    // other.has(); else iterate other.keys() and check self.
+    let record = get_set_record(other, state, ctx, runtime)?;
+    if (self_vals.len() as f64) <= record.size {
+        for sv in &self_vals {
+            if set_record_has(other, &record, *sv, state, ctx, runtime)? {
+                return Ok(JsValue::FALSE);
+            }
+        }
+        Ok(JsValue::TRUE)
+    } else {
+        let other_vals = drain_set_record_keys(other, &record, state, ctx, runtime)?;
+        let disjoint = !self_vals
+            .iter()
+            .any(|sv| other_vals.iter().any(|ov| same_value_zero(*sv, *ov)));
+        Ok(JsValue::new_bool(disjoint))
+    }
 }
 
 /// Build a new Set from a list of values.
