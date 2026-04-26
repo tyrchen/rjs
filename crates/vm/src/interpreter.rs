@@ -7879,6 +7879,8 @@ fn dispatch_method(
         MethodId::DataViewGetUint32 => dispatch_dataview_get(receiver, args, 4, 5),
         MethodId::DataViewGetFloat32 => dispatch_dataview_get(receiver, args, 4, 6),
         MethodId::DataViewGetFloat64 => dispatch_dataview_get(receiver, args, 8, 7),
+        MethodId::DataViewGetBigInt64 => dispatch_dataview_get_bigint(receiver, args, true),
+        MethodId::DataViewGetBigUint64 => dispatch_dataview_get_bigint(receiver, args, false),
         // DataView setters
         MethodId::DataViewSetInt8 => dispatch_dataview_set(receiver, args, 1, 0),
         MethodId::DataViewSetUint8 => dispatch_dataview_set(receiver, args, 1, 1),
@@ -7888,6 +7890,12 @@ fn dispatch_method(
         MethodId::DataViewSetUint32 => dispatch_dataview_set(receiver, args, 4, 5),
         MethodId::DataViewSetFloat32 => dispatch_dataview_set(receiver, args, 4, 6),
         MethodId::DataViewSetFloat64 => dispatch_dataview_set(receiver, args, 8, 7),
+        MethodId::DataViewSetBigInt64 => {
+            dispatch_dataview_set_bigint(receiver, args, true, state, ctx, runtime)
+        }
+        MethodId::DataViewSetBigUint64 => {
+            dispatch_dataview_set_bigint(receiver, args, false, state, ctx, runtime)
+        }
         // Date static methods
         MethodId::DateNow => Ok(JsValue::new_float64(crate::date::date_now())),
         MethodId::DateParse => {
@@ -20231,6 +20239,69 @@ fn dispatch_dataview_set(
         }
         _ => {}
     }
+    Ok(JsValue::UNDEFINED)
+}
+
+/// `DataView.prototype.{getBigInt64,getBigUint64}(byteOffset, littleEndian)`.
+fn dispatch_dataview_get_bigint(
+    receiver: JsValue,
+    args: &[JsValue],
+    signed: bool,
+) -> Result<JsValue, JsError> {
+    let offset_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let (data, abs_offset) = dataview_get_buffer_and_offset(receiver, offset_arg, 8)?;
+    let le = dataview_is_little_endian(args, 1);
+    let bytes = &data[abs_offset..abs_offset + 8];
+    let arr = [
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ];
+    let v: i128 = if signed {
+        let n = if le {
+            i64::from_le_bytes(arr)
+        } else {
+            i64::from_be_bytes(arr)
+        };
+        i128::from(n)
+    } else {
+        let n = if le {
+            u64::from_le_bytes(arr)
+        } else {
+            u64::from_be_bytes(arr)
+        };
+        i128::from(n)
+    };
+    Ok(make_bigint_value(v))
+}
+
+/// `DataView.prototype.{setBigInt64,setBigUint64}(byteOffset, value, littleEndian)`.
+fn dispatch_dataview_set_bigint(
+    receiver: JsValue,
+    args: &[JsValue],
+    signed: bool,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let offset_arg = args.first().copied().unwrap_or(JsValue::UNDEFINED);
+    let value_arg = args.get(1).copied().unwrap_or(JsValue::UNDEFINED);
+    // Spec ToBigInt64 / ToBigUint64: only BigInt is accepted for the value
+    // argument; numbers raise TypeError. We call the existing primitive
+    // BigInt path which lets `valueOf` / `Symbol.toPrimitive` run.
+    let raw = js_to_bigint(value_arg, state, ctx, runtime)?;
+    let bytes_to_write: [u8; 8] = if signed {
+        // Modulo 2^64, then reinterpret as i64.
+        #[allow(clippy::cast_possible_truncation)]
+        let v = raw as i64;
+        let le = dataview_is_little_endian(args, 2);
+        if le { v.to_le_bytes() } else { v.to_be_bytes() }
+    } else {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let v = raw as u64;
+        let le = dataview_is_little_endian(args, 2);
+        if le { v.to_le_bytes() } else { v.to_be_bytes() }
+    };
+    let (data, abs_offset) = dataview_get_buffer_and_offset_mut(receiver, offset_arg, 8)?;
+    data[abs_offset..abs_offset + 8].copy_from_slice(&bytes_to_write);
     Ok(JsValue::UNDEFINED)
 }
 

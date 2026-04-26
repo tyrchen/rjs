@@ -450,6 +450,8 @@ pub enum MethodId {
     DataViewGetUint32 = 845,
     DataViewGetFloat32 = 846,
     DataViewGetFloat64 = 847,
+    DataViewGetBigInt64 = 848,
+    DataViewGetBigUint64 = 849,
     // DataView instance methods — setters
     DataViewSetInt8 = 850,
     DataViewSetUint8 = 851,
@@ -459,6 +461,8 @@ pub enum MethodId {
     DataViewSetUint32 = 855,
     DataViewSetFloat32 = 856,
     DataViewSetFloat64 = 857,
+    DataViewSetBigInt64 = 858,
+    DataViewSetBigUint64 = 859,
     // RegExp static methods
     /// `RegExp.escape(string)` — escapes special regexp characters.
     RegExpEscape = 900,
@@ -941,6 +945,8 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::DataViewGetUint32 => ("getUint32", 1),
         MethodId::DataViewGetFloat32 => ("getFloat32", 1),
         MethodId::DataViewGetFloat64 => ("getFloat64", 1),
+        MethodId::DataViewGetBigInt64 => ("getBigInt64", 1),
+        MethodId::DataViewGetBigUint64 => ("getBigUint64", 1),
         // DataView setters
         MethodId::DataViewSetInt8 => ("setInt8", 2),
         MethodId::DataViewSetUint8 => ("setUint8", 2),
@@ -950,6 +956,8 @@ pub fn method_info(id: MethodId) -> (&'static str, u16) {
         MethodId::DataViewSetUint32 => ("setUint32", 2),
         MethodId::DataViewSetFloat32 => ("setFloat32", 2),
         MethodId::DataViewSetFloat64 => ("setFloat64", 2),
+        MethodId::DataViewSetBigInt64 => ("setBigInt64", 2),
+        MethodId::DataViewSetBigUint64 => ("setBigUint64", 2),
         // RegExp static methods
         MethodId::RegExpEscape => ("escape", 1),
         // JSON static (ES2025)
@@ -1349,6 +1357,8 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         845 => Some(MethodId::DataViewGetUint32),
         846 => Some(MethodId::DataViewGetFloat32),
         847 => Some(MethodId::DataViewGetFloat64),
+        848 => Some(MethodId::DataViewGetBigInt64),
+        849 => Some(MethodId::DataViewGetBigUint64),
         850 => Some(MethodId::DataViewSetInt8),
         851 => Some(MethodId::DataViewSetUint8),
         852 => Some(MethodId::DataViewSetInt16),
@@ -1357,6 +1367,8 @@ pub fn method_id_from_u16(id: u16) -> Option<MethodId> {
         855 => Some(MethodId::DataViewSetUint32),
         856 => Some(MethodId::DataViewSetFloat32),
         857 => Some(MethodId::DataViewSetFloat64),
+        858 => Some(MethodId::DataViewSetBigInt64),
+        859 => Some(MethodId::DataViewSetBigUint64),
         // Iterator helpers (ES2025)
         870 => Some(MethodId::IteratorMap),
         871 => Some(MethodId::IteratorFilter),
@@ -1833,6 +1845,8 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
             "getUint32" => return Some(make_method_value(MethodId::DataViewGetUint32)),
             "getFloat32" => return Some(make_method_value(MethodId::DataViewGetFloat32)),
             "getFloat64" => return Some(make_method_value(MethodId::DataViewGetFloat64)),
+            "getBigInt64" => return Some(make_method_value(MethodId::DataViewGetBigInt64)),
+            "getBigUint64" => return Some(make_method_value(MethodId::DataViewGetBigUint64)),
             "setInt8" => return Some(make_method_value(MethodId::DataViewSetInt8)),
             "setUint8" => return Some(make_method_value(MethodId::DataViewSetUint8)),
             "setInt16" => return Some(make_method_value(MethodId::DataViewSetInt16)),
@@ -1841,6 +1855,8 @@ pub fn resolve_object_method(obj: &JsObject, name: &str) -> Option<JsValue> {
             "setUint32" => return Some(make_method_value(MethodId::DataViewSetUint32)),
             "setFloat32" => return Some(make_method_value(MethodId::DataViewSetFloat32)),
             "setFloat64" => return Some(make_method_value(MethodId::DataViewSetFloat64)),
+            "setBigInt64" => return Some(make_method_value(MethodId::DataViewSetBigInt64)),
+            "setBigUint64" => return Some(make_method_value(MethodId::DataViewSetBigUint64)),
             _ => {}
         }
     }
