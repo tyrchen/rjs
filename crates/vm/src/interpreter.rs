@@ -11643,6 +11643,19 @@ fn dispatch_array_push(
             "Invalid array length (would exceed Number.MAX_SAFE_INTEGER)".into(),
         ));
     }
+    // Spec step 7: ? Set(O, "length", len, true). If `length` is
+    // non-writable (e.g. when the receiver is a primitive String wrapper
+    // or a frozen array), the operation must throw — the indexed writes
+    // happen first, so any element set on a non-extensible object also
+    // fails. Validate up front: a non-writable `length` rejects the call.
+    if obj.has_own_property_by_name("length") {
+        let len_flags = obj.get_property_flags("length");
+        if !len_flags.contains(PropertyFlags::WRITABLE) {
+            return Err(JsError::Type(
+                "Cannot assign to read-only 'length' property".into(),
+            ));
+        }
+    }
     let mut len = base_len;
     for arg in args {
         obj.set_property_by_name(len_to_key(len), *arg);
@@ -11682,6 +11695,16 @@ fn dispatch_array_pop(receiver: JsValue) -> Result<JsValue, JsError> {
     } else {
         raw_num.trunc().min(MAX_SAFE)
     };
+    // Spec §23.1.3.21 step 4 / 6: ? Set(O, "length", ...). A non-writable
+    // length (string wrapper, frozen array, etc.) must reject the call.
+    if obj.has_own_property_by_name("length") {
+        let len_flags = obj.get_property_flags("length");
+        if !len_flags.contains(PropertyFlags::WRITABLE) {
+            return Err(JsError::Type(
+                "Cannot assign to read-only 'length' property".into(),
+            ));
+        }
+    }
     if len == 0.0 {
         obj.set_property_by_name("length".to_owned(), JsValue::new_int(0));
         return Ok(JsValue::UNDEFINED);
@@ -11998,6 +12021,14 @@ fn dispatch_array_foreach(
 
 fn dispatch_array_shift(receiver: JsValue) -> Result<JsValue, JsError> {
     let obj = receiver_as_object_mut(receiver)?;
+    if obj.has_own_property_by_name("length") {
+        let f = obj.get_property_flags("length");
+        if !f.contains(PropertyFlags::WRITABLE) {
+            return Err(JsError::Type(
+                "Cannot assign to read-only 'length' property".into(),
+            ));
+        }
+    }
     let len = get_array_length(obj);
     if len == 0 {
         obj.set_property_by_name("length".to_owned(), JsValue::new_int(0));
@@ -12027,6 +12058,14 @@ fn dispatch_array_shift(receiver: JsValue) -> Result<JsValue, JsError> {
 
 fn dispatch_array_unshift(receiver: JsValue, args: &[JsValue]) -> Result<JsValue, JsError> {
     let obj = receiver_as_object_mut(receiver)?;
+    if obj.has_own_property_by_name("length") {
+        let f = obj.get_property_flags("length");
+        if !f.contains(PropertyFlags::WRITABLE) {
+            return Err(JsError::Type(
+                "Cannot assign to read-only 'length' property".into(),
+            ));
+        }
+    }
     let len = get_array_length(obj);
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let argc = args.len() as i32;
