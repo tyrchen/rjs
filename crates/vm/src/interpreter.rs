@@ -26177,10 +26177,37 @@ fn iterator_step(
     ctx: &mut JsContext,
     runtime: &mut JsRuntime,
 ) -> Result<(JsValue, bool), JsError> {
+    iterator_step_inner(iter, JsValue::UNDEFINED, state, ctx, runtime)
+}
+
+/// Like [`iterator_step`] but invokes a previously-cached `next`
+/// callable (per spec GetIteratorDirect). When `cached_next` is
+/// undefined, falls back to reading the property each call.
+fn iterator_step_with_next(
+    iter: JsValue,
+    cached_next: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(JsValue, bool), JsError> {
+    iterator_step_inner(iter, cached_next, state, ctx, runtime)
+}
+
+fn iterator_step_inner(
+    iter: JsValue,
+    cached_next: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<(JsValue, bool), JsError> {
     // Spec §27.1.2.4 IteratorStepValue — call `next` and extract
     // (value, done) via accessor-aware Get so abrupt completions from
     // user-defined `done` / `value` getters propagate.
-    let next_result = invoke_method_by_name(iter, "next", &[], state, ctx, runtime)?;
+    let next_result = if cached_next.is_undefined() {
+        invoke_method_by_name(iter, "next", &[], state, ctx, runtime)?
+    } else {
+        invoke_callable(cached_next, iter, &[], state, ctx, runtime)?
+    };
     if !next_result.is_object() {
         return Err(JsError::Type("iterator result is not an object".into()));
     }
@@ -26243,6 +26270,7 @@ fn invoke_method_by_name(
 fn make_iterator_helper(
     runtime: &mut JsRuntime,
     source: JsValue,
+    cached_next: JsValue,
     func: JsValue,
     kind: IterHelperKind,
     limit: f64,
@@ -26265,6 +26293,11 @@ fn make_iterator_helper(
     };
     obj.set_property_by_name("$$iter_helper_kind".to_owned(), JsValue::new_int(kind_val));
     obj.set_property_by_name("$$iter_helper_source".to_owned(), source);
+    // GetIteratorDirect §27.1.5.1: callers fetch `next` once with
+    // accessor-aware semantics (so a `get next()` getter fires once)
+    // and pass the resulting function down. Subsequent step calls
+    // invoke this cached function instead of re-reading the property.
+    obj.set_property_by_name("$$iter_helper_source_next".to_owned(), cached_next);
     obj.set_property_by_name("$$iter_helper_func".to_owned(), func);
     obj.set_property_by_name(
         "$$iter_helper_limit".to_owned(),
@@ -26326,9 +26359,11 @@ fn dispatch_iterator_helper(
                 let _ = close_iterator_quiet(receiver, state, ctx, runtime);
                 return Err(JsError::Range("limit must not be negative".into()));
             }
+            let cached_next = fetch_iterator_next(receiver, state, ctx, runtime)?;
             Ok(make_iterator_helper(
                 runtime,
                 receiver,
+                cached_next,
                 JsValue::UNDEFINED,
                 kind,
                 int_limit,
@@ -26342,9 +26377,30 @@ fn dispatch_iterator_helper(
                 let _ = close_iterator_quiet(receiver, state, ctx, runtime);
                 return Err(JsError::Type("is not a function".into()));
             }
-            Ok(make_iterator_helper(runtime, receiver, func, kind, 0.0))
+            let cached_next = fetch_iterator_next(receiver, state, ctx, runtime)?;
+            Ok(make_iterator_helper(
+                runtime,
+                receiver,
+                cached_next,
+                func,
+                kind,
+                0.0,
+            ))
         }
     }
+}
+
+/// Spec GetIteratorDirect: read `next` from `iter` once with
+/// accessor-aware semantics (so a `get next()` getter fires exactly
+/// once at iterator-record creation time).
+fn fetch_iterator_next(
+    iter: JsValue,
+    state: &mut VmState<'_>,
+    ctx: &mut JsContext,
+    runtime: &mut JsRuntime,
+) -> Result<JsValue, JsError> {
+    let obj = obj_ref(iter).ok_or_else(|| JsError::Type("iterator is not an object".into()))?;
+    get_object_property_with_accessors(obj, iter, "next", state, ctx, runtime)
 }
 
 /// Dispatch `Iterator.prototype.reduce(fn, init?)`.
@@ -26362,6 +26418,9 @@ fn dispatch_iterator_reduce(
     }
     let func = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !is_callable(func) {
+        // Spec: GetIteratorDirect runs first; bad reducer triggers
+        // IteratorClose with the TypeError.
+        let _ = close_iterator_quiet(receiver, state, ctx, runtime);
         return Err(JsError::Type("is not a function".into()));
     }
     let mut acc;
@@ -26441,9 +26500,11 @@ fn dispatch_iterator_eager(
     }
     let func = args.first().copied().unwrap_or(JsValue::UNDEFINED);
     if !is_callable(func) {
-        // Per spec §27.1.2 each of these helpers performs GetIteratorDirect
-        // *after* validating the callback; IsCallable failure is an abrupt
-        // completion before the iterator is obtained, so no close is needed.
+        // Per spec §27.1.4 IteratorPrototype.some/every/find/forEach:
+        // GetIteratorDirect(O) runs *first*; if `predicate` is not
+        // callable, the resulting TypeError is wrapped in IteratorClose
+        // so the iterator's `return` method is invoked for cleanup.
+        let _ = close_iterator_quiet(receiver, state, ctx, runtime);
         return Err(JsError::Type("is not a function".into()));
     }
     let mut idx: f64 = 0.0;
@@ -27163,6 +27224,9 @@ fn dispatch_iter_helper_next(
     let source = obj
         .get_own_property_by_name("$$iter_helper_source")
         .unwrap_or(JsValue::UNDEFINED);
+    let cached_next = obj
+        .get_own_property_by_name("$$iter_helper_source_next")
+        .unwrap_or(JsValue::UNDEFINED);
     let func = obj
         .get_own_property_by_name("$$iter_helper_func")
         .unwrap_or(JsValue::UNDEFINED);
@@ -27178,7 +27242,7 @@ fn dispatch_iter_helper_next(
     match kind {
         0 => {
             // Map: get next from source, apply func
-            let step = iterator_step(source, state, ctx, runtime);
+            let step = iterator_step_with_next(source, cached_next, state, ctx, runtime);
             let (val, done) = if_abrupt_close_iterator(step, source, state, ctx, runtime)?;
             if done {
                 set_helper_done(helper);
@@ -27207,7 +27271,7 @@ fn dispatch_iter_helper_next(
         1 => {
             // Filter: get next, apply predicate, skip if falsy
             loop {
-                let step = iterator_step(source, state, ctx, runtime);
+                let step = iterator_step_with_next(source, cached_next, state, ctx, runtime);
                 let (val, done) = if_abrupt_close_iterator(step, source, state, ctx, runtime)?;
                 if done {
                     set_helper_done(helper);
@@ -27247,7 +27311,7 @@ fn dispatch_iter_helper_next(
                 set_helper_done(helper);
                 return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true));
             }
-            let (val, done) = iterator_step(source, state, ctx, runtime)?;
+            let (val, done) = iterator_step_with_next(source, cached_next, state, ctx, runtime)?;
             increment_helper_index(helper);
             if done {
                 set_helper_done(helper);
@@ -27259,7 +27323,7 @@ fn dispatch_iter_helper_next(
             // Drop: skip first `limit` items, then yield rest
             let mut dropped = index;
             while dropped < limit {
-                let (_, done) = iterator_step(source, state, ctx, runtime)?;
+                let (_, done) = iterator_step_with_next(source, cached_next, state, ctx, runtime)?;
                 increment_helper_index(helper);
                 if done {
                     set_helper_done(helper);
@@ -27267,7 +27331,7 @@ fn dispatch_iter_helper_next(
                 }
                 dropped += 1.0;
             }
-            let (val, done) = iterator_step(source, state, ctx, runtime)?;
+            let (val, done) = iterator_step_with_next(source, cached_next, state, ctx, runtime)?;
             if done {
                 set_helper_done(helper);
                 return Ok(make_iter_result(runtime, JsValue::UNDEFINED, true));
@@ -27307,7 +27371,7 @@ fn dispatch_iter_helper_next(
                     }
                 }
 
-                let step = iterator_step(source, state, ctx, runtime);
+                let step = iterator_step_with_next(source, cached_next, state, ctx, runtime);
                 let (val, done) = if_abrupt_close_iterator(step, source, state, ctx, runtime)?;
                 if done {
                     set_helper_done(helper);
